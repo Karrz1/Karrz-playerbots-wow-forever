@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PathLiquid - pure rules for keeping town movement out of canals. The navmesh happily wades them, and the path's corner points
 // are often dry on both banks, so checking the corners alone misses a straight crossing: the whole segment is sampled.
 // Tested in tests/game/ClassicPathLiquid.cpp.

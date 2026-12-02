@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Finder: the Group finder tab of the main window (after Marks), the bot dungeon finder without typing.
 Pick your role and a dungeon (Any for my level, or one by one with < and >), Queue: your bots fill the missing tank, healer and

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "BotTradeShop.h"
 #include "BotLanguage.h"
 #include "BotItemScorer.h"

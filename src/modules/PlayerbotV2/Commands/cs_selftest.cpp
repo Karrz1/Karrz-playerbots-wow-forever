@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * `.playerbot selftest ...`: console checks for fixes that used to need a player at the keyboard. Each one drives an online
  * character (a world bot is fine) through the same server code a client would reach, and prints PASS / FAIL lines that a

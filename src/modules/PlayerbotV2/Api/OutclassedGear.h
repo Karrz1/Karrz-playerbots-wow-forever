@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // OutclassedGear - is a piece of gear in a bot's bags outclassed by what it wears (pure: unit tested).
 //
 // A bot keeps every soulbound piece it ever replaced: quest rewards, dungeon drops, the old weapon. They cannot be sold at the

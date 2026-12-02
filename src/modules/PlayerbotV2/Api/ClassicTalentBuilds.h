@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // ClassicTalentBuilds - vanilla talent builds for bots on Classic 1.60 (Forever).
 //
 // Forever stores the 1.12 talent trees as a trait config, and its client data

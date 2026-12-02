@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // BotTradeShop - the live side of bot trading: what a bot has for sale, what things are worth, and one step of the trade window.
 // The decisions are in BotTrade.h (pure, tested); this reads and changes the Player, the TradeData and the auction house.
 // World thread only.

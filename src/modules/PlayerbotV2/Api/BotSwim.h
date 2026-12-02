@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // BotSwim - pure rules for a bot in deep water. A player's own client swims it: it sets the swimming flag and floats the character
 // with its head out of the water. A bot has no client, so nothing did either. Its z came from whatever made its last move: the
 // navmesh's water polygons lie on the surface (it stood and ran on top of the water), the ground probes of a goal hit the lake

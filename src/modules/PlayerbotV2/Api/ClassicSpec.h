@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // ClassicSpec - effective specialization id for Classic 1.60 (Forever).
 //
 // The Forever client has ONE ChrSpecialization per class and stores its

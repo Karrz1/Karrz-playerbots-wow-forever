@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Gear: the Gear page of the bot manager. What the picked bot wears and carries, with the real item tooltips.
 Click a bag item to have the bot wear it; shift-click puts its link in chat. Equip upgrades, Sell grey and Repair are the

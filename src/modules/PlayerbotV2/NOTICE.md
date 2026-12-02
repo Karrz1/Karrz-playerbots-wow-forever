@@ -44,6 +44,61 @@ from others keeps its original licence, as listed here:
 - **Ours from the start:** the add-ons `Addon/ForeverBots` and `Addon/ForeverDots`, `Commands/`,
   the rest of `Api/`, and every file not named above that was added for WoW Forever.
 
+## Files marked GPL-2.0-or-later (Karrz's own work)
+
+Karrz (Karrz1), the author of WoW Forever Bots, has confirmed that his own files are licensed
+**GPL-2.0-or-later**. The files below are Copyright Karrz and licensed GPL-2.0-or-later. The source
+files among them carry the line `SPDX-License-Identifier: GPL-2.0-or-later` at the top; the others
+(`.toc`, `.xml`, `.md`, `.txt`, `.tga`) are covered by this list. Paths are inside `src/modules/PlayerbotV2/`.
+
+**All other files in this repository keep their existing licence and authors.** That includes
+everything that came from agatho's PlayerbotV2, from ike3 / cMaNGOS playerbots and VMaNGOS, from
+TrinityCore and advocaite's tree, and from other contributors, and every file this list does not
+name. A file is added here only when its author confirms it is his own and not derived from
+another project.
+
+- `Addon/ForeverBots/Bindings.xml`
+- `Addon/ForeverBots/ForeverBots.lua`
+- `Addon/ForeverBots/ForeverBots.toc`
+- `Addon/ForeverBots/ForeverBots_Finder.lua`
+- `Addon/ForeverBots/ForeverBots_Gear.lua`
+- `Addon/ForeverBots/ForeverBots_MicroMenu.lua`
+- `Addon/ForeverBots/ForeverBots_Net.lua`
+- `Addon/ForeverBots/ForeverBots_Place.lua`
+- `Addon/ForeverBots/ForeverBots_Quests.lua`
+- `Addon/ForeverBots/ForeverBots_Spec.lua`
+- `Addon/ForeverBots/ForeverBots_Trade.lua`
+- `Addon/ForeverBots/ForeverBots_Windows.lua`
+- `Addon/ForeverBots/Locale_ruRU.lua`
+- `Addon/ForeverBots/README.md`
+- `Addon/ForeverBots/Textures/mono_fb64.tga`
+- `Addon/ForeverDots/ForeverDots.lua`
+- `Addon/ForeverDots/ForeverDots.toc`
+- `Addon/ForeverDots/README.txt`
+- `Api/BotLanguage.cpp`
+- `Api/BotLanguage.h`
+- `Api/BotSwim.h`
+- `Api/BotTrade.h`
+- `Api/BotTradeShop.cpp`
+- `Api/BotTradeShop.h`
+- `Api/ClassicSpec.cpp`
+- `Api/ClassicSpec.h`
+- `Api/ClassicSupplies.cpp`
+- `Api/ClassicTalentBuilds.cpp`
+- `Api/ClassicTalentBuilds.h`
+- `Api/FollowDrop.h`
+- `Api/ForeignClassSpell.h`
+- `Api/JunkDrop.h`
+- `Api/NoMotionGuard.h`
+- `Api/OutclassedGear.h`
+- `Api/PartialRouteStall.h`
+- `Api/PathLiquid.h`
+- `Api/TalentCode.h`
+- `Api/TradeFlow.h`
+- `Api/VirtualSupply.h`
+- `Commands/TypedName.h`
+- `Commands/cs_selftest.cpp`
+
 Keep these notices, and the copyright and licence headers that individual files carry, when
-redistributing. Source files of the module do not carry per-file headers; this notice and
-`COPYING` apply to all of them.
+redistributing. Source files of the module carry no per-file header unless they are listed in the section above
+(SPDX line) or have their own header; for those without one, this notice and `COPYING` apply.

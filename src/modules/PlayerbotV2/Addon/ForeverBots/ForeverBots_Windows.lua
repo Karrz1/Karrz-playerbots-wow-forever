@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Windows: the bot manager window (/fb bots, or "Manage bots" on the Bots tab).
 

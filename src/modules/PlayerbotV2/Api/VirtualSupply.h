@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // VirtualSupply - infinite food and water for bots (PlayerbotV2.Classic.ClassSupplies).
 // The restock tops the bags up and makes room for food and drink (JunkDrop.h PickRoomForSupply), but bags full of gear and quest items
 // can still leave a healer with nothing to drink. Bots have infinite supplies by design, so a bot that should eat or drink and has no

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // TypedName - the character a player means when they type a name into a bot command (`.playerbot summon`, `.bot dismiss`).
 // Classic characters carry a surname that character select and the party frames show after the name ("Kar kar"), so players
 // type both. Pure; tested in tests/game/ClassicTypedName.cpp.
