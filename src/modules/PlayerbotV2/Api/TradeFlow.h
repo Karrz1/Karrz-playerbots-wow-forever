@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // TradeFlow - the bot's side of a trade a group member proposed. A proposal only opens the window for both sides once the proposed
 // player answers with a begin; until then the proposer sees "You have requested to trade" and nothing else, and a second request
 // answers "already trading". So: begin at once, then wait for the other side to fill and accept, and cancel what nobody finishes.

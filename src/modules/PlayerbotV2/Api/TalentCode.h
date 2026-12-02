@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // TalentCode - the talent string of the Wowhead Forever talent calculator, read and written.
 //
 // A player builds talents at https://www.wowhead.com/forever/talent-calc/<class>/... and gives a bot the link (or the code

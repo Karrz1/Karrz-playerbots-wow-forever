@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include "ClassicSupplies.h"
 #include "DB2Stores.h"
 #include "ItemTemplate.h"

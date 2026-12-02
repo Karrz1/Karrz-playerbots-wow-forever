@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // JunkDrop - which grey item a bot with full bags destroys to make room for loot it cannot otherwise take.
 // A group in a dungeon never leaves to vendor, so the bags only ever fill; a real player drops the worst grey for something better.
 // Pure decision logic, tested in tests/game/ClassicJunkDrop.cpp.

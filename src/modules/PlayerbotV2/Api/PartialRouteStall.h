@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // PartialRouteStall - stops a bot from walking partial routes toward a far goal forever without getting closer.
 // A route past the path cap comes back as a partial ending at the reachable polygon nearest the goal. From one pose that end can lie
 // down a ramp, from the next one back up it, so every partial is "reachable" and the bot walks between two local minima.

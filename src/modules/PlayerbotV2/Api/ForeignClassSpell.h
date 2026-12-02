@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // ForeignClassSpell - whether a spell a bot knows belongs to another class (Api/PlayerbotAPI.cpp purge_foreign_class_spells), or to a
 // higher level than its own.
 #pragma once

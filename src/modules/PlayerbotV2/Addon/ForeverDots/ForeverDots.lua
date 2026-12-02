@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 -- ForeverDots: countdown bars for your damage-over-time spells, beside your
 -- character, grouped per enemy.
 --

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // NoMotionGuard - a goal a bot keeps being given but never moves toward is dropped. Whatever the reason (a spot off the navmesh, a
 // partial route that degenerates to a zero move, a ledge it cannot climb), re-issuing the same move for ever looks like a statue and
 // starves every other goal. Judged on the bot's own position: the same goal asked again and again while the bot has not moved

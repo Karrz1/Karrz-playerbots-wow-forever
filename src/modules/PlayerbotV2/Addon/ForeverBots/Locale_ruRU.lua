@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 -- Russian text of the WoW Forever Bots add-on, keyed by the English text of the add-on's files. A key missing here shows in
 -- English. Lines marked "-- check" are wordings to confirm with a Russian player. Spell, class and raid marker names are taken
 -- from the client when it has them; the ones here are only the fallback. Proofread by Tornn.

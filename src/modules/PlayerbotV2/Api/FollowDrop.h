@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Following an owner who left the bot's level by dropping or jumping: where the bot leaves the ledge and where it lands.
 //
 // the owner: he jumped down into the Blackrock Stadium (about 11 y lower) and his bots stayed on the level above, 26 to 46 y
