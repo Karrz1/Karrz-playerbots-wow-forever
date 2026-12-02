@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
 // BotLanguage - which language a player reads, and the send points that give a bot's English reply to each player in it.
 //
 // The text itself is translated by Util/BotLocaleText (the catalogs). This file decides the reader's language and sends:

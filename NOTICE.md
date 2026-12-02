@@ -58,7 +58,6 @@ name. A file is added here only when its author confirms it is his own and not d
 another project.
 
 - `Addon/ForeverBots/Bindings.xml`
-- `Addon/ForeverBots/ForeverBots.lua`
 - `Addon/ForeverBots/ForeverBots.toc`
 - `Addon/ForeverBots/ForeverBots_Finder.lua`
 - `Addon/ForeverBots/ForeverBots_Gear.lua`
@@ -66,7 +65,6 @@ another project.
 - `Addon/ForeverBots/ForeverBots_Net.lua`
 - `Addon/ForeverBots/ForeverBots_Place.lua`
 - `Addon/ForeverBots/ForeverBots_Quests.lua`
-- `Addon/ForeverBots/ForeverBots_Spec.lua`
 - `Addon/ForeverBots/ForeverBots_Trade.lua`
 - `Addon/ForeverBots/ForeverBots_Windows.lua`
 - `Addon/ForeverBots/Locale_ruRU.lua`
@@ -75,16 +73,12 @@ another project.
 - `Addon/ForeverDots/ForeverDots.lua`
 - `Addon/ForeverDots/ForeverDots.toc`
 - `Addon/ForeverDots/README.txt`
-- `Api/BotLanguage.cpp`
-- `Api/BotLanguage.h`
 - `Api/BotSwim.h`
 - `Api/BotTrade.h`
 - `Api/BotTradeShop.cpp`
 - `Api/BotTradeShop.h`
-- `Api/ClassicSpec.cpp`
 - `Api/ClassicSpec.h`
 - `Api/ClassicSupplies.cpp`
-- `Api/ClassicTalentBuilds.cpp`
 - `Api/ClassicTalentBuilds.h`
 - `Api/FollowDrop.h`
 - `Api/ForeignClassSpell.h`
@@ -97,7 +91,6 @@ another project.
 - `Api/TradeFlow.h`
 - `Api/VirtualSupply.h`
 - `Commands/TypedName.h`
-- `Commands/cs_selftest.cpp`
 
 Keep these notices, and the copyright and licence headers that individual files carry, when
 redistributing. Source files of the module carry no per-file header unless they are listed in the section above

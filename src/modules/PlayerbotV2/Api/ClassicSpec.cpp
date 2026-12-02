@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
 #include "ClassicSpec.h"
 #include "ClassicTalentBuilds.h"
 #include "DB2Stores.h"
