@@ -65,6 +65,7 @@ another project.
 - `Addon/ForeverBots/ForeverBots_Net.lua`
 - `Addon/ForeverBots/ForeverBots_Place.lua`
 - `Addon/ForeverBots/ForeverBots_Quests.lua`
+- `Addon/ForeverBots/ForeverBots_Spec.lua`
 - `Addon/ForeverBots/ForeverBots_Trade.lua`
 - `Addon/ForeverBots/ForeverBots_Windows.lua`
 - `Addon/ForeverBots/Locale_ruRU.lua`
@@ -81,6 +82,7 @@ another project.
 - `Api/BotTradeShop.h`
 - `Api/ClassicSpec.h`
 - `Api/ClassicSupplies.cpp`
+- `Api/ClassicTalentBuilds.cpp`
 - `Api/ClassicTalentBuilds.h`
 - `Api/FollowDrop.h`
 - `Api/ForeignClassSpell.h`
@@ -97,6 +99,10 @@ another project.
 `Api/BotLanguage.cpp` and `Api/BotLanguage.h` are by Karrz and Tempritscher (OxideGer). Tempritscher agreed on
 2026-12-03 that his contributions are licensed GPL-2.0-or-later, on the condition that they stay credited to him under the
 username Tempritscher. Credit: Tempritscher (OxideGer) - BotLanguage.
+
+`Addon/ForeverBots/ForeverBots_Spec.lua` and `Api/ClassicTalentBuilds.cpp` are by Karrz and Scoon (Chicken Nugget Scoon). Scoon
+(Chicken Nugget Scoon) agreed 2026-12-03 that his contributions are licensed GPL-2.0-or-later. Credit: Scoon - Spec page and
+classic talent builds. `Addon/ForeverBots/ForeverBots.lua` is not listed yet.
 
 Keep these notices, and the copyright and licence headers that individual files carry, when
 redistributing. Source files of the module carry no per-file header unless they are listed in the section above
