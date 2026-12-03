@@ -2210,7 +2210,7 @@ local function MinimapDrag()
     MinimapPlace()
 end
 
--- SIN's Forever Combat Nameplates (/fcn): enemy bars only on mobs fighting you or your pet. His add-on is on while Enemy Unit
+-- Forever Combat Nameplates (/fcn): enemy bars only on mobs fighting you or your pet. The add-on is on while Enemy Unit
 -- Nameplates are on and Always Show Nameplates is off, and follows those two settings itself; /fcn only reports. The menu entry
 -- switches Always Show: off gives every enemy a bar again, as without the add-on. The client does not change nameplate settings
 -- in combat.
