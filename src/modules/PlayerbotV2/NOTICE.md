@@ -73,6 +73,8 @@ another project.
 - `Addon/ForeverDots/ForeverDots.lua`
 - `Addon/ForeverDots/ForeverDots.toc`
 - `Addon/ForeverDots/README.txt`
+- `Api/BotLanguage.cpp`
+- `Api/BotLanguage.h`
 - `Api/BotSwim.h`
 - `Api/BotTrade.h`
 - `Api/BotTradeShop.cpp`
@@ -91,6 +93,10 @@ another project.
 - `Api/TradeFlow.h`
 - `Api/VirtualSupply.h`
 - `Commands/TypedName.h`
+
+`Api/BotLanguage.cpp` and `Api/BotLanguage.h` are by Karrz and Tempritscher (OxideGer). Tempritscher agreed on
+2026-12-03 that his contributions are licensed GPL-2.0-or-later, on the condition that they stay credited to him under the
+username Tempritscher. Credit: Tempritscher (OxideGer) - BotLanguage.
 
 Keep these notices, and the copyright and licence headers that individual files carry, when
 redistributing. Source files of the module carry no per-file header unless they are listed in the section above
