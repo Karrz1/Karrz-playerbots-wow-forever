@@ -58,6 +58,7 @@ name. A file is added here only when its author confirms it is his own and not d
 another project.
 
 - `Addon/ForeverBots/Bindings.xml`
+- `Addon/ForeverBots/ForeverBots.lua`
 - `Addon/ForeverBots/ForeverBots.toc`
 - `Addon/ForeverBots/ForeverBots_Finder.lua`
 - `Addon/ForeverBots/ForeverBots_Gear.lua`
@@ -97,6 +98,9 @@ another project.
 `Api/BotLanguage.cpp` and `Api/BotLanguage.h` are by Karrz and Tempritscher (OxideGer). Tempritscher agreed on
 2026-12-03 that his contributions are licensed GPL-2.0-or-later, on the condition that they stay credited to him under the
 username Tempritscher. Credit: Tempritscher (OxideGer) - BotLanguage.
+
+`Addon/ForeverBots/ForeverBots.lua` is by Karrz, Scoon (Chicken Nugget Scoon) and Jabartik. Scoon (Chicken Nugget Scoon) and Jabartik
+agreed 2026-12-03 that their contributions are licensed GPL-2.0-or-later. Credit: Scoon and Jabartik - ForeverBots add-on.
 
 Keep these notices, and the copyright and licence headers that individual files carry, when
 redistributing. Source files of the module carry no per-file header unless they are listed in the section above

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots: buttons for the server's .bot commands (Classic 1.60 client).
 
