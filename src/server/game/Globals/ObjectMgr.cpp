@@ -170,6 +170,9 @@ bool normalizePlayerName(std::string& name)
     if (first == std::wstring::npos)
         return false;
     tmp = tmp.substr(first, tmp.find_last_not_of(blanks) - first + 1);
+    // Classic 1.60.1.70425+: the client shows and sends "Name Surname" (add friend, ignore, guild invite, mail by name).
+    // Character names never contain blanks, so keep the first word only
+    tmp = tmp.substr(0, tmp.find_first_of(blanks));
 
     wstrToLower(tmp);
     if (!tmp.empty())
@@ -646,8 +649,8 @@ void ObjectMgr::LoadCreatureClassicLevels()
     _creatureClassicClassLevelStatsStore.clear();
     _creatureClassicStatsStore.clear();
 
-    //                                     0      1      2       3     4      5             6
-    if (QueryResult cls = WorldDatabase.Query("SELECT class, level, health, mana, armor, melee_damage, ranged_damage FROM creature_classic_classlevelstats"))
+    //                                     0      1      2       3     4      5             6              7
+    if (QueryResult cls = WorldDatabase.Query("SELECT class, level, health, mana, armor, melee_damage, ranged_damage, health_forever FROM creature_classic_classlevelstats"))
     {
         do
         {
@@ -658,6 +661,7 @@ void ObjectMgr::LoadCreatureClassicLevels()
             stats.Armor = fields[4].GetUInt32();
             stats.MeleeDamage = fields[5].GetFloat();
             stats.RangedDamage = fields[6].GetFloat();
+            stats.HealthForever = fields[7].GetUInt32();
         } while (cls->NextRow());
     }
 
@@ -682,11 +686,69 @@ void ObjectMgr::LoadCreatureClassicLevels()
 
     TC_LOG_INFO("server.loading", ">> Loaded {} classic creature class level stats and {} vanilla creature stats in {} ms",
         _creatureClassicClassLevelStatsStore.size(), _creatureClassicStatsStore.size(), GetMSTimeDiffToNow(oldMSTime));
+
+    // Classic 1.60: summon spells whose creature cast summons at the caster level plus an offset (VMaNGOS), see TempSummon::InitStats
+    oldMSTime = getMSTime();
+    _spellClassicSummonLevelOffsetStore.clear();
+
+    //                                        0         1
+    if (QueryResult summons = WorldDatabase.Query("SELECT spell_id, level_offset FROM spell_classic_summon_level"))
+    {
+        do
+        {
+            Field* fields = summons->Fetch();
+            _spellClassicSummonLevelOffsetStore[fields[0].GetUInt32()] = fields[1].GetInt8();
+        } while (summons->NextRow());
+    }
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} classic summon spell levels in {} ms", _spellClassicSummonLevelOffsetStore.size(), GetMSTimeDiffToNow(oldMSTime));
 }
 
 std::pair<uint8, uint8> const* ObjectMgr::GetCreatureClassicLevel(uint32 entry) const
 {
     return Trinity::Containers::MapGetValuePtr(_creatureClassicLevelStore, entry);
+}
+
+// Classic 1.60: Forever reused some vanilla creatures in new places at another level (Rabid Longtooth 5288: level 47-48 in Feralas,
+// level 8-9 in the Whispering Forest on the official realm). One level per entry cannot hold both, so those spawns carry their own.
+void ObjectMgr::LoadCreatureClassicSpawnLevels()
+{
+    uint32 oldMSTime = getMSTime();
+
+    _creatureClassicSpawnLevelStore.clear();
+
+    //                                               0     1          2
+    QueryResult result = WorldDatabase.Query("SELECT guid, level_min, level_max FROM creature_classic_level_spawn");
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 classic creature spawn levels. DB table `creature_classic_level_spawn` is empty.");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+        ObjectGuid::LowType guid = fields[0].GetUInt64();
+        uint8 levelMin = std::max<uint8>(fields[1].GetUInt8(), 1);
+        uint8 levelMax = std::max<uint8>(fields[2].GetUInt8(), levelMin);
+        if (!GetCreatureData(guid))
+        {
+            TC_LOG_ERROR("sql.sql", "Table `creature_classic_level_spawn` has a level for creature spawn (GUID: {}) that does not exist, skipped.", guid);
+            continue;
+        }
+
+        _creatureClassicSpawnLevelStore[guid] = { levelMin, levelMax };
+    } while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} classic creature spawn levels in {} ms", _creatureClassicSpawnLevelStore.size(), GetMSTimeDiffToNow(oldMSTime));
+}
+
+std::pair<uint8, uint8> const* ObjectMgr::GetCreatureClassicSpawnLevel(ObjectGuid::LowType spawnId) const
+{
+    if (!spawnId)
+        return nullptr;
+
+    return Trinity::Containers::MapGetValuePtr(_creatureClassicSpawnLevelStore, spawnId);
 }
 
 ClassicCreatureStats const* ObjectMgr::GetCreatureClassicStats(uint32 entry) const
@@ -735,6 +797,11 @@ ObjectMgr::CreatureClassicMelee const* ObjectMgr::GetCreatureClassicMelee(uint32
 ClassicCreatureClassLevelStats const* ObjectMgr::GetCreatureClassicClassLevelStats(uint8 level, uint8 unitClass) const
 {
     return Trinity::Containers::MapGetValuePtr(_creatureClassicClassLevelStatsStore, MAKE_PAIR16(level, unitClass));
+}
+
+int8 const* ObjectMgr::GetSpellClassicSummonLevelOffset(uint32 spellId) const
+{
+    return Trinity::Containers::MapGetValuePtr(_spellClassicSummonLevelOffsetStore, spellId);
 }
 
 // Classic 1.60: vanilla block value of shields (the Classic client data has none), see Player::GetShieldBlockValue
@@ -987,14 +1054,14 @@ void ObjectMgr::LoadCreatureSummonedData()
         {
             TC_LOG_ERROR("sql.sql", "Table `creature_summoned_data` references non-existing display id {} in GroundMountDisplayID for creature {}, set to 0",
                 *summonedData.GroundMountDisplayID, creatureId);
-            summonedData.CreatureIDVisibleToSummoner.reset();
+            summonedData.GroundMountDisplayID.reset();
         }
 
         if (summonedData.FlyingMountDisplayID && !sCreatureDisplayInfoStore.LookupEntry(*summonedData.FlyingMountDisplayID))
         {
             TC_LOG_ERROR("sql.sql", "Table `creature_summoned_data` references non-existing display id {} in FlyingMountDisplayID for creature {}, set to 0",
                 *summonedData.FlyingMountDisplayID, creatureId);
-            summonedData.GroundMountDisplayID.reset();
+            summonedData.FlyingMountDisplayID.reset();
         }
 
         if (Optional<std::string_view> despawnOnQuestsRemoved = fields[4].GetStringViewOrNull())
@@ -3596,7 +3663,9 @@ void ObjectMgr::LoadItemTemplates()
 
         itemTemplate.MaxDurability = FillMaxDurability(db2Data->ClassID, db2Data->SubclassID, sparse->InventoryType, sparse->OverallQualityID, sparse->ItemLevel);
         itemTemplate.ScriptId = 0;
-        itemTemplate.FoodType = 0;
+        // The pet food type is the client's own (Item.ItemPetFoodID, a row of ItemPetFood: 1 meat .. 8 raw fish); item_template_addon
+        // only fills in an item the client gives none (idea from the Everlake core, GPL).
+        itemTemplate.FoodType = db2Data->ItemPetFoodID > 0 ? uint32(db2Data->ItemPetFoodID) : 0;
         itemTemplate.MinMoneyLoot = 0;
         itemTemplate.MaxMoneyLoot = 0;
         itemTemplate.FlagsCu = 0;
@@ -3604,6 +3673,8 @@ void ObjectMgr::LoadItemTemplates()
         itemTemplate.RandomBonusListTemplateId = 0;
         itemTemplate.ItemSpecClassMask = 0;
         itemTemplate.QuestLogItemId = 0;
+        itemTemplate.ClassicMinDamage = 0.0f;
+        itemTemplate.ClassicMaxDamage = 0.0f;
 
         if (std::vector<ItemSpecOverrideEntry const*> const* itemSpecOverrides = sDB2Manager.GetItemSpecOverrides(sparse->ID))
         {
@@ -3705,7 +3776,8 @@ void ObjectMgr::LoadItemTemplateAddon()
                 std::swap(minMoneyLoot, maxMoneyLoot);
             }
             itemTemplate->FlagsCu = fields[1].GetUInt32();
-            itemTemplate->FoodType = fields[2].GetUInt8();
+            if (!itemTemplate->BasicData || itemTemplate->BasicData->ItemPetFoodID <= 0)   // the client's type wins (LoadItemTemplates)
+                itemTemplate->FoodType = fields[2].GetUInt8();
             itemTemplate->MinMoneyLoot = minMoneyLoot;
             itemTemplate->MaxMoneyLoot = maxMoneyLoot;
             itemTemplate->SpellPPMRate = fields[5].GetFloat();
@@ -3715,6 +3787,80 @@ void ObjectMgr::LoadItemTemplateAddon()
         } while (result->NextRow());
     }
     TC_LOG_INFO("server.loading", ">> Loaded {} item addon templates in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
+}
+
+// Classic 1.60: vanilla maximum durability (table classic_item_durability, VMaNGOS item_template.max_durability). The client has
+// no durability data, so LoadItemTemplates works one out with the retail formula; a listed item takes its vanilla value instead.
+void ObjectMgr::LoadClassicItemDurability()
+{
+    uint32 oldMSTime = getMSTime();
+    uint32 count = 0;
+
+    QueryResult result = WorldDatabase.Query("SELECT entry, max_durability FROM classic_item_durability");
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 classic item durabilities. DB table `classic_item_durability` is empty.");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+        ItemTemplate* itemTemplate = Trinity::Containers::MapGetValuePtr(_itemTemplateStore, fields[0].GetUInt32());
+        if (!itemTemplate)
+            continue;   // a vanilla item this client does not have
+
+        itemTemplate->MaxDurability = fields[1].GetUInt16();
+        ++count;
+    } while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} classic item durabilities in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
+}
+
+// Classic 1.60: vanilla weapon damage. The item level tables (ItemDamageOneHand/TwoHand) give vanilla damage for melee weapons only;
+// a vanilla bow at item level 75 does 0.6 of the two-hand table, wands and caster weapons follow no table at all.
+void ObjectMgr::LoadClassicItemDamage()
+{
+    uint32 oldMSTime = getMSTime();
+    uint32 count = 0;
+
+    //                                               0      1           2
+    QueryResult result = WorldDatabase.Query("SELECT entry, min_damage, max_damage FROM classic_item_damage");
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 classic weapon damages. DB table `classic_item_damage` is empty.");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 entry = fields[0].GetUInt32();
+        float minDamage = fields[1].GetFloat();
+        float maxDamage = fields[2].GetFloat();
+
+        ItemTemplate* itemTemplate = Trinity::Containers::MapGetValuePtr(_itemTemplateStore, entry);
+        if (!itemTemplate)
+            continue;   // a vanilla item this client does not have
+
+        if (itemTemplate->GetClass() != ITEM_CLASS_WEAPON || !itemTemplate->GetDelay())
+        {
+            TC_LOG_ERROR("sql.sql", "Table `classic_item_damage` has item {} which is not a weapon with a delay, skipped.", entry);
+            continue;
+        }
+
+        if (minDamage <= 0.0f || maxDamage < minDamage)
+        {
+            TC_LOG_ERROR("sql.sql", "Table `classic_item_damage` has item {} with invalid damage {} - {}, skipped.", entry, minDamage, maxDamage);
+            continue;
+        }
+
+        itemTemplate->ClassicMinDamage = minDamage;
+        itemTemplate->ClassicMaxDamage = maxDamage;
+        ++count;
+    } while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} classic weapon damages in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
 }
 
 void ObjectMgr::LoadItemScriptNames()
@@ -9679,6 +9825,14 @@ void ObjectMgr::LoadTrainers()
                 spells = std::move(spellsItr->second);
                 spellsByTrainer.erase(spellsItr);
             }
+
+            // Classic 1.60: a class or pet trainer row without a level (teleports, portals, tracking, Concussive Shot...) would be
+            // sold at any level; it takes the spell's own level instead (SpellLevels.SpellLevel). Tradeskill rows are gated by skill.
+            if (trainerType != Trainer::Type::Tradeskill)
+                for (Trainer::Spell& spell : spells)
+                    if (!spell.ReqLevel)
+                        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spell.SpellId, DIFFICULTY_NONE))
+                            spell.ReqLevel = uint8(std::min<uint32>(spellInfo->SpellLevel, std::numeric_limits<uint8>::max()));
 
             _trainers.emplace(std::piecewise_construct, std::forward_as_tuple(trainerId), std::forward_as_tuple(trainerId, trainerType, greeting, std::move(spells)));
 

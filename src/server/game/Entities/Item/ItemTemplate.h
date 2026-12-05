@@ -340,6 +340,16 @@ enum ItemFlags4
     ITEM_FLAG4_DONT_REPORT_LOOT_LOG_TO_SELF                     = 0x10000000,
 };
 
+enum ItemFlags5
+{
+    // Classic 1.60: set on exactly the soul, herb, enchanting, mining and skinning bags; they also fit the reagent bag slot
+    ITEM_FLAG5_CLASSIC_FITS_REAGENT_BAG_SLOT                    = 0x00000040,
+    // Classic 1.60 caster weapons (wowsims/forever item.go; checked against the live tooltips of items 1155, 5201, 6631, 3415, 274158, 273053)
+    ITEM_FLAG5_CLASSIC_REDUCED_CASTER_DPS                       = 0x00000100, // 2/3 (one-hand) or 29/39 (two-hand) of the damage table
+    ITEM_FLAG5_CLASSIC_CASTER_SPELL_POWER                       = 0x00000200, // implicit spell power, ItemTemplate::GetClassicCasterPower
+    ITEM_FLAG5_CLASSIC_CASTER_HEALING_POWER                     = 0x00000400, // implicit healing and a third of it as spell damage
+};
+
 enum ItemFlagsCustom
 {
     ITEM_FLAGS_CU_UNUSED                = 0x0001,
@@ -930,6 +940,11 @@ struct TC_GAME_API ItemTemplate
     std::bitset<MAX_CLASSES * MAX_SPECIALIZATIONS> Specializations[3];  // one set for 1-40 level range and another for 41-109 and one for 110
     uint32 ItemSpecClassMask;
     int32 QuestLogItemId;
+    // Classic 1.60: the vanilla weapon damage (classic_item_damage). The client data only gives an item level, and the item level
+    // tables match vanilla for melee weapons alone: bows, guns, crossbows, wands, thrown and caster weapons were hand-set in vanilla.
+    // 0 = not set, the item level tables apply.
+    float ClassicMinDamage;
+    float ClassicMaxDamage;
 
     // helpers
     bool CanChangeEquipStateInCombat() const;
@@ -946,6 +961,11 @@ struct TC_GAME_API ItemTemplate
     bool IsVellum() const { return HasFlag(ITEM_FLAG3_CAN_STORE_ENCHANTS); }
     bool IsConjuredConsumable() const { return GetClass() == ITEM_CLASS_CONSUMABLE && HasFlag(ITEM_FLAG_CONJURED); }
     bool IsCraftingReagent() const { return HasFlag(ITEM_FLAG2_USED_IN_A_TRADESKILL); }
+    bool FitsReagentBagSlot() const
+    {
+        return GetClass() == ITEM_CLASS_CONTAINER
+            && (GetSubClass() == ITEM_SUBCLASS_REAGENT_CONTAINER || HasFlag(ITEM_FLAG5_CLASSIC_FITS_REAGENT_BAG_SLOT));
+    }
     bool HasSignature() const;
 
     bool IsWeapon() const { return GetClass() == ITEM_CLASS_WEAPON; }
@@ -974,12 +994,19 @@ struct TC_GAME_API ItemTemplate
     inline bool HasFlag(ItemFlags2 flag) const { return (ExtendedData->Flags[1] & flag) != 0; }
     inline bool HasFlag(ItemFlags3 flag) const { return (ExtendedData->Flags[2] & flag) != 0; }
     inline bool HasFlag(ItemFlags4 flag) const { return (ExtendedData->Flags[3] & flag) != 0; }
+    inline bool HasFlag(ItemFlags5 flag) const { return (ExtendedData->Flags[4] & flag) != 0; }
     inline bool HasFlag(ItemFlagsCustom customFlag) const { return (FlagsCu & customFlag) != 0; }
 
     char const* GetDefaultLocaleName() const;
     uint32 GetArmor(uint32 itemLevel) const;
     float GetDPS(uint32 itemLevel) const;
+    float GetClassicDPS(uint32 itemLevel, bool reducedCasterDps) const;
+    float GetClassicBonusArmor() const;
+    float GetTableDPS(uint32 itemLevel) const;
+    float GetClassicDamageScale(uint32 itemLevel) const;
     void GetDamage(uint32 itemLevel, float& minDamage, float& maxDamage) const;
+    // Classic 1.60 (WoW Forever): a caster weapon's implicit spell power (ItemSparse Flags[3] 0x200) or healing and damage (0x400)
+    void GetClassicCasterPower(uint32 itemLevel, int32& spellPower, int32& healing, int32& damage) const;
     bool IsUsableByLootSpecialization(Player const* player, bool alwaysAllowBoundToAccount) const;
     static std::size_t CalculateItemSpecBit(ChrSpecializationEntry const* spec);
     TransmogOutfitSlotOption GetWeaponTransmogOutfitSlotOption() const;

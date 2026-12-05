@@ -6,6 +6,106 @@
 
 namespace Playerbot::V2 {
 
+namespace {
+
+// Everyday words for the commonest orders, exact lines only ("follow me please" stays chatter). Karrz typed "wait here" in party
+// chat (2026-11-08): a bot answered "wait, got it" (BotChatReactor's acknowledgement) and nobody waited; "follow me", "come here",
+// "mount up" and "get off your mount" likewise only got a reply. The Russian lines are the ones the Russian testers use; the
+// other languages say the same orders the way players of that client type them (both Spanish forms: vosotros and ustedes).
+struct Alias { std::string_view words; std::string_view order; };
+constexpr Alias kAliases[] = {
+    // English
+    { "wait", "stay" }, { "wait here", "stay" }, { "stay here", "stay" }, { "wait for me", "stay" }, { "hold position", "stay" },
+    { "follow me", "follow" }, { "come with me", "follow" }, { "with me", "follow" }, { "come here", "come" },
+    { "mount up", "mount" }, { "get mounted", "mount" }, { "get off your mount", "dismount" },
+    { "stop dance", "stop dance" }, { "stop dancing", "stop dancing" },
+    { "stop emote", "stop emote" }, { "stop emoting", "stop emoting" },
+    // Russian
+    { "по коням", "mount" }, { "жди", "stay" }, { "стой", "stay" }, { "за мной", "follow" },
+    { "ждите", "stay" }, { "стойте", "stay" }, { "ко мне", "come" }, { "спешиться", "dismount" },
+    // German
+    { "folgt mir", "follow" }, { "folg mir", "follow" }, { "mir nach", "follow" }, { "alle mir nach", "follow" },
+    { "kommt mit", "follow" }, { "komm mit", "follow" },
+    { "wartet", "stay" }, { "wartet hier", "stay" }, { "warte hier", "stay" }, { "bleibt hier", "stay" }, { "bleib hier", "stay" },
+    { "stehen bleiben", "stay" }, { "position halten", "stay" },
+    { "kommt her", "come" }, { "komm her", "come" }, { "zu mir", "come" },
+    { "aufsitzen", "mount" }, { "aufmounten", "mount" }, { "absitzen", "dismount" }, { "abmounten", "dismount" },
+    // French
+    { "suivez-moi", "follow" }, { "suivez moi", "follow" }, { "suis-moi", "follow" }, { "suis moi", "follow" }, { "avec moi", "follow" },
+    { "attendez", "stay" }, { "attendez ici", "stay" }, { "attends ici", "stay" }, { "restez ici", "stay" }, { "reste ici", "stay" },
+    { "bougez pas", "stay" }, { "venez ici", "come" }, { "viens ici", "come" }, { "venez", "come" },
+    { "en selle", "mount" }, { "montez", "mount" }, { "pied à terre", "dismount" }, { "descendez", "dismount" },
+    // Spanish (Spain and Latin America)
+    { "seguidme", "follow" }, { "síganme", "follow" }, { "siganme", "follow" }, { "sígueme", "follow" }, { "sigueme", "follow" },
+    { "conmigo", "follow" },
+    { "esperad", "stay" }, { "esperen", "stay" }, { "esperad aquí", "stay" }, { "esperad aqui", "stay" }, { "esperen aquí", "stay" },
+    { "esperen aqui", "stay" }, { "espera aquí", "stay" }, { "espera aqui", "stay" }, { "quedaos aquí", "stay" },
+    { "quédense aquí", "stay" }, { "quedense aqui", "stay" },
+    { "venid aquí", "come" }, { "venid aqui", "come" }, { "vengan aquí", "come" }, { "vengan aqui", "come" }, { "ven aquí", "come" },
+    { "ven aqui", "come" }, { "venid", "come" }, { "vengan", "come" },
+    { "a montar", "mount" }, { "montad", "mount" }, { "monten", "mount" }, { "desmontad", "dismount" }, { "desmonten", "dismount" },
+    // Brazilian Portuguese
+    { "me sigam", "follow" }, { "sigam-me", "follow" }, { "sigam me", "follow" }, { "me segue", "follow" }, { "comigo", "follow" },
+    { "esperem", "stay" }, { "esperem aqui", "stay" }, { "fiquem aqui", "stay" }, { "fica aqui", "stay" }, { "espera aí", "stay" },
+    { "venham aqui", "come" }, { "vem aqui", "come" }, { "venham", "come" }, { "cola aqui", "come" },
+    { "montem", "mount" }, { "desmontem", "dismount" },
+    // Korean
+    { "따라와", "follow" }, { "따라와요", "follow" }, { "따라오세요", "follow" }, { "나 따라와", "follow" },
+    { "기다려", "stay" }, { "기다려요", "stay" }, { "여기서 기다려", "stay" }, { "대기", "stay" }, { "멈춰", "stay" },
+    { "이리 와", "come" }, { "이리와", "come" }, { "여기로 와", "come" }, { "이리 와요", "come" },
+    { "탈것 타", "mount" }, { "탈것 내려", "dismount" },
+    // Simplified Chinese
+    { "跟我来", "follow" }, { "跟着我", "follow" }, { "跟上", "follow" }, { "跟我走", "follow" },
+    { "在这等", "stay" }, { "原地等待", "stay" }, { "别动", "stay" }, { "待命", "stay" },
+    { "过来", "come" }, { "来这里", "come" }, { "到我这来", "come" },
+    { "上坐骑", "mount" }, { "下坐骑", "dismount" },
+    // Traditional Chinese
+    { "跟我來", "follow" }, { "跟著我", "follow" },
+    { "在這等", "stay" }, { "別動", "stay" }, { "原地待命", "stay" },
+    { "過來", "come" }, { "來這裡", "come" }, { "到我這來", "come" },
+    { "上坐騎", "mount" }, { "下坐騎", "dismount" },
+};
+
+// Cuts the end marks a line may carry: ASCII ! . and blanks, and the full-width ！ 。 of Chinese and Korean input; a leading ¡.
+std::string_view TrimMarks(std::string_view s)
+{
+    for (bool cut = true; cut && !s.empty();)
+    {
+        cut = false;
+        char const c = s.back();
+        if (c == '!' || c == '.' || c == ' ' || c == '	')
+        {
+            s.remove_suffix(1);
+            cut = true;
+        }
+        else if (s.size() >= 3 && (s.substr(s.size() - 3) == "！" || s.substr(s.size() - 3) == "。"))
+        {
+            s.remove_suffix(3);
+            cut = true;
+        }
+    }
+    while (!s.empty() && s.front() == ' ')
+        s.remove_prefix(1);
+    if (s.substr(0, 2) == "¡")
+        s.remove_prefix(2);
+    return s;
+}
+
+} // namespace
+
+std::optional<std::string> EverydayOrder(std::string_view msg)
+{
+    std::string lower(msg);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(c < 0x80 ? std::tolower(c) : c); });
+    std::string_view const said = TrimMarks(lower);
+    if (said.empty())
+        return std::nullopt;
+    for (Alias const& a : kAliases)
+        if (said == a.words)
+            return std::string(a.order);
+    return std::nullopt;
+}
+
 std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_words)
 {
     if (msg.empty() || msg.front() == ';')
@@ -39,6 +139,12 @@ std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_w
         { "summon", "passive", "defensive", "aggressive", "stance passive", "stance aggressive", "stance defensive", "stance nofight", "who", "help", "stats", "gear", "inventory",
           "quests", "quest list", "accept", "accept all", "turn in", "turnin", "share", "loot", "loot all",
           "sell grey", "repair" };
+    // The other spellings of "sell grey" the whisper takes (BotCommandParser): as a bare party line only "sell grey" was an order, so
+    // a party "s *" (the ike3 word) or "sell junk" went to the chatter and no bot sold (GitHub #41, 2026-12-01).
+    // "sell", "sell all", "sell *" and "sell everything" too: the same reporter tried them in party and nothing answered (12-02).
+    if (owner_words && (order == "sell gray" || order == "sell junk" || order == "sell trash" || order == "s *" || order == "sell your junk" ||
+                        order == "sell" || order == "sell all" || order == "sell *" || order == "sell everything"))
+        order = "sell grey";
     bool const owner_word = owner_words &&
         (std::find(kOwnerWords.begin(), kOwnerWords.end(), order) != kOwnerWords.end() || order.rfind("drop quest ", 0) == 0);
     // Formation / spacing / main tank orders carry an argument ("formation circle", "spacing tight", "set main tank X").
@@ -64,29 +170,9 @@ std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_w
         order.rfind("place ", 0) == 0 ||
         // The panel's Raid reset button (BotCommandParser::ApplyRaidResetOrder), answered once.
         order == "raid reset" || order == "reset raid";
-    // Everyday words for the two commonest orders, exact lines only ("follow me please" stays chatter). Karrz typed "wait here" in
-    // party chat (2026-11-08): a bot answered "wait, got it" (BotChatReactor's acknowledgement) and nobody waited; "follow me"
-    // likewise only got a reply. The Russian lines are the ones the Russian testers use.
-    struct Alias { std::string_view words; std::string_view order; };
-    // "come here", "mount up" and "get off your mount" likewise reached only the AI chat (Karrz, 2026-11-08).
-    static constexpr std::array<Alias, 16> kAliases = { {
-        { "wait", "stay" }, { "wait here", "stay" }, { "stay here", "stay" }, { "wait for me", "stay" }, { "hold position", "stay" },
-        { "follow me", "follow" }, { "come with me", "follow" }, { "with me", "follow" }, { "come here", "come" },
-        { "mount up", "mount" }, { "get mounted", "mount" }, { "get off your mount", "dismount" },
-        { "\xD0\xBF\xD0\xBE \xD0\xBA\xD0\xBE\xD0\xBD\xD1\x8F\xD0\xBC", "mount" },                      // "по коням"
-        { "\xD0\xB6\xD0\xB4\xD0\xB8", "stay" },                                                        // "жди"
-        { "\xD1\x81\xD1\x82\xD0\xBE\xD0\xB9", "stay" },                                                // "стой"
-        { "\xD0\xB7\xD0\xB0 \xD0\xBC\xD0\xBD\xD0\xBE\xD0\xB9", "follow" },                              // "за мной"
-    } };
     if (!arg_order && !owner_word)
-    {
-        std::string_view said = order;   // "wait here!" / "follow me." count too
-        while (!said.empty() && (said.back() == '!' || said.back() == '.' || said.back() == ' '))
-            said.remove_suffix(1);
-        for (Alias const& a : kAliases)
-            if (said == a.words)
-                return std::string(a.order);
-    }
+        if (std::optional<std::string> everyday = EverydayOrder(order))
+            return everyday;
     if (!arg_order && !owner_word && std::find(kGroupOrders.begin(), kGroupOrders.end(), order) == kGroupOrders.end())
         return std::nullopt;
     if (order == "assist")

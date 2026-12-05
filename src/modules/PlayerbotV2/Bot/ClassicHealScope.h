@@ -63,4 +63,15 @@ inline constexpr bool HybridMaySaveAlly(bool raid_rules, int patient_hp_pct, boo
     return patient_hp_pct <= kHybridSaveAlwaysPct || (patient_hp_pct <= kHybridSaveHpPct && !healer_covers);
 }
 
+// Out of combat the same paladin tops the group up when the group has no healer of its own (VempirE, row 463: a Protection paladin
+// altbot "never heals itself or the player, even out of combat at full mana"; idle:ooc_heal took healers only, so the pair ate and
+// waited between pulls). A player paladin without a healer heals between fights; the bot does so with kHybridOocHealManaPct mana or
+// more, at the healer's own top-up mark and with its spell (MaintainOocHeal), so it keeps mana for the next pull.
+inline constexpr int kHybridOocHealManaPct = 40;
+
+inline constexpr bool HybridMayTopUp(bool raid_rules, bool group_has_healer, int mana_pct)
+{
+    return !raid_rules && !group_has_healer && mana_pct >= kHybridOocHealManaPct;
+}
+
 }  // namespace Playerbot::Combat::ClassicHeal

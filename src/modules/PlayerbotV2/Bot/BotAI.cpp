@@ -236,6 +236,13 @@ void BotAI::tick(BotSnapshotView snapshot,
 {
     ++tick_count_;
 
+    // The active-emote hint is only a context hint for owner "stop":
+    // once the bot is fighting, dead, or walking, the looped pose is no
+    // longer the activity the owner means even if no EMOTE_STATE_NONE
+    // packet was ever sent.
+    if (active_emote_state() != 0 && (!snapshot.is_alive() || snapshot.in_combat() || snapshot.is_moving()))
+        clear_active_emote_state();
+
     // --- Watchdog movement-progress credit ---
     // The per-rule watchdog (note_rule_fired) counts same-rule re-fires and
     // suppresses a rule after kRuleWatchdogFireCount, but has no position

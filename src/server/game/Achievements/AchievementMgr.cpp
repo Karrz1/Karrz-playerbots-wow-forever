@@ -62,6 +62,40 @@ void AchievementMgr::CheckAllAchievementCriteria(Player* referencePlayer)
     // suppress sending packets
     for (CriteriaType criteriaType : CriteriaMgr::GetRetroactivelyUpdateableCriteriaTypes())
         UpdateCriteria(criteriaType, 0, 0, 0, nullptr, referencePlayer);
+
+    // Kill-any-creature criteria only counted as statistics before, so an achievement that needs one (Classic 1.60 Legacy
+    // challenge Novice Spelunker) stayed unearned with every criterion done. Kills are not replayed above, so such achievements
+    // are checked here once their progress is complete. Only trees whose every leaf has a loaded criterion and that hold a
+    // kill-any-creature criterion with progress are looked at, so no empty tree can complete by itself.
+    for (AchievementEntry const* achievement : sAchievementStore)
+    {
+        if (HasAchieved(achievement->ID) || achievement->Flags & ACHIEVEMENT_FLAG_COUNTER)
+            continue;
+
+        CriteriaTree const* tree = sCriteriaMgr->GetCriteriaTree(achievement->CriteriaTree);
+        if (!tree || tree->Children.empty())
+            continue;
+
+        bool everyLeafLoaded = true;
+        bool hasKillAnyCreatureProgress = false;
+        CriteriaMgr::WalkCriteriaTree(tree, [&](CriteriaTree const* node)
+        {
+            if (!node->Children.empty())
+                return;
+
+            if (!node->Criteria)
+            {
+                everyLeafLoaded = false;
+                return;
+            }
+
+            if (CriteriaType(node->Criteria->Entry->Type) == CriteriaType::KillAnyCreature && GetCriteriaProgress(node->Criteria))
+                hasKillAnyCreatureProgress = true;
+        });
+
+        if (everyLeafLoaded && hasKillAnyCreatureProgress && CanCompleteCriteriaTree(tree) && IsCompletedAchievement(achievement))
+            CompletedAchievement(achievement, referencePlayer);
+    }
 }
 
 bool AchievementMgr::HasAchieved(uint32 achievementId) const
@@ -380,6 +414,28 @@ void PlayerAchievementMgr::SendAllData(Player const* /*receiver*/) const
         if (!(achievement->Flags & ACHIEVEMENT_FLAG_ACCOUNT))
         {
             earned.Owner = _owner->GetGUID();
+            earned.VirtualRealmAddress = earned.NativeRealmAddress = _owner->m_playerData->VirtualPlayerRealm;
+        }
+    }
+
+    // Classic 1.60: the client counts Legacy Points from the challenges it sees as done, and they are the account's, so the ones
+    // another character of the account did are sent too, under that character (Player::_LoadAccountLegacyAchievements)
+    for (auto const& [achievementId, done] : _owner->GetAccountLegacyAchievements())
+    {
+        if (_completedAchievements.contains(achievementId))
+            continue;
+
+        AchievementEntry const* achievement = sAchievementStore.LookupEntry(achievementId);
+        if (!achievement || achievement->Flags & ACHIEVEMENT_FLAG_HIDDEN)
+            continue;
+
+        WorldPackets::Achievement::EarnedAchievement& earned = achievementData.Data.Earned.emplace_back();
+        earned.Id = achievementId;
+        earned.Date.SetUtcTimeFromUnixTime(done.Date);
+        earned.Date += _owner->GetSession()->GetTimezoneOffset();
+        if (!(achievement->Flags & ACHIEVEMENT_FLAG_ACCOUNT))
+        {
+            earned.Owner = done.Owner;
             earned.VirtualRealmAddress = earned.NativeRealmAddress = _owner->m_playerData->VirtualPlayerRealm;
         }
     }

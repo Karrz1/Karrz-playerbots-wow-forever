@@ -39,6 +39,10 @@ public:
         a.door_talks = {
             { 9039, 1281.14f, -282.15f, -78.14f, 9039, { 9156 } },   // Doom'rel -> the Tomb of the Seven
         };
+        // The Ring of Law: a player walking into the arena (area trigger 1526, its centre) starts it; High Justice Grimstone sends in
+        // the beasts and a gladiator, and when they are dead the north gate (ArenaGate03, 161524) opens to the stands and Pyromancer
+        // Loregrain's shrine. Without the Shadowforge Key that is the way to him, and the route takes it (0072).
+        a.enter_area_triggers = { 1526 };
         // The Shadowforge Lock (161460, lock 680) opens the Giant Doors (its SmartAI activates them), which the route goes through
         // on the way to Lord Incendius (seq 59-61) and again later; no other way leads there. It stands 66 y from the route, behind
         // the East Garrison Door (170570, the same key). The route passes that door at 11 y (seq 50), just inside the hand-door

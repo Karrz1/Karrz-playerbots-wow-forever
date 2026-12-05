@@ -1483,7 +1483,11 @@ uint32 PickCombatManaItem(BotSnapshotView const& s, GroupSnapshotView const* g, 
     // 2-minute cooldown, not by stock, and a bot that waits for 35% fires them late (MC Geddon n8 run 3: potion and rune both at 33% about
     // 60 s in, the next ones ready at 180 s, the kill at 159 s, four healers dry for the last 30 s).
     bool const long_fight = raid_healer && BossFight(s) && g->member_count() > kLongBossFightGroupSize;
-    int32 const ceiling = long_fight ? 100 : raid_healer ? kHealerManaItemCeilingPct : 20;
+    // Scoon's DPS patch: a damage caster in a raid boss fight uses its items the same way, as soon as the restore fits in what the pool is
+    // missing. At the 20% gate the items came so late that their 2-minute cooldowns were half spent on an empty bar (dps_scorecard_raid 0.1.40:
+    // fire, elemental, affliction, destruction and balance shot their wands 21-29 s of 120, at 8% mana or less).
+    bool const raid_caster = !raid_healer && g && BossFight(s) && (s.is_in_raid() || s.in_raid_group());
+    int32 const ceiling = (long_fight || raid_caster) ? 100 : raid_healer ? kHealerManaItemCeilingPct : 20;
     if (mana > ceiling)
         return 0;
     if (CombatConsumableUsedRecently(s))
@@ -1493,7 +1497,7 @@ uint32 PickCombatManaItem(BotSnapshotView const& s, GroupSnapshotView const* g, 
     {
         if (!item)
             return false;
-        if (!raid_healer)
+        if (!raid_healer && !raid_caster)
             return true;
         int64 const room = int64(max_mana) * (100 - mana) / 100;   // mana the pool is missing
         return mana <= kBossHealerManaItemPct || int64(Classify(item).restore_mana) <= room;

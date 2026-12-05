@@ -17,6 +17,7 @@
 
 #include "WorldSession.h"
 #include "CharacterCache.h"
+#include "ClassicSetRole.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
 #include "Group.h"
@@ -249,11 +250,14 @@ void WorldSession::HandlePartyInviteResponseOpcode(WorldPackets::Party::PartyInv
             group->RemoveInvite(leader);
             group->Create(leader);
             sGroupMgr->AddGroup(group);
+            sScriptMgr->OnGroupCreate(group, group->GetLeaderGUID());
         }
 
         // Everything is fine, do it, PLAYER'S GROUP IS SET IN ADDMEMBER!!!
         if (!group->AddMember(GetPlayer()))
             return;
+
+        sScriptMgr->OnGroupMemberAccepted(group, GetPlayer());
 
         group->BroadcastGroupUpdate();
     }
@@ -331,6 +335,19 @@ void WorldSession::HandleSetRoleOpcode(WorldPackets::Party::SetRole& packet)
     WorldPackets::Party::RoleChangedInform roleChangedInform;
 
     Group* group = GetPlayer()->GetGroup(packet.PartyIndex);
+
+    ClassicSetRole::Request request;
+    request.InGroup = group != nullptr;
+    request.TargetIsSelf = packet.TargetGUID == GetPlayer()->GetGUID();
+    request.TargetIsMember = group && group->IsMember(packet.TargetGUID);
+    request.SenderIsLeaderOrAssistant = group && (group->IsLeader(GetPlayer()->GetGUID()) || group->IsAssistant(GetPlayer()->GetGUID()));
+    request.Role = packet.Role;
+    if (!ClassicSetRole::IsAllowed(request))
+    {
+        TC_LOG_DEBUG("network", "CMSG_SET_ROLE: {} may not set role {} on {}, ignored", GetPlayerInfo(), uint32(packet.Role), packet.TargetGUID.ToString());
+        return;
+    }
+
     uint8 oldRole = group ? group->GetLfgRoles(packet.TargetGUID) : 0;
     if (oldRole == packet.Role)
         return;
@@ -346,6 +363,7 @@ void WorldSession::HandleSetRoleOpcode(WorldPackets::Party::SetRole& packet)
         group->BroadcastPacket(roleChangedInform.Write(), false);
         group->SetLfgRoles(packet.TargetGUID, packet.Role);
         GroupFinderListings::OnGroupChanged(group);     // the group's Group Finder post in Discord shows the new role
+        sScriptMgr->OnGroupMemberRoleSet(group, GetPlayer()->GetGUID(), packet.TargetGUID, oldRole, packet.Role);
     }
     else
         SendPacket(roleChangedInform.Write());
@@ -480,7 +498,10 @@ void WorldSession::HandleConvertRaidOpcode(WorldPackets::Party::ConvertRaid& pac
 
     // New 4.x: it is now possible to convert a raid to a group if member count is 5 or less
     if (packet.Raid)
+    {
         group->ConvertToRaid();
+        group->SetRaidChosenByLeader(true);
+    }
     else
         group->ConvertToGroup();
 }

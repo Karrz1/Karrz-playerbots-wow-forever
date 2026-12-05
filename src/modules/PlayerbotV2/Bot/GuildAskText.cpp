@@ -55,16 +55,28 @@ bool HasPhrase(std::string const& norm, char const* phrase)
 }
 
 // One-word guild invite asks.
+// Korean and Chinese write no space between words: their parts match anywhere in the line (only Hangul / Hanzi parts, so an
+// English word never matches one).
+bool AnyPart(std::string const& norm, std::initializer_list<char const*> list)
+{
+    for (char const* l : list)
+        if (norm.find(l) != std::string::npos)
+            return true;
+    return false;
+}
+
 bool IsGuildInviteWord(std::vector<std::string> const& words)
 {
     return AnyExact(words, { "ginv", "ginvite", "guildinvite", "гинв", "гинвайт" });
 }
 
-bool HasGuildWord(std::vector<std::string> const& words)
+bool HasGuildWord(std::vector<std::string> const& words, std::string const& norm)
 {
     // guild, guilds, guildie, guildy; gild (a common typo); гильдия / гильдию / гильдии, гилд / гилда / гилду, клан / клана;
     // "ги" is how Russian players write guild in chat ("в ги").
-    return AnyPrefix(words, { "guild", "gild", "гильд", "гилд", "клан" }) || AnyExact(words, { "ги" });
+    // German: gilde / gilden / gildeneinladung.
+    return AnyPrefix(words, { "guild", "gild", "гильд", "гилд", "клан", "hermandad", "gremio", "clan" }) || AnyExact(words, { "ги" })
+        || AnyPart(norm, { "길드", "公会", "公會" });
 }
 
 bool HasAskWord(std::vector<std::string> const& words, std::string const& norm)
@@ -82,18 +94,37 @@ bool HasAskWord(std::vector<std::string> const& words, std::string const& norm)
     if (AnyPrefix(words, { "пригла", "инв", "вступ", "прими", "приня", "возьм", "взять", "добав", "кинь", "кину", "пусти", "впусти",
                            "ищу", "пожалуйст" }))
         return true;
-    return AnyExact(words, { "можно", "хочу", "плиз", "пж", "пжл", "пжлст" });
+    if (AnyExact(words, { "можно", "хочу", "плиз", "пж", "пжл", "пжлст" }))
+        return true;
+    // German: einladen / einladung / lad mich ein, aufnehmen, beitreten, bitte, darf ich, kann ich, will, suche, platz.
+    if (AnyPrefix(words, { "einlad", "aufnehm", "beitret", "beitritt" }))
+        return true;
+    if (AnyExact(words, { "lad", "bitte", "will", "suche", "platz", "nimmst", "nehmt" }) || HasPhrase(norm, "darf ich") ||
+        HasPhrase(norm, "kann ich"))
+        return true;
+    // French, Spanish, Portuguese ("invit..." above covers inviter / invitar / invítame): rejoindre, unirme, entrar, convite.
+    if (AnyPrefix(words, { "rejoin", "intègr", "integr", "recrut", "uni", "entr", "convid", "convit", "aceit", "acept" }))
+        return true;
+    if (AnyExact(words, { "svp", "stp", "porfa", "porfavor", "pfv", "pf", "quiero", "quero", "veux", "voudrais", "puedo", "posso",
+                          "peux", "cherche", "busco", "procuro", "place", "lugar", "vaga" }) ||
+        HasPhrase(norm, "por favor") || HasPhrase(norm, "s il te plait") || HasPhrase(norm, "s il vous plait"))
+        return true;
+    return AnyPart(norm, { "초대", "가입", "들어가", "받아", "邀请", "邀請", "加入", "拉我", "收人", "进公会", "進公會" });
 }
 
 // About the sender's own guild, or a no.
 bool IsExcluded(std::vector<std::string> const& words, std::string const& norm)
 {
-    if (AnyExact(words, { "my", "our", "mine", "мою", "моя", "моей", "мой", "нашу", "наша", "нашей", "наш", "свою", "своя" }))
+    if (AnyExact(words, { "my", "our", "mine", "мою", "моя", "моей", "мой", "нашу", "наша", "нашей", "наш", "свою", "своя",
+                          "meine", "meiner", "unsere", "unserer", "ma", "mon", "notre", "nuestra", "nuestro", "mi", "minha", "nossa",
+                          "meu", "nosso" }))
         return true;
-    if (AnyExact(words, { "dont", "not", "never", "nah", "нет", "неа" }))
+    if (AnyExact(words, { "dont", "not", "never", "nah", "нет", "неа", "nicht", "nie", "nee", "nö", "keine", "kein",
+                          "non", "pas", "jamais", "nunca", "não", "nao" }))
         return true;
     return HasPhrase(norm, "no thanks") || HasPhrase(norm, "no thx") || HasPhrase(norm, "не хочу") || HasPhrase(norm, "не надо") ||
-           HasPhrase(norm, "не нужно") || HasPhrase(norm, "не буду");
+           HasPhrase(norm, "не нужно") || HasPhrase(norm, "не буду") ||
+           HasPhrase(norm, "no gracias") || HasPhrase(norm, "no quiero") || AnyPart(norm, { "싫어", "괜찮아요", "不用", "不要", "不想" });
 }
 
 } // namespace
@@ -160,7 +191,7 @@ bool IsJoinRequest(std::string const& norm)
         return false;
     if (IsGuildInviteWord(words))
         return true;
-    return HasGuildWord(words) && HasAskWord(words, norm);
+    return HasGuildWord(words, norm) && HasAskWord(words, norm);
 }
 
 bool IsShortYes(std::string const& norm)
@@ -175,7 +206,9 @@ bool IsShortYes(std::string const& norm)
     return AnyExact(words, { "yes", "yeah", "yea", "yep", "yup", "ya", "y", "sure", "ok", "okay", "k", "pls", "plz", "please", "inv",
                              "invite", "go", "da",
                              "да", "ага", "угу", "давай", "давайте", "конечно", "хочу", "го", "инв", "инвайт", "плиз", "пж",
-                             "пожалуйста", "можно" });
+                             "пожалуйста", "можно",
+                             "oui", "ouais", "sí", "si", "claro", "vale", "sim", "pode", "bora", "ㅇㅇ", "ㅇㅋ" })
+        || AnyPart(norm, { "네", "응", "좋아", "好啊", "好的", "可以", "要", "好喔" });
 }
 
 } // namespace Playerbot::V2::GuildAsk

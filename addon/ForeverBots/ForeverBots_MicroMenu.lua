@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_MicroMenu: keeps the Housing Dashboard and Adventure Guide buttons off the micro menu (public issue #18).
 

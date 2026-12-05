@@ -598,10 +598,29 @@ void DoSaveAlly(ApPredicateContext const& ctx, BotIntentEmitter& e)
     ClassicHeal::EmitHeal(ctx.bot, ctx.group, e, FastHeal(ctx), ClassicHeal::PickPatient(ctx));
 }
 
+// A protection paladin heals itself when nobody else will (VempirE, row 382: "as tank, not even self-heals"; the tank rules had
+// no heal but Lay on Hands): at 35 % or under, with mana for it and no living healer of its group on its map, the fast heal
+// (Flash of Light, before level 20 Holy Light) on itself. With a healer there the tank keeps hitting and the healer heals it.
+bool ShouldTankSelfHeal(ApPredicateContext const& ctx)
+{
+    if (ctx.bot.hp_pct() > 35 || ManaPct(ctx) < 15 || !Ready(ctx, FastHeal(ctx)))
+        return false;
+    if (auto const* members = ctx.group.members())
+        for (GroupMemberSummary const& m : *members)
+            if (m.guid != ctx.bot.raw().guid && m.role == Role::Healer && m.online && m.is_alive && m.map_id == ctx.bot.map_id())
+                return false;
+    return true;
+}
+void DoTankSelfHeal(ApPredicateContext const& ctx, BotIntentEmitter& e)
+{
+    e.cast(FastHeal(ctx), ctx.bot.raw().guid);
+}
+
 ApRule const kTankRules[] = {
     { ShouldDivineShield,        DoDivineShield,        "classic_pal_tank:divine_shield" },
     { ShouldDivineProtection,    DoDivineProtection,    "classic_pal_tank:divine_protection" },
     { ShouldSelfLayOnHands,      DoSelfLayOnHands,      "classic_pal_tank:lay_on_hands" },
+    { ShouldTankSelfHeal,        DoTankSelfHeal,        "classic_pal_tank:self_heal" },
     { ShouldSaveAlly,            DoSaveAlly,            "classic_pal_tank:save_ally" },
     { ShouldRighteousFury,       DoRighteousFury,       "classic_pal_tank:righteous_fury" },
     { ShouldPaladinAura,         DoPaladinAura,         "classic_pal_tank:aura" },
@@ -634,7 +653,9 @@ bool ShouldRetJudgement(ApPredicateContext const& ctx)
 // own cooldown, refreshing Judgement effects with Sacred Arbiter. Mana-hungry (215 at rank 8), so only with mana to spare.
 bool ShouldRetHolyStrike(ApPredicateContext const& ctx)
 {
-    return HasLiveTarget(ctx) && ManaPct(ctx) >= 30 && (Ready(ctx, HOLY_STRIKE) && ctx.bot.victim_in_spell_range(HOLY_STRIKE));
+    // Scoon's DPS patch: 15% (was 30). At 30 the 0.1.40 scorecard ret struck 12 times in 120 s and half its damage was white swings;
+    // the judgements, Sanctified Judgement and the raid's Blessing of Wisdom give the mana back.
+    return HasLiveTarget(ctx) && ManaPct(ctx) >= 15 && (Ready(ctx, HOLY_STRIKE) && ctx.bot.victim_in_spell_range(HOLY_STRIKE));
 }
 void DoHolyStrike(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(HOLY_STRIKE, ctx.bot.victim()); }
 
@@ -655,7 +676,10 @@ void DoRetSelfHeal(ApPredicateContext const& ctx, BotIntentEmitter& e)
 
 bool ShouldRetConsecration(ApPredicateContext const& ctx)
 {
-    return ctx.bot.in_combat() && ctx.bot.enemies_within(8.0f) >= 3 && ManaPct(ctx) >= 40
+    // Scoon's DPS patch: also on a single boss with half the mana or more. Ret's damage is its weapon (0.1.40 scorecard: 47% white swings,
+    // 23% Seal of Command, Holy Strike on its cooldown) and the scorecard refills its mana at 45%, so the spare mana went unused.
+    bool const single_boss = Classic::BossFight(ctx.bot) && ctx.bot.enemies_within(8.0f) >= 1 && ManaPct(ctx) >= 50;
+    return ctx.bot.in_combat() && (ctx.bot.enemies_within(8.0f) >= 3 || single_boss) && ManaPct(ctx) >= 40
         && Ready(ctx, CONSECRATION)
         // Ret: not over a sheep, an unpulled mob or mobs the tank has not secured.
         && AoeSafeAroundSelf(ctx.bot, 8.0f, /*damaging*/ true, /*tank*/ false, "Consecration", CONSECRATION);

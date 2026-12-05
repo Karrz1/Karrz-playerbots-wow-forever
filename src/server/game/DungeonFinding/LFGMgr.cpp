@@ -1013,6 +1013,7 @@ void LFGMgr::MakeNewGroup(LfgProposal const& proposal)
             ObjectGuid gguid = grp->GetGUID();
             SetState(gguid, LFG_STATE_PROPOSAL);
             sGroupMgr->AddGroup(grp);
+            sScriptMgr->OnGroupCreate(grp, grp->GetLeaderGUID());
         }
         else if (group != grp)
         {

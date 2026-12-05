@@ -218,7 +218,9 @@ void DispatchInGroup(BotAI& ai,
     // When THIS bot is leader AND any non-bot human is in the group,
     // hand over leadership. Picks the first non-bot human in the
     // member list (stable enough; could be refined to prefer owner).
-    if (group.leader() == snapshot.raw().guid)
+    // A self bot is that human: it keeps the lead (selfbot-loot af59c: it handed the group to the other player at once, then counted
+    // as led by him and left every corpse of the party).
+    if (group.leader() == snapshot.raw().guid && !snapshot.raw().plays_as_human)
     {
         BotRegistry& reg_promote = Services::Registry();
         ObjectGuid promote_target;
@@ -414,6 +416,17 @@ void DispatchInGroup(BotAI& ai,
                 : DungeonAdvice{};
             ObjectGuid pick;
             int32 best_hp = std::numeric_limits<int32>::max();
+            // Never a crowd-controlled mob, nor one that carries another icon: a mob has one icon, so the skull would take the
+            // moon off the mage's sheep, the mage lets it go and the DPS open on it (brd_loregrain af127, 30 Nov: 2 s after
+            // Polymorph landed on an Anvilrage Soldier the pre-pull found it under another icon, the mage was released, the rogue
+            // hit it and it killed the mage). A leader calls the skull on what the group is killing, never on what it is holding.
+            auto skull_ok = [&](NearbyUnit const& u) -> bool
+            {
+                if (u.is_cc_locked) return false;
+                for (uint8 m = 0; m < 7; ++m)
+                    if (group.raid_mark(m) == u.guid) return false;
+                return true;
+            };
             // Priority pass.
             if (!advice.high_priority_kill_entries.empty())
             {
@@ -423,7 +436,7 @@ void DispatchInGroup(BotAI& ai,
                     bool prio = false;
                     for (uint32_t e : advice.high_priority_kill_entries)
                         if (e == u.entry) { prio = true; break; }
-                    if (!prio) continue;
+                    if (!prio || !skull_ok(u)) continue;
                     if (u.hp < best_hp) { best_hp = u.hp; pick = u.guid; }
                 }
             }
@@ -439,7 +452,7 @@ void DispatchInGroup(BotAI& ai,
                 for (auto const& u : snapshot.raw().combat.attackers)
                 {
                     if (u.hp <= 0) continue;
-                    if (is_env_ignored(u.entry)) continue;
+                    if (is_env_ignored(u.entry) || !skull_ok(u)) continue;
                     if (u.hp < best_hp) { best_hp = u.hp; pick = u.guid; }
                 }
             }
@@ -451,7 +464,7 @@ void DispatchInGroup(BotAI& ai,
                 for (auto const& u : snapshot.raw().combat.nearby_enemies)
                 {
                     if (u.hp <= 0 || !u.unit_in_combat) continue;
-                    if (is_env_ignored(u.entry)) continue;
+                    if (is_env_ignored(u.entry) || !skull_ok(u)) continue;
                     if (u.hp < best_hp) { best_hp = u.hp; pick = u.guid; }
                 }
             if (!pick.IsEmpty())
@@ -468,6 +481,8 @@ void DispatchInGroup(BotAI& ai,
                     ai.note_action_retry(BotAI::ActionKind::RaidIcon,
                                          pick.GetCounter(), icon_now);
                     ai.set_last_rule_fired("ingroup:auto_skull");
+                    TC_LOG_INFO("playerbot.v2", "[raid_pull] {} calls the skull on entry {} ({})", snapshot.name(),
+                                pick.GetEntry(), pick.GetCounter());
                 }
             }
         }

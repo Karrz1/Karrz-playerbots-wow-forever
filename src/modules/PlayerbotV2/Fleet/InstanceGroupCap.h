@@ -3,7 +3,7 @@
 // holds, and the group never grows past it.
 // Playerbot.Behavior.InstanceGroupCap (default off). Header-only so the `.bot` command table and the
 // fleet share one rule. An instance uses the map's own data (MapDifficulty MaxPlayers, then the Map
-// entry), falling back to 5 for a dungeon and 40 for a raid. Outside an instance (open world) the cap is
+// entry, raised by the core's Instance.MaxPlayers.Dungeon/Raid), falling back to 5 for a dungeon and 40 for a raid. Outside an instance (open world) the cap is
 // Playerbot.Behavior.OpenWorldGroupCap (default 5, a normal party): raid bots are called inside the raid.
 // Battleground and arena maps are not capped here (the battleground has its own limits).
 #pragma once
@@ -45,7 +45,8 @@ inline uint32 InstanceGroupCapFor(Player const* owner, std::string* map_name = n
             *map_name = "This instance";
     }
     InstanceMap const* im = map->ToInstanceMap();
-    uint32 cap = im ? im->GetMaxPlayers() : 0;
+    // What the instance lets in (InstanceMap::CannotEnter): the map's own size, raised by Instance.MaxPlayers.Dungeon/Raid.
+    uint32 cap = im ? im->GetPlayerCapacity() : 0;
     // A raid is as big as the map says: the difficulty row can name a smaller flex size than the 40-player classic raid
     // the map is (Molten Core refused a 10-bot add, playtest 2026-10-08), so the larger of the two counts.
     if (map->IsRaid() && map->GetEntry() && map->GetEntry()->MaxPlayers > 0)

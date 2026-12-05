@@ -31,8 +31,9 @@ struct FinderDungeonInfo
 // a map (Scarlet Monastery has four, Dire Maul six, Gnomeregan, Uldaman, Stratholme and Maraudon two or three).
 // The WoW Forever dungeons follow (activity ids from the 70938 client's GroupFinderActivity.db2: 894-897, and 1978-1980, 1985 and
 // 1986 in its section the extractor decrypted). They are entered by a server areatrigger whose action teleports to the landing named
-// here, the same spot a player's own walk through the door lands on. City of Dalaran (896) is left out: it has no way in yet.
-inline constexpr std::array<FinderDungeonInfo, 33> kFinderDungeons = {{
+// here, the same spot a player's own walk through the door lands on. City of Dalaran (896) has no door: its Sewer Grate in
+// Alterac teleports to the sewer landing 1104130 (world 2026_11_22_71), the one used here.
+inline constexpr std::array<FinderDungeonInfo, 34> kFinderDungeons = {{
     { 203776, "Wailing Caverns",               "wc",                       228 },
     { 204032, "Scholomance",                   "scholo",                  2567 },
     { 204288, "Ragefire Chasm",                "rfc",                     2230 },
@@ -60,6 +61,7 @@ inline constexpr std::array<FinderDungeonInfo, 33> kFinderDungeons = {{
     { 214272, "Upper Blackrock Spire",         "ubrs",                    1468 },
     { 228864, "Excavation Site: Wetlands",     "excav excavation dig",       0, 1104104 },
     { 229120, "Ruins of Lordaeron",            "rol lordaeron",              0, 1104100 },
+    { 229376, "City of Dalaran",               "dalaran dal cod",            0, 1104130 },
     { 229632, "Hall of Thanes",                "hot thanes",                 0, 1104102 },
     { 506368, "The Shaper's Terrace",          "shapers terrace",            0, 1104128 },
     { 506624, "Blackmaw Hold",                 "blackmaw bmh",               0, 1104126 },

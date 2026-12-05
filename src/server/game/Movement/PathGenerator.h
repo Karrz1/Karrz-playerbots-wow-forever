@@ -24,8 +24,10 @@
 #include "MoveSplineInitArgs.h"
 #include "dtQueryFilterTC.h"
 #include <G3D/Vector3.h>
+#include <vector>
 
 class WorldObject;
+struct ClosedDoorShape;
 
 // Unlocks the nav lock the calling thread still holds after a caught hardware fault skipped its destructor (MapUpdater). No-op otherwise.
 TC_GAME_API void ReleaseNavLockAfterFault();
@@ -33,8 +35,12 @@ TC_GAME_API void ReleaseNavLockAfterFault();
 // 74*4.0f=296y number_of_points*interval = max_path_len
 // this is way more than actual evade range
 // I think we can safely cut those down even more
-#define MAX_PATH_LENGTH         74
-#define MAX_POINT_PATH_LENGTH   74
+#define DEFAULT_PATH_LENGTH         74
+#define DEFAULT_POINT_PATH_LENGTH   74
+// Bot players walk far travel legs (Westfall to the Deadmines entrance) that the 74 polygon budget cut short, so the bot stopped
+// partway. Their paths may use up to 512 polygons and points (512*4.0f = 2048y); every other unit keeps the default above.
+#define MAX_PATH_LENGTH             512
+#define MAX_POINT_PATH_LENGTH       512
 
 #define SMOOTH_PATH_STEP_SIZE   4.0f
 #define SMOOTH_PATH_SLOP        0.3f
@@ -73,17 +79,49 @@ class TC_GAME_API PathGenerator
         // Sources that keep out of liquid (see SetLiquidRouteCheck): the last CalculatePath found only a route through liquid,
         // no land route exists.
         bool IsWetRoute() const { return _wetRoute; }
+        // Why the last BuildPointPath added no swim down to a destination under the water (nullptr: it did, or none was asked).
+        // Empty when the dive leg was built or never needed.
+        std::string const& DiveRefusal() const { return _diveRefusal; }
+        // Why the last path came back incomplete (empty when it did not, or for a reason not named here).
+        std::string const& IncompleteReason() const { return _incompleteReason; }
 
         // Optional check (set by a module): returns true when `source` should keep out of liquid and `path` touches liquid.
         // CalculatePath then searches a land-only route and keeps it when it is dry, else keeps the first route (IsWetRoute).
-        using LiquidRouteCheck = bool(*)(WorldObject const* source, Movement::PointsArray const& path);
+        // `waterPolys`: the corridor runs over navmesh water polygons past its first one (the liquid probes miss some of them).
+        using LiquidRouteCheck = bool(*)(WorldObject const* source, Movement::PointsArray const& path, bool waterPolys);
         static void SetLiquidRouteCheck(LiquidRouteCheck check) { _liquidRouteCheck = check; }
+        // Optional adjustment (set by a module): moves the points of a finished route whose corridor runs over navmesh water
+        // polygons, for a source whose body does not belong on those polygons (a bot swims under the surface they lie on). The
+        // first point is the source's own place and stays where it is; a moved last point becomes the route's actual end.
+        // Called on the thread that calculates the path.
+        using WaterRouteAdjust = void(*)(WorldObject const* source, Movement::PointsArray& path);
+        static void SetWaterRouteAdjust(WaterRouteAdjust adjust) { _waterRouteAdjust = adjust; }
+        // This path goes straight at its target whatever the source's liquid preference (a charge): no land-only search.
+        void SetIgnoreLiquidRouteCheck(bool ignore) { _ignoreLiquidRouteCheck = ignore; }
+
+        // Optional check (set by a module): which closed doors `source`'s paths must not run through. The navmesh is baked
+        // without game objects, so its corridors cross doors whatever their state. For such a source CalculatePath looks for a
+        // closed door on each leg of the route and searches again with the door's polygon left out, up to
+        // MAX_CLOSED_DOOR_DETOURS times; when the target lies only behind a closed door the result is PATHFIND_NOPATH.
+        // Live reads the map's game object models, so only on the source map's update thread or the world thread while the maps
+        // are still; anywhere else Published tests the doors the map last published (Map::GetPublishedClosedDoors), leaving out
+        // those planned through (ClosedDoorShape::PlanThrough).
+        enum class ClosedDoorTest : uint8
+        {
+            None,
+            Live,
+            Published
+        };
+        using ClosedDoorCheck = ClosedDoorTest(*)(WorldObject const* source);
+        static void SetClosedDoorCheck(ClosedDoorCheck check) { _closedDoorCheck = check; }
+        // The last CalculatePath left out at least one closed door, or found the target only behind one (then PATHFIND_NOPATH).
+        bool AvoidedClosedDoor() const { return _avoidedClosedDoor; }
         bool CalculatePath(float destX, float destY, float destZ, bool forceDest = false);
         bool IsInvalidDestinationZ(WorldObject const* target) const;
 
         // option setters - use optional
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
-        void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH); }
+        void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), _maxPointPathLimit); }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
 
         // result getters
@@ -113,6 +151,7 @@ class TC_GAME_API PathGenerator
     private:
 
         dtPolyRef _pathPolyRefs[MAX_PATH_LENGTH];   // array of detour polygon references
+        bool CrossesWaterPolys() const;
         uint32 _polyLength;                         // number of polygons in the path
 
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
@@ -126,7 +165,9 @@ class TC_GAME_API PathGenerator
 
         bool _useStraightPath;  // type of path will be generated
         bool _forceDestination; // when set, we will always arrive at given point
-        uint32 _pointPathLimit; // limit point path size; min(this, MAX_POINT_PATH_LENGTH)
+        uint32 _pointPathLimit; // limit point path size; min(this, _maxPointPathLimit)
+        uint32 _polyPathLimit;      // polygon budget of findPath/raycast: DEFAULT_PATH_LENGTH, MAX_PATH_LENGTH for a bot player
+        uint32 _maxPointPathLimit;  // point budget ceiling: DEFAULT_POINT_PATH_LENGTH, MAX_POINT_PATH_LENGTH for a bot player
         bool _useRaycast;       // use raycast if true for a straight line path
 
         G3D::Vector3 _startPosition;        // {x, y, z} of current location
@@ -142,9 +183,20 @@ class TC_GAME_API PathGenerator
         // following). See dtQueryFilterTC.h.
         dtQueryFilterTC _filter;  // use single filter for all movements, update it when needed
         bool _avoidWater = false;
+        bool _ignoreLiquidRouteCheck = false;
         bool _wetRoute = false;
+        std::string _diveRefusal;
+        std::string _incompleteReason;
+        bool _avoidedClosedDoor = false;
         bool CalculatePathImpl(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
+        bool CalculateLiquidAwarePath(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
+        bool FindClosedDoorOnPath(G3D::Vector3& hit, std::vector<ClosedDoorShape> const* publishedDoors) const;
+        bool FinishPath(bool ok);
+        bool SinkSwimRoute(G3D::Vector3 const& start, G3D::Vector3 const& end);
         static LiquidRouteCheck _liquidRouteCheck;
+        static WaterRouteAdjust _waterRouteAdjust;
+        static ClosedDoorCheck _closedDoorCheck;
+        static constexpr uint32 MAX_CLOSED_DOOR_DETOURS = 6;
 
     public:
         // Per-pathfind opt-out from the road-cost bonus. When set, this
@@ -169,7 +221,7 @@ class TC_GAME_API PathGenerator
         void SetStartPosition(G3D::Vector3 const& point) { _startPosition = point; }
         void SetEndPosition(G3D::Vector3 const& point) { _actualEndPosition = point; _endPosition = point; }
         void SetActualEndPosition(G3D::Vector3 const& point) { _actualEndPosition = point; }
-        void NormalizePath();
+        void NormalizePath(bool meshPoints = true);
 
         void Clear()
         {
@@ -183,6 +235,7 @@ class TC_GAME_API PathGenerator
 
         dtPolyRef GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* Point, float* Distance = nullptr) const;
         dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
+        dtPolyRef PreferPolyAtHeight(float const* point, float const* extents, dtPolyRef nearestRef, float* nearestPoint) const;
         bool HaveTile(G3D::Vector3 const& p) const;
 
         void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
@@ -196,8 +249,9 @@ class TC_GAME_API PathGenerator
 
         // smooth path aux functions
         uint32 FixupCorridor(dtPolyRef* path, uint32 npath, uint32 maxPath, dtPolyRef const* visited, uint32 nvisited);
+        // steerPos carries startPos's height; steerPosHeight is the steer point's own height on the navmesh.
         bool GetSteerTarget(float const* startPos, float const* endPos, float minTargetDist, dtPolyRef const* path, uint32 pathSize, float* steerPos,
-                            unsigned char& steerPosFlag, dtPolyRef& steerPosRef);
+                            unsigned char& steerPosFlag, dtPolyRef& steerPosRef, float& steerPosHeight);
         dtStatus FindSmoothPath(float const* startPos, float const* endPos,
                               dtPolyRef const* polyPath, uint32 polyPathSize,
                               float* smoothPath, int* smoothPathSize, uint32 maxSmoothPathSize);

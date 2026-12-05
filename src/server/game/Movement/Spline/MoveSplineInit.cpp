@@ -30,12 +30,15 @@ namespace Movement
 {
     namespace
     {
-        // A unit whose movement the client has to merge with its own (a bot, or a pet / guardian of a player): these get plain, short,
-        // walkable splines (see the Launch notes). Pets of human players share the treatment: the same client assert hit a hunter pet
-        // ("Unit(Pet-...), count(11) index(4), mergePathResult(10)", WSG Alliance ramp, 2026-10-08).
+        // A unit whose movement the owning client authors itself: a player (a bot driven by monster moves) or a unit under direct
+        // client control via UNIT_FLAG_POSSESSED (possess / vehicle charms set it in Unit::SetCharmedBy together with client control).
+        // Ordinary player pets are NOT here: they emit a Pet-type GUID and the client merges their splines freely. An official-realm
+        // capture (build 71139) shows ~70% of pet-follow splines replaced mid-flight with no preceding stop, identical to creature
+        // movers. Routing pets through this path made them stutter; the 2026-10-08 hunter-pet assert is treated as the same
+        // player-side merge anomaly, not a reason to hold pets back.
         bool PlayerSideUnit(Unit const* unit)
         {
-            return unit->IsPlayer() || unit->GetCharmerOrOwnerGUID().IsPlayer();
+            return unit->IsPlayer() || unit->HasUnitFlag(UNIT_FLAG_POSSESSED);
         }
     }
 
@@ -155,7 +158,18 @@ namespace Movement
                 // facing only (MoveSpline::splineIsFacingOnly), turn, animation and transport enter/exit splines in place keep the
                 // unit's own position twice
                 if (args.facing.type != MONSTER_MOVE_NORMAL || args.turnData || args.animTier || args.flags.TransportEnter || args.flags.TransportExit)
+                {
                     args.path.push_back(args.path[0]);
+                    // A stationary facing-only spline is a pure turn: official capture packets carry flags=0 for
+                    // these. Steering/FastSteering on a zero-length path is malformed and the client discards
+                    // the packet - the pet never turns at all.
+                    if (args.facing.type != MONSTER_MOVE_NORMAL)
+                    {
+                        args.flags.Steering = false;
+                        args.flags.FastSteering = false;
+                        args.flags.CanSwim = false;
+                    }
+                }
                 else
                 {
                     // nothing to move to, end the current movement instead
@@ -224,8 +238,7 @@ namespace Movement
             thread_local std::unordered_map<uint64, uint32> s_lastSplineMs;
             uint32 const nowMs = getMSTime();
             uint32& last = s_lastSplineMs[unit->GetGUID().GetCounter()];
-            // A pet re-paths every follow step: its window is shorter so it does not stop and start continuously.
-            bool const recent = last != 0 && (nowMs - last) < (unit->IsPlayer() ? 3000u : 1000u);
+            bool const recent = last != 0 && (nowMs - last) < 3000u;
             if (!move_spline.Finalized() || recent)
                 MoveSplineInit(unit).Stop(true);
             last = nowMs;

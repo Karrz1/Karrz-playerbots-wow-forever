@@ -50,6 +50,7 @@
 #include "PhasingHandler.h"
 #include "PoolMgr.h"
 #include "QueryPackets.h"
+#include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
@@ -58,6 +59,7 @@
 #include "Util.h"
 #include "Vignette.h"
 #include "World.h"
+#include "WorldSession.h"
 #include <G3D/Box.h>
 #include <G3D/CoordinateFrame.h>
 #include <G3D/Quat.h>
@@ -965,9 +967,13 @@ void GameObject::AddToWorld()
             else
                 GetMap()->InsertGameObjectModel(*m_model);
         }
+        if (GetGoType() == GAMEOBJECT_TYPE_DOOR)
+            GetMap()->AddDoor(this);    // published for paths searched off the map thread (Map::PublishClosedDoors)
 
         EnableCollision(toggledState);
         WorldObject::AddToWorld();
+
+        sScriptMgr->OnGameObjectAddWorld(this);
     }
 }
 
@@ -983,6 +989,7 @@ void GameObject::RemoveFromWorld()
         if (m_model)
             if (GetMap()->ContainsGameObjectModel(*m_model))
                 GetMap()->RemoveGameObjectModel(*m_model);
+        GetMap()->RemoveDoor(this);
 
         // If linked trap exists, despawn it
         if (GameObject* linkedTrap = GetLinkedTrap())
@@ -993,6 +1000,10 @@ void GameObject::RemoveFromWorld()
         if (m_spawnId)
             Trinity::Containers::MultimapErasePair(GetMap()->GetGameObjectBySpawnIdStore(), m_spawnId, this);
         GetMap()->GetObjectsStore().Remove<GameObject>(this);
+
+        // Last, after WorldObject::RemoveFromWorld cleared IsInWorld(). Do not despawn, delete or remove this
+        // gameobject from the hook. Never keep the pointer for later: defer by GUID and look it up again next update.
+        sScriptMgr->OnGameObjectRemoveWorld(this);
     }
 }
 
@@ -1767,7 +1778,14 @@ void GameObject::Update(uint32 diff)
             }
 
             if (!m_respawnDelayTime)
+            {
+                // A consumable chest a script summoned with no despawn time (Archaedas' Ancient Treasure in Uldaman) is used up once
+                // looted. Left in the world it went straight from not ready back to ready with fresh loot (no restock timer), so it
+                // could be looted again and again (Discord, Gefest666)
+                if (GetGoType() == GAMEOBJECT_TYPE_CHEST && GetGOInfo()->IsDespawnAtAction() && !m_spawnedByDefault && !m_spawnId)
+                    Delete();
                 return;
+            }
 
             if (!m_spawnedByDefault)
             {
@@ -2399,6 +2417,12 @@ bool GameObject::ActivateToQuest(Player const* target) const
     {
         case GAMEOBJECT_TYPE_QUESTGIVER:
         {
+            // A quest giver object with its own gossip can always be clicked, as on live: the Un'Goro Crystal Pylons
+            // (164955-164957) offer "Examine the pylon" to players on The Northern/Eastern/Western Pylon (4285/4287/4288),
+            // quests they do not give or end. Gated on quest status only, they could be clicked in GM mode only.
+            if (GetGOInfo()->questgiver.gossipID)
+                return true;
+
             if ((target->GetQuestDialogStatus(this) & ~QuestGiverStatusFutureMask) != QuestGiverStatus::None)
                 return true;
             break;
@@ -2408,6 +2432,14 @@ bool GameObject::ActivateToQuest(Player const* target) const
             // Chests become inactive while not ready to be looted
             if (getLootState() == GO_NOT_READY)
                 return false;
+
+            // Excavation Tools also drops the item that offers quest 86613.
+            // Enable the first interaction before the collection objective exists.
+            if (GetEntry() == 665282 && target->GetQuestStatus(86613) == QUEST_STATUS_NONE
+                && !target->HasItemCount(278049, 1, true))
+                if (Quest const* quest = sObjectMgr->GetQuestTemplate(86613))
+                    if (target->CanTakeQuest(quest, false))
+                        return true;
 
             // scan GO chest with loot including quest items
             if (target->GetQuestStatus(GetGOInfo()->chest.questID) == QUEST_STATUS_INCOMPLETE
@@ -2527,10 +2559,17 @@ void GameObject::ActivateObject(GameObjectActions action, int32 param, WorldObje
         case GameObjectActions::Open:
             if (unitCaster)
                 Use(unitCaster);
+            // A gameobject's own script (a lever, a lock, a torch) opening a door or button has no unit to "use" it with, and the
+            // open was dropped: the Shadowfang Keep cell levers, the Blackrock Depths Shadowforge Lock and every other ported lever
+            // script did nothing. A door or button needs no user to open (Use() calls the same thing for them).
+            else if (GetGoType() == GAMEOBJECT_TYPE_DOOR || GetGoType() == GAMEOBJECT_TYPE_BUTTON)
+                UseDoorOrButton(0, false, nullptr);
             break;
         case GameObjectActions::OpenAndUnlock:
             if (unitCaster)
                 UseDoorOrButton(0, false, unitCaster);
+            else if (GetGoType() == GAMEOBJECT_TYPE_DOOR || GetGoType() == GAMEOBJECT_TYPE_BUTTON)
+                UseDoorOrButton(0, false, nullptr);
             RemoveFlag(GO_FLAG_LOCKED);
             break;
         case GameObjectActions::Close:
@@ -2698,16 +2737,32 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
         playerUser->PlayerTalkClass->ClearMenus();
         if (AI()->OnGossipHello(playerUser))
+        {
+            // the AI handled the use: tell the scripts, also when the AI removed the gameobject as part of that use
+            sScriptMgr->OnGameObjectUse(this, playerUser);
+            return;
+        }
+
+        // the AI did not handle the use, but it may have removed the gameobject: a removed one takes no further use
+        if (!IsInWorld())
             return;
     }
 
     // If cooldown data present in template
     if (uint32 cooldown = GetGOInfo()->GetCooldown())
     {
-        if (m_cooldownTime > GameTime::GetGameTime())
+        if (m_cooldownTime > GameTime::GetGameTimeMS())
             return;
 
         m_cooldownTime = GameTime::GetGameTimeMS() + cooldown * IN_MILLISECONDS;
+    }
+
+    // the use passed the checks above: tell the scripts, and stop if a script removed the gameobject
+    if (Player* usingPlayer = user->ToPlayer())
+    {
+        sScriptMgr->OnGameObjectUse(this, usingPlayer);
+        if (!IsInWorld())
+            return;
     }
 
     switch (GetGoType())
@@ -2733,6 +2788,12 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
             Player* player = user->ToPlayer();
             if (!player)
                 return;
+
+            // A player using this chest again while its loot window is still open: close that window first, as SendLoot would.
+            // Closing an emptied vein reopens it (TryReopenChest) and frees its loot, so doing it inside SendLoot below built the
+            // loot response from freed memory. Done here, the reopened vein also gets its new loot in this same use.
+            if (player->GetLootByWorldObjectGUID(GetGUID()))
+                player->GetSession()->DoLootReleaseAll();
 
             GameObjectTemplate const* info = GetGOInfo();
             if (!m_loot && info->GetLootId())
@@ -2815,6 +2876,12 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
                 AddUniqueUse(player);
             }
+
+            // Classic: a chest someone else opened first still shows its remaining items, and the quest items this player needs,
+            // to the next player who opens it. The loot was filled for the first opener only, so later players got an empty window
+            // (Discord 2026-10-27: quest objects and treasure chests sometimes give nothing).
+            if (m_loot && !m_loot->HasAllowedLooter(player->GetGUID()))
+                m_loot->FillNotNormalLootFor(player);
 
             if (getLootState() != GO_ACTIVATED)
                 SetLootState(GO_ACTIVATED, player);
@@ -2908,6 +2975,9 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
                     itr->second = user->GetGUID(); //this slot in now used by player
                     user->NearTeleportTo(x_lowest, y_lowest, GetPositionZ(), GetOrientation());
                     user->SetStandState(UnitStandStateType(UNIT_STAND_STATE_SIT_LOW_CHAIR + info->chair.chairheight));
+                    // sitting on a bench by a campfire starts the camp rest, as sitting on the ground does (see WorldSession::UpdateCampfireRest)
+                    if (Player* player = user->ToPlayer())
+                        player->GetSession()->UpdateCampfireRest(UNIT_STAND_STATE_SIT_LOW_CHAIR + info->chair.chairheight);
                     if (info->chair.triggeredEvent)
                         GameEvents::Trigger(info->chair.triggeredEvent, user, this);
                     return;
@@ -3270,10 +3340,13 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
                 if (targetPlayer->GetLevel() < targetLevels->MaxLevel)
                     return;
 
-            if (info->entry == 194097)
-                spellId = 61994;                            // Ritual of Summoning
-            else
-                spellId = 59782;                            // Summoning Stone Effect
+            // Classic 1.60 (WoW Forever): meeting stones don't summon; Blizzard ruled summoning stones out ("easy quick access to
+            // teleports shrink the world"). A warlock's Ritual of Summoning is the only summon. The Wrath summoning spell 59782 is not
+            // in the Forever client either.
+            if (info->entry != 194097)
+                return;
+
+            spellId = 61994;                                // Ritual of Summoning
 
             break;
         }
@@ -3984,10 +4057,29 @@ void GameObject::SetLootState(LootState state, Unit* unit)
     }
 }
 
+bool GameObject::IsMiningVein() const
+{
+    LockEntry const* lock = sLockStore.LookupEntry(GetGOInfo()->GetLockId());
+    if (!lock)
+        return false;
+
+    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+        if (lock->Type[i] == LOCK_KEY_SKILL && (lock->Index[i] == LOCKTYPE_MINING || lock->Index[i] == LOCKTYPE_MINING_2))
+            return true;
+
+    return false;
+}
+
 void GameObject::RollChestOpens()
 {
     GameObjectTemplate const* goInfo = GetGOInfo();
     m_goValue.Chest.MaxOpens = urand(goInfo->chest.minRestock, std::max(goInfo->chest.minRestock, goInfo->chest.maxRestock));
+
+    // Rate.Mining.Amount (worldserver.conf, 1 = normal, 2 = double): how many times a mining vein can be mined before it is gone
+    float miningRate = sWorld->getRate(RATE_MINING_AMOUNT);
+    if (miningRate != 1.0f && IsMiningVein())
+        m_goValue.Chest.MaxOpens = std::max<uint32>(1, uint32(std::lround(std::max<uint32>(1, m_goValue.Chest.MaxOpens) * miningRate)));
+
     m_goValue.Chest.Opens = 0;
 }
 
@@ -4160,6 +4252,8 @@ void GameObject::EnableCollision(bool enable)
         GetMap()->InsertGameObjectModel(*m_model);*/
 
     m_model->EnableCollision(enable);
+    if (IsInWorld() && GetGoType() == GAMEOBJECT_TYPE_DOOR)
+        GetMap()->MarkClosedDoorsChanged();
 }
 
 void GameObject::UpdateModel()
@@ -4186,6 +4280,8 @@ void GameObject::UpdateModel()
         if (modelCollisionEnabled)
             m_model->EnableCollision(modelCollisionEnabled);
     }
+    if (GetGoType() == GAMEOBJECT_TYPE_DOOR)
+        GetMap()->MarkClosedDoorsChanged();
 
     switch (GetGoType())
     {
@@ -4401,6 +4497,8 @@ void GameObject::UpdateModelPosition()
         GetMap()->RemoveGameObjectModel(*m_model);
         m_model->UpdatePosition();
         GetMap()->InsertGameObjectModel(*m_model);
+        if (GetGoType() == GAMEOBJECT_TYPE_DOOR)
+            GetMap()->MarkClosedDoorsChanged();
     }
 }
 
@@ -4685,6 +4783,7 @@ public:
     int64 GetPackedRotation() const override { return _owner->GetPackedLocalRotation(); }
     float GetScale() const override { return _owner->GetObjectScale(); }
     void DebugVisualizeCorner(G3D::Vector3 const& corner) const override { _owner->SummonCreature(1, corner.x, corner.y, corner.z, 0, TEMPSUMMON_MANUAL_DESPAWN); }
+    bool IsDoor() const override { return _owner->GetGoType() == GAMEOBJECT_TYPE_DOOR; }
 
 private:
     GameObject* _owner;

@@ -1,4 +1,5 @@
 ﻿#include "BotSnapshotView.h"
+#include "SelfControl.h"
 #include "SpellMgr.h"
 #include "Log.h"
 #include "SpellInfo.h"
@@ -453,6 +454,12 @@ float BotSnapshotView::spell_min_range(uint32 spell_id, NearbyUnit const& t) con
     float min = si->GetMinRange(false);
     if (si->RangeEntry->Flags & SPELL_RANGE_RANGED)
         min += std::max(1.5f + t.combat_reach + 4.0f / 3.0f, 5.0f);   // DEFAULT_PLAYER_COMBAT_REACH + target reach + 4/3, at least NOMINAL_MELEE_RANGE
+    // Spell::CalcMinMaxRange's other branch: a range entry without the ranged flag that has a minimum gets both combat reaches added.
+    // This client's Hunter Range (114, Auto Shot and every shot) has no flags, so against Blazeroar the core's dead zone was 8 + 1.5 + his
+    // reach while this said 8: the hunter "stepped back" to 12 y, still inside, and the core sent it in to melee in front of him
+    // (alcaz_full af70c 2026-11-25, killed by Flame Breath).
+    else if (min > 0.0f)
+        min += 1.5f + t.combat_reach;                                   // DEFAULT_PLAYER_COMBAT_REACH + target reach
     return min;
 }
 
@@ -788,8 +795,8 @@ NearbyUnit const* BotSnapshotView::hostile_unit(ObjectGuid guid) const
 BotSnapshotView::ThreatHold BotSnapshotView::threat_hold(ObjectGuid target, float opening_lead,
                                                          float max_ratio) const
 {
-    // No tank in the group (or we ARE the tank): nobody to hold for.
-    if (s_->combat.group_tank.IsEmpty() || s_->combat.group_tank == s_->guid)
+    // No tank in the group (or we ARE the tank): nobody to hold for. A self bot's player with threat awareness off: never held.
+    if (s_->combat.group_tank.IsEmpty() || s_->combat.group_tank == s_->guid || !self_allows(SelfControl::Threat))
         return ThreatHold::None;
     NearbyUnit const* u = hostile_unit(target);
     if (!u || u->is_player || u->hp <= 0 || !u->has_threat_list)
@@ -820,6 +827,8 @@ BotSnapshotView::ThreatHold BotSnapshotView::threat_hold(ObjectGuid target, floa
 
 NearbyUnit const* BotSnapshotView::loose_attacker(float range) const
 {
+    if (!self_allows(SelfControl::Aggro))
+        return nullptr;   // a self bot tank whose player picks up the loose mobs himself
     const float r2 = range * range;
     NearbyUnit const* best = nullptr;
     float best_d2 = r2;
@@ -840,6 +849,8 @@ NearbyUnit const* BotSnapshotView::loose_attacker(float range) const
 
 size_t BotSnapshotView::loose_attackers_within(float range) const
 {
+    if (!self_allows(SelfControl::Aggro))
+        return 0;
     const float r2 = range * range;
     size_t n = 0;
     for (auto const& e : s_->combat.nearby_enemies)

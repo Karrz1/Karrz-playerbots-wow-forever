@@ -32,6 +32,9 @@
 #include "Bot/ThreatDiscipline.h"
 #include "Group/GroupSnapshot.h"
 #include "SharedDefines.h"
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 namespace Playerbot::Combat {
 
@@ -106,6 +109,26 @@ bool FireBuild(ApPredicateContext const& ctx)
     return ctx.bot.knows_spell(PYROBLAST) || ctx.bot.knows_spell(COMBUSTION);
 }
 
+// Scoon's DPS patch: the Forever Arcane mage (talent tree of the client data, Arcane Blast row 3, Arcane Wrath row 4). Arcane Blast 400574
+// (trainer ranks 1239696-1239700) puts a stack of 400573 on the mage each cast (classic_spell_mage_arcane_blast): a share of Intellect as
+// spell damage for every spell, +100% Arcane Blast cost per stack, 4 stacks, 18 s counted from the first stack (a new stack keeps the
+// time left). Missile Barrage 400588 gives 400589: the next Arcane Missiles fires faster. Heating Up 400624 (Fire row 4) stacks 400625 on
+// Fireball / Fire Blast / Scorch crits. Rotation as the Forever guides give it: 4 Arcane Blast stacks up, Pyroblast at 3 Heating Up,
+// Arcane Wrath on cooldown, Arcane Missiles on Missile Barrage, Fireball as the filler when the build has Heating Up (else Frostbolt).
+// Before this the Arcane mage knew none of them (its build stopped at 19 points) and cast only Frostbolt.
+constexpr uint32 ARCANE_BLAST          = 400574;
+constexpr uint32 ARCANE_BLAST_BUFF     = 400573;
+constexpr uint32 MISSILE_BARRAGE_BUFF  = 400589;
+constexpr uint32 HEATING_UP_TALENT     = 400624;
+constexpr uint8  ARCANE_BLAST_MAX      = 4;
+
+bool ArcaneBuild(ApPredicateContext const& ctx)
+{
+    if (!ctx.bot.knows_spell(ARCANE_BLAST)) return false;
+    uint32 const spec = ctx.bot.spec();
+    return spec == 62 || (spec == 0 && !FireBuild(ctx));
+}
+
 // Fire talents -> Fireball; else Frostbolt; Fireball before Frostbolt is
 // trained; Arcane Missiles only if nothing else is known. A school the victim
 // resists (the raid school hint: a Red Drakonid's fire, a Blue one's frost) is
@@ -115,6 +138,7 @@ uint32 NukeSpell(ApPredicateContext const& ctx)
     bool const fire_build = FireBuild(ctx);
     auto usable = [&](uint32 spell) { return ctx.bot.knows_spell(spell) && !SchoolHint::VictimAvoids(ctx, spell); };
     if (fire_build && usable(FIREBALL)) return FIREBALL;
+    if (ArcaneBuild(ctx) && ctx.bot.knows_spell(HEATING_UP_TALENT) && usable(FIREBALL)) return FIREBALL;
     if (usable(FROSTBOLT))              return FROSTBOLT;
     if (usable(FIREBALL))               return FIREBALL;
     if (usable(ARCANE_MISSILES))        return ARCANE_MISSILES;
@@ -294,11 +318,101 @@ void DoBlizzard(ApPredicateContext const& ctx, BotIntentEmitter& e)
         e.cast_at(BLIZZARD, v->x, v->y, v->z);
 }
 
+// Flamestrike (trainer rank 1 at 16): a 3 s cast on a ground point, a direct hit on every enemy within 5 yd (SpellEffect radius index 8)
+// and 8 s of burning ground, one per mage at a time. It is the mage's only area spell at range before Blizzard (20): without it a level
+// 16-19 mage nuked one mob of every pack (RU Discord, БудьМужиком, 11-23: "mage bots use AoE only sometimes"; dps-measure-1127: the
+// level 20 mage cast no area spell on the first two five-mob packs). Blizzard goes first when ready; Flamestrike fills in where it
+// cannot (not trained yet, or the mana for the channel is short) and is not recast over its own burning ground (8 s per mage).
+constexpr uint32 FLAMESTRIKE = 2120;
+constexpr float kFlamestrikeRadius = 5.0f;
+constexpr int kFlamestrikeMinTargets = 3;
+constexpr uint32 kFlamestrikeBurnMs = 8000;
+std::mutex g_flamestrikeMutex;
+std::unordered_map<uint64, uint32> g_flamestrikeLastMs;   // mage -> when its last Flamestrike went out
+
+// [mage_aoe]: why a mage with a pack in reach of Flamestrike does not cast it (mageaoe-1201: no cast and no log on two five-mob packs).
+// Once in 5 s per mage; only with 3+ enemies in the area, so a single-target fight logs nothing.
+void NoteFlamestrikeHeld(ApPredicateContext const& ctx, int n, char const* why, NearbyUnit const* hazard = nullptr)
+{
+    static std::mutex mx;
+    static std::unordered_map<uint64, uint32> last;
+    uint32 const now = ctx.bot.published_at_ms();
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        uint32& at = last[ctx.bot.guid().GetCounter()];
+        if (at != 0 && now - at < 5000u)
+            return;
+        at = now ? now : 1;
+        if (last.size() > 4096)
+            last.clear();
+    }
+    TC_LOG_INFO("playerbot.v2", "[mage_aoe] {} holds Flamestrike: {} enemies within {:.0f}y of the target, {}{}{} (mana {}%, moving {}, knows {})",
+        ctx.bot.name(), n, kFlamestrikeRadius, why, hazard ? " entry " : "", hazard ? std::to_string(hazard->entry) : std::string(),
+        ManaPct(ctx), ctx.bot.is_moving(), ctx.bot.knows_spell(FLAMESTRIKE));
+}
+
+bool ShouldFlamestrike(ApPredicateContext const& ctx)
+{
+    NearbyUnit const* v = ctx.bot.victim_info();
+    if (!v || !HasLiveTarget(ctx) || !ctx.bot.in_combat() || ctx.bot.raw().raid_order.no_aoe)
+        return false;
+    uint8 const fire = BotIntentEmitter::SpellSchoolMaskOf(FLAMESTRIKE, 0);
+    PveOrder const& po = ctx.bot.raw().pve_order;
+    int n = 0, fighting = 0;
+    float const r2 = kFlamestrikeRadius * kFlamestrikeRadius;
+    for (NearbyUnit const& u : ctx.bot.nearby_enemies())
+    {
+        if (u.hp <= 0 || u.untargetable || u.is_pacified || u.is_player || !u.unit_in_combat) continue;
+        ++fighting;
+        float const dx = u.x - v->x, dy = u.y - v->y, dz = u.z - v->z;
+        if (dx * dx + dy * dy + dz * dz > r2) continue;
+        if (PveOrder::SchoolHint const* h = po.school_hint_for(u.guid); h && (h->avoid_mask & fire)) continue;
+        ++n;
+    }
+    if (n < kFlamestrikeMinTargets)
+    {
+        if (fighting >= kFlamestrikeMinTargets && ctx.bot.knows_spell(FLAMESTRIKE))
+            NoteFlamestrikeHeld(ctx, n, ("too few in the area, " + std::to_string(fighting) + " fighting").c_str());
+        return false;
+    }
+    if (!ctx.bot.knows_spell(FLAMESTRIKE)) { NoteFlamestrikeHeld(ctx, n, "not trained"); return false; }
+    if (ctx.bot.is_moving()) { NoteFlamestrikeHeld(ctx, n, "moving"); return false; }
+    if (ManaPct(ctx) < 30) { NoteFlamestrikeHeld(ctx, n, "mana under 30%"); return false; }
+    if (!ctx.bot.is_ready(FLAMESTRIKE)) { NoteFlamestrikeHeld(ctx, n, "not ready"); return false; }
+    if (!ctx.bot.victim_in_spell_range(FLAMESTRIKE)) { NoteFlamestrikeHeld(ctx, n, "target out of range"); return false; }
+    {
+        std::lock_guard<std::mutex> lock(g_flamestrikeMutex);
+        auto const it = g_flamestrikeLastMs.find(ctx.bot.guid().GetCounter());
+        if (it != g_flamestrikeLastMs.end() && ctx.bot.published_at_ms() - it->second < kFlamestrikeBurnMs)
+            return false;   // the last one still burns
+    }
+    AoeHazard const h = FindAoeHazard(ctx.bot, v->x, v->y, v->z, kFlamestrikeRadius, /*damaging*/ true, /*caster_is_tank*/ false, FLAMESTRIKE);
+    if (h.unit)
+    {
+        NoteFlamestrikeHeld(ctx, n, AoeHazardName(h.kind), h.unit);
+        return false;
+    }
+    return true;
+}
+void DoFlamestrike(ApPredicateContext const& ctx, BotIntentEmitter& e)
+{
+    NearbyUnit const* v = ctx.bot.victim_info();
+    if (!v)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(g_flamestrikeMutex);
+        if (g_flamestrikeLastMs.size() > 4096)
+            g_flamestrikeLastMs.clear();
+        g_flamestrikeLastMs[ctx.bot.guid().GetCounter()] = ctx.bot.published_at_ms();
+    }
+    e.cast_at(FLAMESTRIKE, v->x, v->y, v->z);
+}
+
 bool ShouldFireBlast(ApPredicateContext const& ctx)
 {
     // Instant but on the global cooldown and mana-hungry: worth it while moving (a hard cast cannot run) or as a filler for a fire
     // build with mana to spare; a frost / arcane mage standing still casts its main spell instead.
-    bool const fire_build = FireBuild(ctx);
+    bool const fire_build = FireBuild(ctx) || (ArcaneBuild(ctx) && ctx.bot.knows_spell(HEATING_UP_TALENT));
     return HasLiveTarget(ctx) && ManaPct(ctx) >= 25 && (ctx.bot.is_moving() || (fire_build && ManaPct(ctx) >= 50))
         && (Ready(ctx, FIRE_BLAST) && ctx.bot.victim_in_spell_range(FIRE_BLAST));
 }
@@ -366,15 +480,35 @@ constexpr uint32 FINGERS_OF_FROST_STACKS = 400670;
 // list casts Pyroblast at 3 stacks; before that the bot never cast Pyroblast at all.
 constexpr uint32 HEATING_UP_BUFF         = 400625;
 
+// Scoon's DPS patch: Forever's Ice Lance is also the Frost row 3 talent 1312002 (the client trait tree); the mage casts whichever it knows.
+constexpr uint32 ICE_LANCE_TALENT        = 1312002;
+uint32 IceLanceSpell(ApPredicateContext const& ctx)
+{
+    return ctx.bot.knows_spell(ICE_LANCE) ? ICE_LANCE : ICE_LANCE_TALENT;
+}
 bool ShouldIceLanceFingers(ApPredicateContext const& ctx)
 {
-    return ctx.bot.aura_stacks(FINGERS_OF_FROST_STACKS) == 1 && ctx.bot.current_cast_spell_id() == 0 && NukeUsable(ctx, ICE_LANCE);
+    return ctx.bot.aura_stacks(FINGERS_OF_FROST_STACKS) == 1 && ctx.bot.current_cast_spell_id() == 0 && NukeUsable(ctx, IceLanceSpell(ctx));
 }
-void DoIceLanceFingers(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(ICE_LANCE, ctx.bot.victim()); }
+void DoIceLanceFingers(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(IceLanceSpell(ctx), ctx.bot.victim()); }
+
+bool ShouldArcaneBlastStack(ApPredicateContext const& ctx)
+{
+    return ArcaneBuild(ctx) && ctx.bot.aura_stacks(ARCANE_BLAST_BUFF) < ARCANE_BLAST_MAX && ctx.bot.current_cast_spell_id() == 0
+        && (!ctx.bot.is_moving() || ctx.bot.has_aura(PRESENCE_OF_MIND)) && NukeUsable(ctx, ARCANE_BLAST);
+}
+void DoArcaneBlastStack(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(ARCANE_BLAST, ctx.bot.victim()); }
+
+bool ShouldMissileBarrage(ApPredicateContext const& ctx)
+{
+    return ctx.bot.has_aura(MISSILE_BARRAGE_BUFF) && ctx.bot.current_cast_spell_id() == 0 && !ctx.bot.is_moving()
+        && NukeUsable(ctx, ARCANE_MISSILES);
+}
+void DoMissileBarrage(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(ARCANE_MISSILES, ctx.bot.victim()); }
 
 bool ShouldPyroblastHeatingUp(ApPredicateContext const& ctx)
 {
-    return FireBuild(ctx) && ctx.bot.aura_stacks(HEATING_UP_BUFF) >= 3 && !ctx.bot.is_moving()
+    return (FireBuild(ctx) || ArcaneBuild(ctx)) && ctx.bot.aura_stacks(HEATING_UP_BUFF) >= 3 && !ctx.bot.is_moving()
         && ctx.bot.current_cast_spell_id() == 0 && NukeUsable(ctx, PYROBLAST);
 }
 void DoPyroblastHeatingUp(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(PYROBLAST, ctx.bot.victim()); }
@@ -392,10 +526,42 @@ void DoWand(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(SHOOT_W
 // Polymorph: Beasts / Humanoids / Critters. In a group an add of a 3+ mob pull (never the kill target,
 // the tank's target or a boss); solo an extra attacker. See PickGroupCC.
 constexpr uint32 POLYMORPH = 118;
+// A pack the group fights is one the mage's area spell can burn down: 3+ enemies in combat within the area of Blizzard (8 yd, when
+// trained) or Flamestrike (5 yd) round the mage's target, and the pick for Polymorph standing inside it. A sheep there holds every
+// area spell off for the whole pull (mageaoe-1201 r2: "crowd_controlled entry 589" four times, no Flamestrike on the first pack;
+// RU Discord 11-23: "mage bots use AoE only sometimes"), so the mage burns the pack instead. A pick outside the area (a caster at
+// range) is still sheeped: the area spell does not reach it. Group play only; a solo mage keeps its sheep on the second attacker.
+bool PackForAreaSpell(ApPredicateContext const& ctx, ObjectGuid cc_pick)
+{
+    auto const* members = ctx.group.members();
+    NearbyUnit const* v = ctx.bot.victim_info();
+    if (!members || members->size() < 2 || !v || ctx.bot.raw().raid_order.no_aoe || ManaPct(ctx) < 30)
+        return false;
+    float radius = 0.0f;
+    if (ctx.bot.knows_spell(BLIZZARD)) radius = kBlizzardRadius;
+    else if (ctx.bot.knows_spell(FLAMESTRIKE)) radius = kFlamestrikeRadius;
+    if (radius <= 0.0f)
+        return false;
+    float const r2 = radius * radius;
+    int n = 0;
+    bool pick_inside = false;
+    for (NearbyUnit const& u : ctx.bot.nearby_enemies())
+    {
+        if (u.hp <= 0 || u.untargetable || u.is_pacified || u.is_player || !u.unit_in_combat) continue;
+        float const dx = u.x - v->x, dy = u.y - v->y, dz = u.z - v->z;
+        if (dx * dx + dy * dy + dz * dz > r2) continue;
+        ++n;
+        if (u.guid == cc_pick) pick_inside = true;
+    }
+    return pick_inside && n >= 3;
+}
+
 bool ShouldCrowdControl(ApPredicateContext const& ctx)
 {
-    return HasLiveTarget(ctx) && ctx.bot.in_combat() && !ctx.bot.is_moving() && ManaPct(ctx) >= 15
-        && Ready(ctx, POLYMORPH) && !PickGroupCC(ctx, POLYMORPH).IsEmpty();
+    if (!(HasLiveTarget(ctx) && ctx.bot.in_combat() && !ctx.bot.is_moving() && ManaPct(ctx) >= 15 && Ready(ctx, POLYMORPH)))
+        return false;
+    ObjectGuid const pick = PickGroupCC(ctx, POLYMORPH);
+    return !pick.IsEmpty() && !PackForAreaSpell(ctx, pick);
 }
 void DoCrowdControl(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
@@ -418,11 +584,14 @@ ApRule const kMageRules[] = {
     { ShouldCombustion,      DoCombustion,      "classic_mage:combustion" },
     { ShouldArcaneExplosion, DoArcaneExplosion, "classic_mage:arcane_explosion" },
     { ShouldBlizzard,        DoBlizzard,        "classic_mage:blizzard" },
+    { ShouldFlamestrike,     DoFlamestrike,     "classic_mage:flamestrike" },
     { ShouldScorch,          DoScorch,          "classic_mage:scorch" },
     { ShouldIceLanceFingers, DoIceLanceFingers, "classic_mage:ice_lance_fingers" },
+    { ShouldArcaneBlastStack, DoArcaneBlastStack, "classic_mage:arcane_blast_stack" },
     { ShouldPyroblastHeatingUp, DoPyroblastHeatingUp, "classic_mage:pyroblast_heating_up" },
-    { ShouldSchoolNuke,      DoSchoolNuke,      "classic_mage:school_nuke" },
     { ShouldArcaneWrath,     DoArcaneWrath,     "classic_mage:arcane_wrath" },
+    { ShouldMissileBarrage,  DoMissileBarrage,  "classic_mage:arcane_missiles_barrage" },
+    { ShouldSchoolNuke,      DoSchoolNuke,      "classic_mage:school_nuke" },
     { ShouldFireBlast,       DoFireBlast,       "classic_mage:fire_blast" },
     { ShouldNuke,            DoNuke,            "classic_mage:nuke" },
     { ShouldWand,            DoWand,            "classic_mage:wand" },

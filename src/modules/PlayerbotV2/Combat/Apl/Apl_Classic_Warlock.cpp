@@ -168,7 +168,10 @@ bool ShouldLifeTap(ApPredicateContext const& ctx)
 {
     // Taps before the nukes stop (the wand floor is 35 %): tapping at 25 % left the 25-35 % band to the wand, a warlock that shot instead of
     // converting health into the mana for more bolts (parity t3: 47 s of 180 not casting, 6 mana refills).
-    return ManaPct(ctx) <= std::max<int32>(25, NukeManaFloor(ctx)) && ctx.bot.hp_pct() >= 60 && Ready(ctx, LIFE_TAP);
+    // Scoon's DPS patch: in a group (healers) the warlock taps down to 40% health, solo at 60% as before. At 60 the 0.1.40 scorecard
+    // warlocks shot their wands 22-28 s of 120: three or four taps took them to 60% and the healers did not top them off in time.
+    int32 const hp_floor = ctx.bot.in_group() ? 40 : 60;
+    return ManaPct(ctx) <= std::max<int32>(25, NukeManaFloor(ctx)) && ctx.bot.hp_pct() >= hp_floor && Ready(ctx, LIFE_TAP);
 }
 void DoLifeTap(ApPredicateContext const&, BotIntentEmitter& e) { e.cast(LIFE_TAP); }
 

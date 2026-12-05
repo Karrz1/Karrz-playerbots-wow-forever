@@ -54,6 +54,8 @@
 
 #pragma once
 
+#include "Bot/SelfControl.h"
+
 #include "../ApRotation.h"
 #include "Bot/SpellFamily.h"
 #include "Bot/BotIntentEmitter.h"
@@ -140,9 +142,18 @@ inline float Dist2(float ax, float ay, float az, float bx, float by, float bz)
     return dx * dx + dy * dy + dz * dz;
 }
 
+// The mana the heal planning works with: a self bot's player with mana management off heals as with full mana (no smaller ranks, no
+// skipped top-ups, no raid low-mana hold).
+inline int32 PlanManaPct(BotSnapshotView const& s);
+
 inline int32 ManaPct(BotSnapshotView const& s)
 {
     return s.max_power(0) > 0 ? s.power_pct(0) : 100;
+}
+
+inline int32 PlanManaPct(BotSnapshotView const& s)
+{
+    return s.self_allows(SelfControl::ManaManagement) ? ManaPct(s) : 100;
 }
 
 // The mana-efficiency rules apply (see the header comment): any group inside a raid or 5-man instance map
@@ -266,8 +277,10 @@ inline bool InLos(BotSnapshotView const& s, ObjectGuid guid)
     return true;
 }
 
+// aura_due: what the patient's own periodic auras deal it before a slow heal lands (GroupMemberSummary::aura_damage_due), counted
+// whole with the swings (armour does not take it).
 inline Patient MakePatient(BotSnapshotView const& s, ObjectGuid guid, int64 hp, int64 max_hp,
-                           float x, float y, float z, bool tank)
+                           float x, float y, float z, bool tank, int64 aura_due = 0)
 {
     Patient p;
     p.guid   = guid;
@@ -279,7 +292,7 @@ inline Patient MakePatient(BotSnapshotView const& s, ObjectGuid guid, int64 hp, 
         return p;
     // Swings are pre-armour; a tank in plate (or bear form) takes roughly half of that.
     int64 const swings = IncomingMelee(s, guid, x, y, z);
-    p.incoming   = std::min<int64>(tank ? swings / 2 : swings, hp);
+    p.incoming   = std::min<int64>((tank ? swings / 2 : swings) + std::max<int64>(aura_due, 0), hp);
     p.actual_pct = int32(hp * 100 / max_hp);
     p.hp_pct     = int32((hp - p.incoming) * 100 / max_hp);
     return p;
@@ -289,11 +302,12 @@ inline Patient MakePatient(BotSnapshotView const& s, ObjectGuid guid, int64 hp, 
 inline Patient SelfPatient(BotSnapshotView const& s, GroupSnapshotView const& g)
 {
     bool tank = false;
+    int64 aura_due = 0;
     if (auto const* members = g.members())
         for (GroupMemberSummary const& m : *members)
-            if (m.guid == s.guid()) { tank = IsTank(s, m); break; }
+            if (m.guid == s.guid()) { tank = IsTank(s, m); aura_due = m.aura_damage_due; break; }
     float x, y, z; s.position(x, y, z);
-    return MakePatient(s, s.guid(), s.hp(), s.max_hp(), x, y, z, tank);
+    return MakePatient(s, s.guid(), s.hp(), s.max_hp(), x, y, z, tank, aura_due);
 }
 
 // Patient data for a specific unit (the bot or a group member).
@@ -305,7 +319,7 @@ inline Patient PatientFor(BotSnapshotView const& s, GroupSnapshotView const& g, 
     {
         for (GroupMemberSummary const& m : *members)
             if (m.guid == guid)
-                return MakePatient(s, m.guid, m.hp, m.max_hp, m.x, m.y, m.z, IsTank(s, m));
+                return MakePatient(s, m.guid, m.hp, m.max_hp, m.x, m.y, m.z, IsTank(s, m), m.aura_damage_due);
         // A member's pet (PickPatient pet case).
         for (GroupMemberSummary const& m : *members)
             if (m.pet_alive && m.pet_guid == guid)
@@ -714,7 +728,7 @@ inline Patient PickPatient(BotSnapshotView const& s, GroupSnapshotView const& g,
             bool const tank = IsTank(s, m);
             int32 const pct = m.hp_pct();
             if (!tank && pct >= kEmergencyPct && !InLos(s, m.guid)) continue;
-            Patient const mp = MakePatient(s, m.guid, m.hp, m.max_hp, m.x, m.y, m.z, tank);
+            Patient const mp = MakePatient(s, m.guid, m.hp, m.max_hp, m.x, m.y, m.z, tank, m.aura_damage_due);
             // A warlock's own Life Tap is intentional damage: not a reason for a heal until he is low (playtest, live MC 2026-10-10).
             if (raid && LifeTapSkip(m.cls == CLASS_WARLOCK, tank, mp.actual_pct, mp.incoming))
                 continue;
@@ -873,7 +887,7 @@ inline bool NeedsFastHeal(Patient const& p)
 // kRaidLowManaCeilPct alone (direct heals and HoTs alike).
 inline bool RaidLowManaHold(BotSnapshotView const& s, Patient const& p)
 {
-    if (!RaidHealing(s) || ManaPct(s) >= kRaidLowManaPct || p.actual_pct <= kRaidLowManaCeilPct || !Classic::BossFight(s))
+    if (!RaidHealing(s) || PlanManaPct(s) >= kRaidLowManaPct || p.actual_pct <= kRaidLowManaCeilPct || !Classic::BossFight(s))
         return false;
     if (RaidLogDue(HealLogKey(s, HealLogKind::LowMana), s.published_at_ms(), 10000u))
         TC_LOG_INFO("playerbot.v2", "[raid_heal] {} low mana ({}%) in a boss fight: holds heals on members above {}% and HoTs on non-tanks",
@@ -885,7 +899,7 @@ inline bool RaidLowManaHold(BotSnapshotView const& s, Patient const& p)
 // kRaidLowManaPct mana only on a tank at or under kRaidLowManaCeilPct.
 inline bool HotAllowed(BotSnapshotView const& s, GroupSnapshotView const& g, ObjectGuid target)
 {
-    if (!RaidHealing(s) || ManaPct(s) >= kRaidLowManaPct)
+    if (!RaidHealing(s) || PlanManaPct(s) >= kRaidLowManaPct)
         return true;
     Patient const p = PatientFor(s, g, target);
     if (!p.valid)
@@ -1063,7 +1077,7 @@ inline HealPlan PlanHeal(BotSnapshotView const& s, GroupSnapshotView const& g, u
     if (!p.valid || p.max_hp <= 0)
         return plan;
 
-    int32 const mana = ManaPct(s);
+    int32 const mana = PlanManaPct(s);
     bool const raid = RaidHealing(s);
     // Owner "save mana": top-up heals are skipped at any mana level, a little earlier than the low-mana rule.
     bool const save_mana = s.tactic_save_mana() && !s.tactic_burn();
@@ -1844,7 +1858,7 @@ inline uint32 RaidPriestHeal(BotSnapshotView const& s, Patient const& p, uint32 
         return big;
     uint32 const top = s.resolve_rank(HEAL);
     float const heal = top ? ExpectedHeal(sSpellMgr->GetSpellInfo(top, DIFFICULTY_NONE), s) : 0.0f;
-    int32 const mana = ManaPct(s);
+    int32 const mana = PlanManaPct(s);
     float const cover = mana >= 70 ? 1.0f : mana >= kSaveManaPct ? 0.75f : 0.5f;
     float const deficit = float(p.max_hp - p.hp + p.incoming);
     // A small deficit goes to Lesser Heal when its top rank covers most of it: below the rank-2 Heal (level 22) Heal's lowest

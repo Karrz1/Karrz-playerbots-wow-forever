@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Place: the Positions tab of the main window (after World bots). Pick a shape and the bots, then send them: they run to
 their spots in that shape where you stand (or round your target) and stay there, also after a fight (they walk back to their own

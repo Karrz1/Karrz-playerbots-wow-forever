@@ -69,12 +69,49 @@ The `.bot` commands for your own bots work for every account, no GM needed; each
 | `.bot dismiss <name\|all>` | Removes it from your group and logs it out. Gear is kept. |
 | `.bot delete <name>` | Deletes the character for good (the addon asks first). Only bots made for you: one of your own characters summoned as a bot (`.playerbot summon`) is refused with a pointer to `.bot dismiss`. |
 | `.bot list` | Your companions, online or not (`saved` marks roster ones). |
+| `.bot hire [on\|off]` | Hired bots (`Playerbot.Hire.Mode`). No word: whether you must hire and what one bot costs where you stand. `on` / `off`: your own choice when the realm leaves it to each player. With hired bots on, `.bot add`, Quick party and the Group finder bring a hired companion of yours that is not out; next to a broker they hire a Sellsword. Brokers sell by gossip: Sellsword Captains at inns and capitals, Veteran Recruiters in capitals (level cap), Black Market Brokers in Gadgetzan, Booty Bay and Ratchet (Legends, level cap). Wages: `Playerbot.Hire.UpkeepPct` of the price, on each day the bot is called. `.bot delete` ends a contract (no refund). |
 | `.bot regear <name\|all>` | Re-rolls the equipment of online companions so they do not all wear the same pieces. Better pieces they wear stay; replaced ones go to the bags. |
 | `.bot world` | Status of the world-bot spawner (Playerbot.World.*), console too. |
 | `.bot population [off\|low\|medium\|high\|file]` | How many world bots the realm has, GM only, until the next restart (the launcher's Bots setting, `Bots.Size`, decides at every start; the add-on has no World bots tab since 0.6.13). Applies right away (a step down logs the world bots out first). It wins over `Bots.Size` and `Playerbot.World.Enable` until then; `file` hands back to the config files. No word: what it is now. Console too. |
 
 Group size is capped by the map you stand in, see [Instance rules](#8-instance-rules). In a group that is full,
 `.bot add` and `.bot call` tell you why instead of silently failing.
+
+### Playing your own character as a bot (`.playerbot self`)
+
+`.playerbot self on` hands your own character to the bot logic; `.playerbot self off` takes it back (logging out does too).
+You can keep parts of the play for yourself: each feature below can be switched on or off on its own, before or while the
+self bot runs. Your choice is kept per character until the server restarts.
+
+The features (all on at first; full list with every gate in `docs/selfbot/SELF_CONTROL_FEATURES.md`):
+`combat`, `heal`, `pull`, `move`, `npc`, `loot`, `autoattack`, `engage`, `aoe`, `taunt`, `resurrect`, `dispel`, `cleanse`, `pet`,
+`autobuff`, `autopotion`, `autorecovery`, `targeting`, `facing`, `autodefense`, `interrupt`, `cooldowns`, `healself`, `healgroup`, `healraid`, `manamanagement`,
+`threat`, `aggro`, `aoeaggro`, `dotmanagement`, `avoidance`, `autoequip` (changing your gear: off until you switch it on; your
+talents are never touched). For example `pull off` starts no new fight, `engage off` fights only what attacks you,
+`move off` never walks you, `heal off` casts no heal (buffs, dispels and resurrections have their own switches).
+
+| Command | What it does |
+|---|---|
+| `.playerbot self on [<feature> ...]` | Starts the self bot. With features named, only those are on (as `only`); without, your last choice (at first: all). |
+| `.playerbot self set <feature> on\|off [...]` | Switches single features, e.g. `.playerbot self set move off loot off`. The short form `.playerbot self loot off` does the same. |
+| `.playerbot self only <feature> [...]` | Those features on, every other off, e.g. `.playerbot self only heal` (a heal bot you steer yourself) or `.playerbot self only combat pull` (a tank that pulls and fights while you walk). |
+| `.playerbot self status` | One line: `attached=1 marked=1 keys=client features=63 combat=on heal=on ...`; also after every change. |
+| `.playerbot self reset` | Every feature on again, except `autoequip`. |
+| `.playerbot self role auto\|tank\|healer\|dps` | Pins the role your rotation plays (`auto` = from your talents); refused for a role your class cannot play. |
+| `.playerbot self mode auto\|combat\|raid\|custom` | `combat` = the CombatBot: fights, moves, pulls, loots and recovers, but no quests, NPCs or town life; `raid` = the same without starting fights (joins the group's); `auto` = everything. `preset solo\|dungeon\|raid` = auto / combat / raid. |
+| `.playerbot self status raid` | Your group: members, online, alive, dead, subgroup, main tank and assist. |
+| `.playerbot self profile list\|save\|load\|delete <name>` | Your switches, role and mode under a name (per account). |
+| `.playerbot self status combat` | Only one group: `general`, `combat`, `tank`, `healer`, `dps`. |
+| `.playerbot self help` | The command words and features. |
+| `.playerbot self off` | Stops it and gives you full control back: the bot's last move stops and the movement keys are yours. |
+
+The ForeverBots addon speaks the same thing over its channel: `SELF|set|<mask>` and `SELF|on|<mask>`, where `<mask>` is the sum of
+the feature bits (combat 1, heal 2, pull 4, move 8, npc 16, loot 32, autoattack 64, engage 128, aoe 256, taunt 512, resurrect 1024,
+dispel 2048, cleanse 4096, pet 8192, autobuff 16384, autopotion 32768, autorecovery 65536, targeting 131072, facing 262144, autodefense 524288, interrupt 1048576,
+cooldowns 2097152, healself 4194304, healgroup 8388608, healraid 16777216, manamanagement 33554432, threat 67108864,
+aggro 134217728, aoeaggro 268435456, dotmanagement 536870912, avoidance 1073741824, autoequip 2147483648; 2147483647 = the default, everything but autoequip); `SELF|mode|<mode>` sets the mode; `SELF|role|<role>` sets the
+role; `SELF_RESP` reports `attached`, `marked`, `features=<mask>`, `keys=client|server` and `role`. The addon's self toggle takes your movement keys while the bot may move (`.playerbot self on` never does);
+with `move` off you keep them. Full reference: `docs/selfbot/SELF_CONTROL_COMMANDS.md`.
 
 ## 3. The ForeverBots addon (`/fb`)
 
@@ -104,6 +141,11 @@ out of date AddOns"). The addon only sends ordinary chat, so it needs nothing el
   circle|arrow|line|none`, `/fb spacing tight|close|spread`, `/fb distance <1-20>`, `/fb maintank [name]`, `/fb tank
   <name> <marker>|clear`, `/fb assign <name> <marker> [role]`, `/fb assign list`.
 - Confirmation whispers from bots are hidden from your chat frame by the addon (they feed the status line).
+- **Lazy key** (Key Bindings > AddOns > "WoW Forever Bots"): one key that plays your own character, one spell per press, in
+  combat too: `.playerbot lazy` for every class on the role of your spec, "Lazy key: heal" (`.playerbot lazy heal`) and
+  "Lazy key: tank" (`.playerbot lazy tank`) for that role whatever the spec. The server picks the spell from what you know, what
+  is ready, your resources and what is on the target; heals go to the most hurt group member in 40 yards. The warlock keeps its
+  own rotation. The add-on's README lists what each role does.
 
 There is also an older `PlayerbotControl` addon (roster, stats, alts); this guide covers `ForeverBots`.
 
@@ -125,7 +167,7 @@ from the bot.
 | `ignore target` / `ignore clear` | yes | yes | Your selected mob goes on (or, again on it, off) the list of mobs none of your bots attack, even when it attacks you or them (a beast you tame); the other mobs are fought as usual, and no area spell goes out while it is within 30 yards of the bot. `ignore clear` empties the list. Answered once as a system line. Memory only, up to 8 mobs, each forgotten after 30 minutes. |
 | `place <shape> [tight\|normal\|wide] [here\|target\|cursor] [who...]` / `place follow [who...]` | yes | yes | The ForeverBots Positions tab. The chosen bots stand in a shape and stay there: `close`, `circle`, `arc`, `spread` (far apart, about 10 yards on a normal gap), `line`, `column`, `spear`, `arrow`. `here` (the default) puts the shape in front of you (never on your own spot) and points it the way you face; `target` puts it round or in front of your target, facing you (not a member of your own group); `cursor` waits up to 30 s for you to point at the ground: the add-on's At cursor button (green ground circle, a world marker) or a ping (G key / ping wheel), and centres the shape there, facing away from you. Circle and arc go round the spot. Who: bot names, `all`, `tanks`, `healers`, `melee`, `ranged`, `dps`, `group1`..`group8` or a class; none = all your bots in the group. Tanks take the front, healers the back. After every fight they walk back to their own spot, until `place follow` (or Follow) lets them follow again. Answered once as a system line; the add-on does not wait for a reply. |
 | `resume` | yes | yes | Autonomous again; `Resume: autonomous.` |
-| `stop` / `disengage` | yes | `disengage` | Stop attacking: `Raveni: stopped`. |
+| `stop`, `stop <action>` / `disengage` | yes | `disengage`; the exact `stop <emote>` phrases | Stop attacking: `Raveni: stopped`. Out of combat, bare `stop` also ends a looped emote the bot is performing (such as a dance); `stop dance`, `stop dancing`, `stop emote` and `stop emoting` end the emote explicitly. |
 | `come` | yes | yes | Teleports the bot to you and follows. `Raveni: coming to you`. |
 | `summon` | yes | yes | Like `come`, with the summoning refusals: not while the bot is dead or in combat, not while you are in combat, not into a battleground, not into or out of an instance you are not both in. Answer on refusal: `Raveni: can't be summoned, I am in combat`. |
 | `flee` / `retreat` | yes | `flee` | Break off and run to you: `Raveni: fleeing to you`. |
@@ -161,7 +203,11 @@ from the bot.
 | `gear` / `inventory` | yes | yes | `Raveni: 15 pieces worn, avg item level 66, best: Ironfoe, ...; 14 free bag slots; 12g 40s 5c`. `inv` lists bag items; `equipped` lists each worn slot. |
 | `money`, `level`, `xp`, `dur`, `skills`, `recipes`, `rep`, `spec` | yes | no | One-line introspection verbs. |
 | `change talents <link>` (also `set talents`, `talents <link>`) | yes | no | Learns your own build. Make it in the Wowhead Forever talent calculator (https://www.wowhead.com/forever/talent-calc), copy the page link (or just the code part, such as `--05003201`) and whisper it. The bot drops its talents, learns yours and plays the spec of ours closest to it (a deep Protection build tanks). Below 60 it fills the tree with most points first, row by row, and puts each new level's point down your build: `Talents: learning your build 0/31/20: 21 points now, the rest as I level.` A link for another class, a code from another calculator or a build the game would not allow is refused with the reason. Kept across relog for your companions. `talents link` answers with the bot's talents as a calculator link; `talents default` (or a `setspec`) gives it our builds back. |
+| `setspec <spec>` | yes | no | Plays that spec of its class from now on and re-learns its talents for it: `setspec elemental`, `setspec enh`, `setspec resto`, `setspec fire`, `setspec prot`, or `tank`, `heal`, `dps`. Its role follows the spec. Kept across relog for your companions. The ForeverBots add-on has the same as the Spec list in the bot's right-click menu and the spec buttons on the Spec page. |
 | `sell grey` / `sell junk` / `sell your junk` / `s *` | yes | yes | Sells everything a vendor visit sells (greys, trade goods for no profession of the bot's, gear it can't use, outgrown greens when the bags are tight) to the vendor you have selected, else the nearest friendly vendor within 200 yards. In reach: `Raveni: selling 7 thing(s) to Dolanaar Vendor`. Farther away it walks over and sells when it arrives (`at Dolanaar Vendor, selling 7 thing(s)`; after a minute without getting there it says so). Nothing to sell: `nothing to sell, my bags only hold things I keep (0 free slots)`. No vendor: `no vendor near here`. Plain `sell` (selected vendor) and `sell <bag> <slot> [n]` also exist. |
+| `sell all` / `sell *` / plain `sell` | yes | yes | The same as `sell grey`. |
+| `sell <item name or link>` | yes | yes | Sells every bag stack of that item, also one the bot would keep, to the vendor you have selected, else the nearest vendor (it walks over when it is farther than 5 yards). Never what it wears, never an item a vendor does not buy. A name that fits several items lists up to five: `Raveni: which one? Linen Cloth, Linen Bag (say the whole name or shift-click the item)`. Not in its bags: `I don't have any linen`. |
+| `trade me` / `trade me <item name or link>` | yes | no | The bot opens a trade with you and puts those items from its bags in (`trade me linen`, `trade me [Linen Cloth]`), or what helps you most when you name nothing. Nothing changes hands until you both accept. Stand next to it: `come closer so we can trade`. Needs `Playerbot.Behavior.AcceptOwnerTrade` (on by default). |
 | `repair` | yes | yes | Same pattern with a repair vendor: `Raveni: repairing at ...`. |
 | `loot` | yes | yes | Need before greed with the usual etiquette (human gets first claim). `Raveni: need before greed, the usual rules`. |
 | `loot all` | yes | yes | The bot rolls for itself on every drop and takes every corpse item, greys included. `Raveni: looting everything, greys included, and rolling for myself`. Memory only (resets on relog). |
@@ -437,6 +483,7 @@ The module logs nothing unless `Logger.playerbot.v2=3` is set. Grep the server l
 | `[quest]` | A quest order the parser handed to `QuestOrders` (`[owner_order] [quest] ...`). |
 | `[InstanceCap]` | Group larger than the map holds. |
 | `[say_reply]` | A world bot's answer to a player's /say. |
+| `[lazykey]` | Every press of the lazy key (not the warlock's, that is `[lazy]`): the spell, the rule that chose it, the server's answer, role, tree and resources. |
 | `[world]` | Spawner status line every 60 s. |
 | `[death-recovery]`, `[raid_pull]`, `[raid_tank]`, `[solo_flee]`, `[bg_queue]`, `[cast_speed]`, `[GroupRelogin]` | Corpse runs, raid pulls and tanking, fleeing, battleground queues, cast pacing, bots re-joining after your login. |
 
@@ -445,7 +492,8 @@ The module logs nothing unless `Logger.playerbot.v2=3` is set. Grep the server l
 ## 14. Known gaps
 
 - The ike3 strategy toggles `co`/`nc`/`ss` (+/- strategy lists) are **not implemented**. Trade is: the bot takes
-  gifts from its owner or a group mate (see Gifts by trade) and a free world bot buys what you put in. The
+  gifts from its owner or a group mate (see Gifts by trade), hands its own things over on `trade me <things>`, and a free
+  world bot buys what you put in. The
   nearest equivalents are `max dps` / `save mana` / `normal`, `aoe`, `hold`/`defensive`/`aggressive`.
 - `repair` acts at once only when the vendor is within interaction reach; from up to 60 yards the bot walks over and
   you repeat the order. `sell junk` walks over and sells by itself. The bot stays by the vendor afterwards ("follow" to
@@ -481,7 +529,7 @@ Level-60 (level-cap) companions are geared for raiding by role (`Playerbot.Behav
 | `Playerbot.World.Gear.MaxTier` | 1 | The same scale for world / ambient / BG-fill bots (bots nobody owns); a world bot above it is re-geared down. |
 | `Playerbot.World.Gear.EpicPercent` | 15 | Share of a world bot's slots that may hold an epic (0-100); the rest is blue or lower. |
 | `Playerbot.Gear.RaidIlvlCap` | 0 | Explicit item level ceiling; above 0 it overrides `MaxTier`. |
-| `Playerbot.Behavior.AcceptOwnerTrade` | 1 | A companion accepts a trade its owner opens, once the owner has accepted (gear and money gifts). The bot never offers anything, so nothing can be taken back through the window. Anyone else's trade is declined. Mail is not read by bots, so gifts go by trade. |
+| `Playerbot.Behavior.AcceptOwnerTrade` | 1 | A companion accepts a trade its owner opens, once the owner has accepted (gear and money gifts). The bot puts nothing of its own into a window its owner opens; it hands things over only on `trade me <things>`. Anyone else's trade is declined. Off: every trade is declined, `trade me` too. Mail is not read by bots, so gifts go by trade. |
 
 Gifts by trade: open a trade with the bot, put the items in, accept. Gold, gear that is an upgrade and reagents of a recipe the bot knows are gifts; anything else the bot buys at a fair price. The bot accepts, then its auto-equip rules wear what is an upgrade for its role (within a few minutes in the open world, at once in a dungeon, or say `equip upgrades`); the rest stays in its bags.
 

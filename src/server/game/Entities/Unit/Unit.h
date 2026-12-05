@@ -103,6 +103,14 @@ class VehicleJoinEvent;
 
 enum CharmType : uint8;
 enum class EncounterType : uint8;
+
+// Classic 1.60 (WoW Forever): how a hit's partial resist and Spell Piercing bonus are rolled (EV-0142)
+enum class ClassicResistRoll : uint8
+{
+    Spell,          // as the spell's row says: none for a binary spell, a tenth of the share for most periodic ticks, else the full share
+    Binary,         // no partial resist and no Spell Piercing bonus (ground ticks of a binary spell, Hurricane's)
+    TenthShare      // a tenth of the share and no Spell Piercing bonus (Flamestrike's ground ticks)
+};
 enum PetAction : int32;
 enum class PetActionFeedback : uint8;
 enum MovementGeneratorType : uint8;
@@ -326,6 +334,7 @@ enum UnitState : uint32
     UNIT_STATE_ALL_STATE           = 0xffffffff
 };
 
+TC_GAME_API extern float const defaultBaseMoveSpeed[MAX_MOVE_TYPE];
 TC_GAME_API extern float baseMoveSpeed[MAX_MOVE_TYPE];
 TC_GAME_API extern float playerBaseMoveSpeed[MAX_MOVE_TYPE];
 
@@ -627,6 +636,7 @@ enum ReactiveType
 {
     REACTIVE_DEFENSE      = 0,
     REACTIVE_DEFENSE_2    = 1,
+    REACTIVE_OVERPOWER    = 2,
     MAX_REACTIVE
 };
 
@@ -799,6 +809,8 @@ class TC_GAME_API Unit : public WorldObject
         void SetResistance(SpellSchools school, int32 val) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::Resistances, school), val); }
         void SetBonusResistanceMod(SpellSchools school, int32 val) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::BonusResistanceMods, school), val); }
         static float CalculateAverageResistReduction(WorldObject const* caster, SpellSchoolMask schoolMask, Unit const* victim, SpellInfo const* spellInfo = nullptr);
+        // Classic 1.60: the average resist before it is floored at 0; Spell Piercing past the target's resistance makes it negative
+        static float CalculateSignedAverageResist(WorldObject const* caster, SpellSchoolMask schoolMask, Unit const* victim, SpellInfo const* spellInfo = nullptr);
 
         uint64 GetHealth()    const { return m_unitData->Health; }
         uint64 GetMaxHealth() const { return m_unitData->MaxHealth; }
@@ -963,6 +975,8 @@ class TC_GAME_API Unit : public WorldObject
         void TriggerAurasProcOnEvent(ProcEventInfo& eventInfo, AuraApplicationProcContainer& procAuras);
 
         void HandleEmoteCommand(Emote emoteId, Player* target = nullptr, Trinity::IteratorPair<int32 const*> spellVisualKitIds = {}, int32 sequenceVariation = 0);
+        // Classic 1.60: the current cast is an explosive thrown from an item (the melee swing keeps running through it)
+        bool IsClassicExplosiveCast() const;
         void DoMeleeAttackIfReady();
         void AttackerStateUpdate(Unit* victim, WeaponAttackType attType = BASE_ATTACK, bool extra = false);
 
@@ -976,7 +990,8 @@ class TC_GAME_API Unit : public WorldObject
         void SetLastDamagedTargetGuid(ObjectGuid guid) { _lastDamagedTargetGuid = guid; }
         ObjectGuid GetLastDamagedTargetGuid() const { return _lastDamagedTargetGuid; }
 
-        void CalculateSpellDamageTaken(SpellNonMeleeDamage* damageInfo, int32 damage, SpellInfo const* spellInfo, WeaponAttackType attackType = BASE_ATTACK, bool crit = false, bool blocked = false, Spell* spell = nullptr);
+        void CalculateSpellDamageTaken(SpellNonMeleeDamage* damageInfo, int32 damage, SpellInfo const* spellInfo, WeaponAttackType attackType = BASE_ATTACK, bool crit = false, bool blocked = false, Spell* spell = nullptr,
+            ClassicResistRoll resistRoll = ClassicResistRoll::Spell);
         void DealSpellDamage(SpellNonMeleeDamage const* damageInfo, bool durabilityLoss);
 
         // player or player's pet resilience (-1%)
@@ -1111,12 +1126,17 @@ class TC_GAME_API Unit : public WorldObject
 
         bool IsInWater() const;
         bool IsUnderWater() const;
+        // Deep enough to swim: fully under the surface, or in the water with the swimming flag set (the client sets it at swim depth,
+        // so wading through shallow water with the feet on the ground is not swimming).
+        bool IsSwimmingOrSubmerged() const;
         bool IsOnOceanFloor() const;
         bool isInAccessiblePlaceFor(Creature const* c) const;
 
         void SendHealSpellLog(HealInfo& healInfo, bool critical = false);
         int32 HealBySpell(HealInfo& healInfo, bool critical = false);
         void SendEnergizeSpellLog(Unit* victim, uint32 spellId, int32 damage, int32 overEnergize, Powers powerType);
+        // Classic 1.60: true when the power a spell gives threatens with the threat modifiers (druid Enrage)
+        static bool ClassicRageThreatTakesModifiers(SpellInfo const* spellInfo);
         void EnergizeBySpell(Unit* victim, SpellInfo const* spellInfo, int32 damage, Powers powerType);
 
         Aura* AddAura(uint32 spellId, Unit* target);
@@ -1265,6 +1285,7 @@ class TC_GAME_API Unit : public WorldObject
         CharmInfo* InitCharmInfo();
         void DeleteCharmInfo();
         void SetPetNumberForClient(uint32 petNumber) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::PetNumber), petNumber); }
+        void SetCreatureFamilyForClient(int32 family) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::CreatureFamily), family); }
         void SetPetNameTimestamp(uint32 timestamp) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::PetNameTimestamp), timestamp); }
 
         // all of these are for DIRECT CLIENT CONTROL only
@@ -1478,6 +1499,9 @@ class TC_GAME_API Unit : public WorldObject
         void FinishSpell(CurrentSpellTypes spellType, SpellCastResult result = SPELL_CAST_OK);
 
         void CancelAutoRepeatSpell();
+        // Classic 1.60: whether Auto Shot (75) may take a shot now as far as the wind-up goes: it is already on and the unit has stood
+        // still for half a second (players only; ClassicAutoShot.h)
+        bool IsClassicAutoShotWindupDone() const;
 
         // set withDelayed to true to account delayed spells as cast
         // delayed+channeled spells are always accounted as cast
@@ -1691,6 +1715,8 @@ class TC_GAME_API Unit : public WorldObject
 
         int32 SpellBaseDamageBonusDone(SpellSchoolMask schoolMask) const;
         int32 SpellDamageBonusDone(Unit* victim, SpellInfo const* spellProto, int32 pdamage, DamageEffectType damagetype, SpellEffectInfo const& spellEffectInfo, uint32 stack = 1, Spell* spell = nullptr, AuraEffect const* aurEff = nullptr) const;
+        // SpellDamageBonusDone before rounding: a periodic tick keeps the fraction for its next tick (AuraEffect::_periodicDamageRemainder)
+        float SpellDamageBonusDoneExact(Unit* victim, SpellInfo const* spellProto, float pdamage, DamageEffectType damagetype, SpellEffectInfo const& spellEffectInfo, uint32 stack = 1, Spell* spell = nullptr, AuraEffect const* aurEff = nullptr) const;
         float SpellDamagePctDone(Unit* victim, SpellInfo const* spellProto, DamageEffectType damagetype, SpellEffectInfo const& spellEffectInfo) const;
         int32 SpellDamageBonusTaken(Unit* caster, SpellInfo const* spellProto, int32 pdamage, DamageEffectType damagetype) const;
         int32 SpellBaseHealingBonusDone(SpellSchoolMask schoolMask) const;
@@ -1727,8 +1753,12 @@ class TC_GAME_API Unit : public WorldObject
 
         static bool IsDamageReducedByArmor(SpellSchoolMask damageSchoolMask, SpellInfo const* spellInfo = nullptr);
         static uint32 CalcArmorReducedDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellInfo const* spellInfo, WeaponAttackType attackType = MAX_ATTACK, uint8 attackerLevel = 0);
-        static uint32 CalcSpellResistedDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellSchoolMask schoolMask, SpellInfo const* spellInfo);
-        static void CalcAbsorbResist(DamageInfo& damageInfo, Spell* spell = nullptr);
+        static uint32 CalcSpellResistedDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellSchoolMask schoolMask, SpellInfo const* spellInfo, bool periodicTick = false,
+            ClassicResistRoll resistRoll = ClassicResistRoll::Spell);
+        static float ClassicTickResistShare(SpellInfo const* spellInfo, bool periodicTick, ClassicResistRoll resistRoll = ClassicResistRoll::Spell);
+        static uint32 CalcSpellPiercingBonusDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellSchoolMask schoolMask, SpellInfo const* spellInfo, bool periodicTick = false,
+            ClassicResistRoll resistRoll = ClassicResistRoll::Spell);
+        static void CalcAbsorbResist(DamageInfo& damageInfo, Spell* spell = nullptr, ClassicResistRoll resistRoll = ClassicResistRoll::Spell);
         static void CalcHealAbsorb(HealInfo& healInfo);
 
         void UpdateSpeed(UnitMoveType mtype);
@@ -1780,7 +1810,7 @@ class TC_GAME_API Unit : public WorldObject
 
         // reactive attacks
         void ClearAllReactives();
-        void StartReactiveTimer(ReactiveType reactive) { m_reactiveTimer[reactive] = REACTIVE_TIMER_START;}
+        void StartReactiveTimer(ReactiveType reactive, uint32 duration = REACTIVE_TIMER_START) { m_reactiveTimer[reactive] = duration; }
         void UpdateReactives(uint32 p_time);
 
         // group updates
@@ -1831,7 +1861,7 @@ class TC_GAME_API Unit : public WorldObject
 
         int32 RewardRage(uint32 baseRage);
         // Classic 1.60 (vanilla) combat: rage from damage, weapon / defense skill of the attack table, blocked amount
-        int32 RewardClassicRage(uint32 damage, bool attacker);
+        int32 RewardClassicRage(float damage, bool attacker);   // damage stays fractional (Dual Wield Specialization bonus on small hits)
         int32 GetClassicWeaponSkill(WeaponAttackType attType, Unit const* victim) const;
         int32 GetClassicDefenseSkill(Unit const* attacker) const;
         virtual uint32 GetClassicShieldBlockValue() const { return GetLevel() / 2 + uint32(std::max(0.0f, GetStat(STAT_STRENGTH)) / 20.0f); }
@@ -1915,6 +1945,11 @@ class TC_GAME_API Unit : public WorldObject
         void _DeleteRemovedAuras();
 
         void _UpdateAutoRepeatSpell();
+
+        // Classic 1.60 Auto Shot (ClassicAutoShot.h): game time the hunter last moved or turned Auto Shot on (the half-second wind-up
+        // counts from here), and the last failure reason told to the client (told once, not every update)
+        uint32 m_classicAutoShotStillSince = 0;
+        SpellCastResult m_classicAutoShotLastReported = SPELL_CAST_OK;
 
         bool m_ControlledByPlayer;
 

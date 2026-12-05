@@ -242,6 +242,8 @@ bool IsHealerSpec(uint8 cls, uint16 spec)
 }
 
 // Highest-damage PvE spec per class (raid scorecard + Karrz's list): Fury, Ret, MM, Combat, Shadow, Enhancement, Fire, Destruction, Cat.
+// Scoon 2026-11-26 (scorecard with the Forever-tree talent builds, 3 runs vs 6): Assassination 1353 > Combat 1140, Affliction 1356 >
+// Destruction ~950, Balance ~1010 > Feral ~885; the rest stay.
 uint32 DpsSpecForClass(uint8 cls)
 {
     switch (cls)
@@ -249,14 +251,14 @@ uint32 DpsSpecForClass(uint8 cls)
         case CLASS_WARRIOR:      return 72;   // Fury
         case CLASS_PALADIN:      return 70;   // Retribution
         case CLASS_HUNTER:       return 254;  // Marksmanship (ranged)
-        case CLASS_ROGUE:        return 260;  // Outlaw/Combat
+        case CLASS_ROGUE:        return 259;  // Assassination (Scoon scorecard)
         case CLASS_PRIEST:       return 258;  // Shadow
         case CLASS_DEATH_KNIGHT: return 251;  // Frost
         case CLASS_SHAMAN:       return 263;  // Enhancement
         case CLASS_MAGE:         return 63;   // Fire
-        case CLASS_WARLOCK:      return 267;  // Destruction
+        case CLASS_WARLOCK:      return 265;  // Affliction (Scoon scorecard)
         case CLASS_MONK:         return 269;  // Windwalker
-        case CLASS_DRUID:        return 103;  // Feral (cat)
+        case CLASS_DRUID:        return 102;  // Balance (Scoon scorecard)
         case CLASS_DEMON_HUNTER: return 577;  // Havoc
         case CLASS_EVOKER:       return 1467; // Devastation
         default:                 return 0;

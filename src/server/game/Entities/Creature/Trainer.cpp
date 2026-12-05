@@ -17,21 +17,96 @@
 
 #include "Trainer.h"
 #include "BattlePetMgr.h"
+#include "Chat.h"
 #include "ConditionMgr.h"
 #include "Creature.h"
 #include "DB2Stores.h"
 #include "Log.h"
 #include "NPCPackets.h"
+#include "Pet.h"
 #include "Player.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "StringFormat.h"
 #include "WorldSession.h"
 
 namespace Trainer
 {
+    // Classic 1.60 pet trainers teach the hunter's pet (Pet::GetTrainerTaughtPetSpell): such a spell is known, and meets a
+    // ReqAbility, when the current pet knows its pet spell or a higher rank of it.
+    static Pet* GetTrainablePet(Player const* player)
+    {
+        Pet* pet = player->GetPet();
+        return pet && pet->getPetType() == HUNTER_PET && pet->IsAlive() ? pet : nullptr;
+    }
+
+    static bool HasTrainerAbility(Player const* player, uint32 spellId)
+    {
+        if (uint32 petSpell = Pet::GetTrainerTaughtPetSpell(spellId))
+        {
+            Pet const* pet = GetTrainablePet(player);
+            return pet && pet->KnowsSpellOrHigherRank(petSpell);
+        }
+        return player->HasSpell(spellId);
+    }
+
+    // A pet trainer refusal used to be silent: the client offers every rank whose level the hunter has (it cannot see the pet's
+    // level or spells), and TRAINER_BUY_FAILED shows nothing, so "Learn" did nothing. Say why, and log it for bug bundles.
+    static void ExplainPetTrainerRefusal(Player* player, ::Trainer::Spell const* trainerSpell, uint32 petSpell)
+    {
+        bool const ru = player->GetSession()->GetSessionDbLocaleIndex() == LOCALE_ruRU;
+        Pet const* pet = GetTrainablePet(player);
+        std::string reason;
+        std::string text;
+        if (!pet)
+        {
+            reason = "no live hunter pet";
+            text = ru ? "Сначала призовите (или воскресите) своего питомца." : "Summon (or revive) your pet first.";
+        }
+        else if (pet->KnowsSpellOrHigherRank(petSpell))
+        {
+            reason = "pet knows it or a higher rank";
+            text = ru ? "Ваш питомец уже знает эту способность." : "Your pet already knows this ability.";
+        }
+        else if (std::any_of(trainerSpell->ReqAbility.begin(), trainerSpell->ReqAbility.end(),
+                     [player](int32 req) { return req && !HasTrainerAbility(player, req); }))
+        {
+            reason = "pet lacks the lower rank";
+            text = ru ? "Сначала питомец должен изучить предыдущий ранг." : "Your pet must learn the previous rank first.";
+        }
+        else if (player->GetLevel() < trainerSpell->ReqLevel || pet->GetLevel() < trainerSpell->ReqLevel)
+        {
+            reason = Trinity::StringFormat("needs level {} (hunter {}, pet {})", trainerSpell->ReqLevel, player->GetLevel(), pet->GetLevel());
+            text = ru ? Trinity::StringFormat("Ваш питомец должен быть {}-го уровня.", trainerSpell->ReqLevel)
+                      : Trinity::StringFormat("Your pet must be level {}.", trainerSpell->ReqLevel);
+        }
+        else
+            reason = "other";
+
+        TC_LOG_INFO("server.trainer", "Pet trainer refused spell {} (pet spell {}) for {} ({}): {}", trainerSpell->SpellId, petSpell,
+            player->GetName(), player->GetGUID().ToString(), reason);
+        if (!text.empty())
+            ChatHandler(player->GetSession()).SendSysMessage(text);
+    }
+
     bool Spell::IsCastable() const
     {
         return sSpellMgr->AssertSpellInfo(SpellId, DIFFICULTY_NONE)->HasEffect(SPELL_EFFECT_LEARN_SPELL);
+    }
+
+    bool Spell::TeachesPetAbility() const
+    {
+        // Classic 1.60: pet trainers sell the hunter the hidden spells that teach a pet ability (e.g. 4195
+        // Great Stamina -> 4187). Buying one must put the spell into the hunter's spellbook so the Beast
+        // Training window can cast it; casting it on the spot only trains the currently summoned pet once and
+        // never lets the hunter train another pet. Profession ranks and the like teach a player spell and keep
+        // the cast-to-learn behaviour, so only triggers that are real pet abilities are rerouted.
+        for (SpellEffectInfo const& effect : sSpellMgr->AssertSpellInfo(SpellId, DIFFICULTY_NONE)->GetEffects())
+            if ((effect.Effect == SPELL_EFFECT_LEARN_SPELL || effect.Effect == SPELL_EFFECT_LEARN_PET_SPELL)
+                && effect.TriggerSpell && sSpellMgr->IsPetAbility(effect.TriggerSpell))
+                return true;
+
+        return false;
     }
 
     Trainer::Trainer(uint32 id, Type type, std::string_view greeting, std::vector<Spell> spells) : _id(id), _type(type), _spells(std::move(spells))
@@ -45,20 +120,32 @@ namespace Trainer
 
         WorldPackets::NPC::TrainerList trainerList;
         trainerList.TrainerGUID = npc->GetGUID();
-        trainerList.TrainerType = AsUnderlyingType(_type);
+        // Classic 1.60 pet trainers sell the hunter the pet abilities for money in the ordinary trainer window, with the trainer's
+        // name and portrait (official realm, Karrina Mekenda; lilmonixx, 2026-11-20). The client opens its pet training window
+        // (the pet's name, training point costs, empty with no pet out) for trainer type Pet, so a pet trainer is sent as a plain
+        // trainer. The server keeps the Pet type for its own checks (the bots never train there).
+        trainerList.TrainerType = AsUnderlyingType(_type == Type::Pet ? Type::None : _type);
         trainerList.TrainerID = _id;
         trainerList.Greeting = GetGreeting(locale);
         trainerList.Spells.reserve(_spells.size());
         for (Spell const& trainerSpell : _spells)
         {
             if (!player->IsSpellFitByClassAndRace(trainerSpell.SpellId))
+            {
+                TC_LOG_DEBUG("entities.player", "Trainer::SendSpells: trainer {} spell {} left out for player '{}' (race {} class {}): not fit by class and race",
+                    _id, trainerSpell.SpellId, player->GetName(), uint32(player->GetRace()), uint32(player->GetClass()));
                 continue;
+            }
 
             if (!sConditionMgr->IsObjectMeetingTrainerSpellConditions(_id, trainerSpell.SpellId, player))
             {
                 TC_LOG_DEBUG("condition", "SendSpells: conditions not met for trainer id {} spell {} player '{}' ({})", _id, trainerSpell.SpellId, player->GetName(), player->GetGUID().ToString());
                 continue;
             }
+
+            // the client marks a rank as learned only when the hunter knows it, so a rank the pet already has would stay "available"
+            if (Pet::GetTrainerTaughtPetSpell(trainerSpell.SpellId) && GetSpellState(player, &trainerSpell) == SpellState::Known)
+                continue;
 
             trainerList.Spells.emplace_back();
             WorldPackets::NPC::TrainerListSpell& trainerListSpell = trainerList.Spells.back();
@@ -67,8 +154,13 @@ namespace Trainer
             trainerListSpell.ReqSkillLine = trainerSpell.ReqSkillLine;
             trainerListSpell.ReqSkillRank = trainerSpell.ReqSkillRank;
             std::copy(trainerSpell.ReqAbility.begin(), trainerSpell.ReqAbility.end(), trainerListSpell.ReqAbility.begin());
+            for (int32& reqAbility : trainerListSpell.ReqAbility)
+                if (reqAbility && Pet::GetTrainerTaughtPetSpell(reqAbility) && HasTrainerAbility(player, reqAbility))
+                    reqAbility = 0;
             trainerListSpell.Usable = AsUnderlyingType(GetSpellState(player, &trainerSpell));
             trainerListSpell.ReqLevel = trainerSpell.ReqLevel;
+            TC_LOG_DEBUG("entities.player", "Trainer::SendSpells: trainer {} spell {} for player '{}': state {} (0 known, 1 available, 2 unavailable)",
+                _id, trainerSpell.SpellId, player->GetName(), trainerListSpell.Usable);
         }
 
         player->SendDirectMessage(trainerList.Write());
@@ -79,6 +171,9 @@ namespace Trainer
         Spell const* trainerSpell = GetSpell(spellId);
         if (!trainerSpell || !CanTeachSpell(player, trainerSpell))
         {
+            if (trainerSpell)
+                if (uint32 petSpell = Pet::GetTrainerTaughtPetSpell(trainerSpell->SpellId))
+                    ExplainPetTrainerRefusal(player, trainerSpell, petSpell);
             SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
             return;
         }
@@ -113,9 +208,11 @@ namespace Trainer
         }
 
         // learn explicitly or cast explicitly
-        if (trainerSpell->IsCastable())
+        if (trainerSpell->IsCastable() && !trainerSpell->TeachesPetAbility())
         {
             player->CastSpell(player, trainerSpell->SpellId, true);
+            if (Pet::GetTrainerTaughtPetSpell(trainerSpell->SpellId))
+                SendSpells(npc, player, player->GetSession()->GetSessionDbLocaleIndex());
         }
         else
         {
@@ -182,8 +279,17 @@ namespace Trainer
                 ++tally->spells;
             if (trainerSpell.ReqSkillLine)
             {
-                if (tally) ++tally->skill_line;
-                continue;
+                // A class skill line (a rogue's Poisons) is the class's own, not a profession: the bot holds it at the value its level gives
+                // (five per level, as a rogue's Poisons skill rises), and the poison ranks behind it open as at the trainer.
+                SkillLineEntry const* line = sSkillLineStore.LookupEntry(trainerSpell.ReqSkillLine);
+                if (!line || line->CategoryID != SKILL_CATEGORY_CLASS || !player->IsSpellFitByClassAndRace(trainerSpell.SpellId))
+                {
+                    if (tally) ++tally->skill_line;
+                    continue;
+                }
+                uint16 const wanted = uint16(std::min<uint32>(player->GetLevel() * 5, 300));
+                if (player->GetBaseSkillValue(trainerSpell.ReqSkillLine) < wanted)
+                    player->SetSkill(trainerSpell.ReqSkillLine, 0, wanted, 300);
             }
             if (BattlePets::BattlePetMgr::GetBattlePetSpeciesBySpell(trainerSpell.SpellId))
             {
@@ -207,7 +313,7 @@ namespace Trainer
                     if (player->HasSpell(trainerSpell.SpellId))                              ++tally->known;
                     else if (!player->IsSpellFitByClassAndRace(trainerSpell.SpellId))        ++tally->class_race;
                     else if (std::any_of(trainerSpell.ReqAbility.begin(), trainerSpell.ReqAbility.end(),
-                                [player](int32 req) { return req && !player->HasSpell(req); })) ++tally->ability;
+                                [player](int32 req) { return req && !HasTrainerAbility(player, req); })) ++tally->ability;
                     else if (player->GetLevel() < trainerSpell.ReqLevel)                      ++tally->level;
                     else if (GetSpellState(player, &trainerSpell) == SpellState::Known)       ++tally->known;
                     else                                                                      ++tally->other;
@@ -224,6 +330,33 @@ namespace Trainer
             ++learned;
         }
         return learned;
+    }
+
+    std::string Trainer::DescribeFreeTeachRefusal(Player const* player, uint32 spellId) const
+    {
+        Spell const* trainerSpell = GetSpell(spellId);
+        if (!trainerSpell)
+            return "not on this trainer";
+        if (!(GetClassMask() & player->GetClassMask()))
+            return Trinity::StringFormat("trainer {} class mask {:#x} leaves the class out", _id, GetClassMask());
+        if (player->HasSpell(spellId))
+            return "known";
+        if (!player->IsSpellFitByClassAndRace(spellId))
+            return "IsSpellFitByClassAndRace refuses the spell";
+        if (trainerSpell->ReqSkillLine && player->GetBaseSkillValue(trainerSpell->ReqSkillLine) < trainerSpell->ReqSkillRank)
+        {
+            SkillLineEntry const* line = sSkillLineStore.LookupEntry(trainerSpell->ReqSkillLine);
+            return Trinity::StringFormat("skill line {} rank {} needed, player has {} ({})", trainerSpell->ReqSkillLine, trainerSpell->ReqSkillRank,
+                player->GetBaseSkillValue(trainerSpell->ReqSkillLine), line && line->CategoryID == SKILL_CATEGORY_CLASS ? "class line" : "other line");
+        }
+        for (int32 req : trainerSpell->ReqAbility)
+            if (req && !HasTrainerAbility(player, req))
+                return Trinity::StringFormat("needs spell {} first", req);
+        if (player->GetLevel() < trainerSpell->ReqLevel)
+            return Trinity::StringFormat("needs level {}", trainerSpell->ReqLevel);
+        if (BattlePets::BattlePetMgr::GetBattlePetSpeciesBySpell(spellId))
+            return "battle pet";
+        return "would be taught";
     }
 
     Spell const* Trainer::GetSpell(uint32 spellId) const
@@ -266,6 +399,35 @@ namespace Trainer
     {
         if (player->HasSpell(trainerSpell->SpellId))
             return SpellState::Known;
+
+        if (uint32 petSpell = Pet::GetTrainerTaughtPetSpell(trainerSpell->SpellId))
+        {
+            if (!player->IsSpellFitByClassAndRace(trainerSpell->SpellId))
+                return SpellState::Unavailable;
+
+            Pet const* pet = GetTrainablePet(player);
+            if (!pet)
+                return SpellState::Unavailable;
+
+            if (pet->KnowsSpellOrHigherRank(petSpell))
+                return SpellState::Known;
+
+            for (int32 reqAbility : trainerSpell->ReqAbility)
+                if (reqAbility && !HasTrainerAbility(player, reqAbility))
+                    return SpellState::Unavailable;
+
+            // the pet learns it at the trainer's level, like the hunter would
+            if (player->GetLevel() < trainerSpell->ReqLevel || pet->GetLevel() < trainerSpell->ReqLevel)
+                return SpellState::Unavailable;
+
+            return SpellState::Available;
+        }
+
+        // A class trainer teaches its own class only. A spell of a shared skill line passes the class check for other classes too:
+        // Dual Wield (674) is fit for a shaman by the client's data, so a shaman learned it at the warrior trainer (Azeldof, 2026-11-01).
+        // A trainer without class spells (weapon masters, professions) has every class in its mask.
+        if (!(GetClassMask() & player->GetClassMask()))
+            return SpellState::Unavailable;
 
         // check race/class requirement
         if (!player->IsSpellFitByClassAndRace(trainerSpell->SpellId))

@@ -89,7 +89,8 @@ TEST_CASE("BotConversation: ordinary words are not mistaken for intents", "[botc
     // "how do you do that" is not a wellbeing question, "the quest is called" is not a name question, "levelling" is not "level".
     CHECK(Cls("how do you pull that off") == ConvIntent::Unknown);
     CHECK(Cls("whats the quest called") != ConvIntent::Name);
-    CHECK(Cls("wanna trade") == ConvIntent::Unknown);
+    CHECK(Cls("wanna trade") == ConvIntent::WantTrade);   // a question now (GitHub #12), answered with "what are you after?"
+    CHECK(Cls("trade chat is quiet today") == ConvIntent::Unknown);
     CHECK(Cls("pull now") == ConvIntent::Unknown);
 }
 
@@ -152,6 +153,47 @@ TEST_CASE("BotConversation: group answer follows whether the bot is grouped", "[
         for (auto const& b : busy_set)
             CHECK(f != b);
     CHECK(free_set.size() > 1);   // several phrasings, not one canned line
+}
+
+TEST_CASE("BotConversation: group answer says what the bot will do with the invite", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    auto answers = [&](GroupAnswer g, bool ru)
+    {
+        c.group = g;
+        c.russian = ru;
+        std::set<std::string> out;
+        for (uint32_t sel = 0; sel < 64; ++sel)
+            out.insert(Lower(Say(c, ru ? "\xD1\x85\xD0\xBE\xD1\x87\xD0\xB5\xD1\x88\xD1\x8C \xD0\xB2 \xD0\xB3\xD1\x80\xD1\x83\xD0\xBF\xD0\xBF\xD1\x83?"   // хочешь в группу?
+                                       : "want to group?", sel)));
+        return out;
+    };
+    for (bool ru : { false, true })
+    {
+        INFO("russian " << ru);
+        std::set<std::string> const yes = answers(GroupAnswer::Yes, ru);
+        std::set<std::string> const high = answers(GroupAnswer::TooHigh, ru);
+        std::set<std::string> const later = answers(GroupAnswer::NotNow, ru);
+        CHECK(yes.size() > 1);
+        for (std::string const& s : high)
+            CHECK(yes.count(s) == 0);
+        for (std::string const& s : later)
+            CHECK(yes.count(s) == 0);
+        if (!ru)
+        {
+            for (std::string const& s : high)
+                CHECK((s.find("level") != std::string::npos || s.find("lvl") != std::string::npos || s.find("low") != std::string::npos
+                       || s.find("ahead") != std::string::npos || s.find("higher") != std::string::npos));
+            for (std::string const& s : later)
+                CHECK(s.find("invite") == std::string::npos);
+        }
+        // Grouped: the "in a group" answer, whatever the rest says.
+        c.in_group = true;
+        std::set<std::string> const busy = answers(GroupAnswer::Yes, ru);
+        c.in_group = false;
+        for (std::string const& s : busy)
+            CHECK(yes.count(s) == 0);
+    }
 }
 
 TEST_CASE("BotConversation: quest, profession and guild answers use the data when there is some", "[botconversation]")
@@ -271,9 +313,11 @@ TEST_CASE("BotConversation: only unknown lines reach a provider, and only when a
     CHECK(out.find("model says") == std::string::npos);
     CHECK(p->calls == 1);
 
-    // No provider: unknown lines fall through to the caller's existing fallback.
+    // No provider: an unknown question is asked back (no more "dunno"), an unknown statement falls through to the caller.
     ConvSetProvider(nullptr);
-    CHECK_FALSE(ConvReply(Ctx(), ConvNormalize("what do you think of the weather"), "what do you think of the weather", 0, true, out));
+    CHECK(ConvReply(Ctx(), ConvNormalize("what do you think of the weather"), "what do you think of the weather", 0, true, out));
+    CHECK(out.find("model says") == std::string::npos);
+    CHECK_FALSE(ConvReply(Ctx(), ConvNormalize("the weather is nice"), "the weather is nice", 0, true, out));
 }
 
 TEST_CASE("BotConversation: a repeated line gets a different answer, never silence", "[botconversation]")
@@ -325,4 +369,354 @@ TEST_CASE("BotConversation: a hello is answered here only for someone the bot kn
         seen.insert(r);
     }
     CHECK(seen.size() > 1);
+}
+
+TEST_CASE("BotConversation: duel, trade, thanks, bot, like and help questions", "[botconversation]")
+{
+    // GitHub #12 (2026-11-17): "duel?", "do you wanna trade", "do you like wow forever" got "i dont know" / "how should i know".
+    CHECK(Cls("duel?") == ConvIntent::Duel);
+    CHECK(Cls("wanna duel") == ConvIntent::Duel);
+    CHECK(Cls("do you wanna trade") == ConvIntent::WantTrade);
+    CHECK(Cls("trade?") == ConvIntent::WantTrade);
+    CHECK(Cls("thanks!") == ConvIntent::Thanks);
+    CHECK(Cls("ty") == ConvIntent::Thanks);
+    CHECK(Cls("are you a bot?") == ConvIntent::AreYouBot);
+    CHECK(Cls("r u a real person") == ConvIntent::AreYouBot);
+    CHECK(Cls("do you like wow forever") == ConvIntent::LikeIt);
+    CHECK(Cls("can you help me") == ConvIntent::Help);
+    CHECK(Cls("help me with this quest") == ConvIntent::QuestHelp);
+    // An offer to do a quest together is an offer to group up (cyborgx5, GitHub #12: "hi do you wanna do [quest] quest?").
+    CHECK(Cls("hi do you wanna do |cffffff00|Hquest:54:5|h[The Fargodeep Mine]|h|r quest?") == ConvIntent::GroupInvite);
+    CHECK(Cls("want to do this quest together?") == ConvIntent::GroupInvite);
+    CHECK(Cls("wanna help me with this quest?") == ConvIntent::QuestHelp);
+    CHECK(Cls("where is the quest giver") != ConvIntent::GroupInvite);
+    CHECK(Cls("\xD0\xB3\xD0\xBE \xD0\xB2\xD0\xBC\xD0\xB5\xD1\x81\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xB2\xD0\xB5\xD1\x81\xD1\x82?") == ConvIntent::GroupInvite);   // го вместе квест?
+    CHECK(Cls("\xD0\xBF\xD0\xBE\xD0\xBC\xD0\xBE\xD0\xB3\xD0\xB8 \xD1\x81 \xD0\xBA\xD0\xB2\xD0\xB5\xD1\x81\xD1\x82\xD0\xBE\xD0\xBC") == ConvIntent::QuestHelp);   // помоги с квестом
+    CHECK(Cls("do you wanna group") == ConvIntent::GroupInvite);
+    CHECK(Cls("you are a stupid bot") == ConvIntent::Insult);
+
+    ConversationContext c = Ctx();
+    for (uint32_t sel = 0; sel < 40; ++sel)
+    {
+        std::string const bot = Lower(Say(c, "are you a bot?", sel));
+        CHECK(bot.find("yes") == std::string::npos);
+        CHECK(bot.find("i am a bot") == std::string::npos);
+        CHECK(bot.find("im a bot") == std::string::npos);
+    }
+}
+
+TEST_CASE("BotConversation: the duel answer is what the bot will do", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.tone = ConvTone::Neutral;
+    std::set<std::string> yes, far;
+    for (uint32_t sel = 0; sel < 64; ++sel)
+    {
+        c.duel = DuelAnswer::Yes;
+        yes.insert(Lower(Say(c, "duel?", sel)));
+        c.duel = DuelAnswer::TooFar;
+        far.insert(Lower(Say(c, "duel?", sel)));
+    }
+    for (std::string const& s : yes)
+        CHECK((s.find("sure") != std::string::npos || s.find("send") != std::string::npos || s.find("on") != std::string::npos));
+    for (std::string const& s : far)
+        CHECK((s.find("level") != std::string::npos || s.find("fair") != std::string::npos));
+}
+
+TEST_CASE("BotConversation: a Russian player gets Russian answers", "[botconversation]")
+{
+    // \xD0..\xD1 bytes: the answer is Cyrillic
+    auto cyrillic = [](std::string const& s) { return s.find('\xD0') != std::string::npos || s.find('\xD1') != std::string::npos; };
+    ConversationContext c = Ctx();
+    c.russian = true;
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = {
+        "\xD0\xBA\xD0\xB0\xD0\xBA \xD0\xB4\xD0\xB5\xD0\xBB\xD0\xB0?",                                   // как дела?
+        "\xD1\x87\xD1\x82\xD0\xBE \xD0\xB4\xD0\xB5\xD0\xBB\xD0\xB0\xD0\xB5\xD1\x88\xD1\x8C?",           // что делаешь?
+        "\xD0\xBA\xD0\xB0\xD0\xBA\xD0\xBE\xD0\xB9 \xD1\x83 \xD1\x82\xD0\xB5\xD0\xB1\xD1\x8F \xD1\x83\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD0\xBD\xD1\x8C?",   // какой у тебя уровень?
+        "\xD1\x85\xD0\xBE\xD1\x87\xD0\xB5\xD1\x88\xD1\x8C \xD0\xB2 \xD0\xB3\xD1\x80\xD1\x83\xD0\xBF\xD0\xBF\xD1\x83?",                                     // хочешь в группу?
+        "\xD0\xB4\xD1\x83\xD1\x8D\xD0\xBB\xD1\x8C?",                                                      // дуэль?
+        "\xD1\x81\xD0\xBF\xD0\xB0\xD1\x81\xD0\xB8\xD0\xB1\xD0\xBE",                                      // спасибо
+        "\xD1\x82\xD1\x8B \xD0\xB1\xD0\xBE\xD1\x82?",                                                     // ты бот?
+        "\xD0\x93\xD0\xB4\xD0\xB5 \xD0\x9C\xD0\xB5\xD1\x80\xD1\x82\xD0\xB2\xD1\x8B\xD0\xB5 \xD0\xBA\xD0\xBE\xD0\xBF\xD0\xB8?",                           // Где Мертвые копи?
+        "\xD1\x82\xD0\xB5\xD0\xB1\xD0\xB5 \xD0\xBD\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x81\xD1\x8F wow forever?",                                  // тебе нравится wow forever?
+    };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::LikeIt };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Say(c, lines[i], sel);
+            CHECK(cyrillic(s));
+            CHECK(s.find('{') == std::string::npos);
+        }
+    }
+    // the class and the activity come in Russian, not "mage" / "out questing"
+    for (uint32_t sel = 0; sel < 16; ++sel)
+    {
+        CHECK(Say(c, "\xD0\xBA\xD0\xB0\xD0\xBA\xD0\xBE\xD0\xB9 \xD1\x83 \xD1\x82\xD0\xB5\xD0\xB1\xD1\x8F \xD1\x83\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD0\xBD\xD1\x8C?", sel).find("mage") == std::string::npos);
+        CHECK(Say(c, "\xD1\x87\xD1\x82\xD0\xBE \xD0\xB4\xD0\xB5\xD0\xBB\xD0\xB0\xD0\xB5\xD1\x88\xD1\x8C?", sel).find("questing") == std::string::npos);
+    }
+}
+
+TEST_CASE("BotConversation: an unknown question asks back instead of \"dunno\"", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    std::string out;
+    CHECK(ConvReply(c, ConvNormalize("what about the blue thing?"), "what about the blue thing?", 3, true, out));
+    CHECK_FALSE(out.empty());
+    CHECK(Lower(out).find("dunno") == std::string::npos);
+    // a statement is left to the caller's own lines, and an unaddressed line too
+    CHECK_FALSE(ConvReply(c, ConvNormalize("the blue thing is nice"), "the blue thing is nice", 3, true, out));
+    CHECK_FALSE(ConvReply(c, ConvNormalize("what about the blue thing?"), "what about the blue thing?", 3, false, out));
+}
+
+TEST_CASE("BotConversation: a German player gets German answers", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 2;   // Locale::Lang::De
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "wie gehts dir?", "was machst du?", "welches level bist du?", "hast du lust auf gruppe?", "duell?",
+                            "danke", "bist du ein bot?", "wo ist die todesminen?", "wie komme ich nach sturmwind?", "gefällt dir wow?",
+                            "wie heißt du?", "erzähl mal einen witz", "tschüss" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    // Words only the English pools use: a German answer has none of them.
+    char const* english[] = { "you", "good", "sure", "level up", "doing", "thanks", "around here", "invite me", "playing" };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Lower(Say(c, lines[i], sel));
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            for (char const* w : english)
+                CHECK(s.find(std::string(" ") + w + " ") == std::string::npos);
+        }
+    }
+    // The class, the activity and the place come in German.
+    for (uint32_t sel = 0; sel < 16; ++sel)
+    {
+        std::string const lvl = Say(c, "welches level bist du?", sel);
+        CHECK(lvl.find("mage") == std::string::npos);
+        std::string const way = Say(c, "wie komme ich nach sturmwind?", sel);
+        CHECK(way.find("Elwynn Forest") == std::string::npos);
+    }
+    bool magier = false;
+    for (uint32_t sel = 0; sel < 32; ++sel)
+        magier = magier || Say(c, "welches level bist du?", sel).find("Magier") != std::string::npos ||
+                           Say(c, "welches level bist du?", sel).find("magier") != std::string::npos;
+    CHECK(magier);
+    // A German reader never gets the Russian pools, a Russian reader never the German ones.
+    c.lang = 1;
+    c.russian = true;
+    CHECK(Say(c, "danke").find("danke") == std::string::npos);
+}
+
+TEST_CASE("BotConversation: German words do not change English classification", "[botconversation]")
+{
+    CHECK(Cls("that was fun") == ConvIntent::Unknown);
+    CHECK(Cls("what was that") != ConvIntent::WhatDoing);
+    CHECK(Cls("thanks") == ConvIntent::Thanks);
+    CHECK(Cls("how are you") == ConvIntent::HowAreYou);
+}
+
+TEST_CASE("BotConversation: a French player gets French answers", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 3;   // Locale::Lang::Fr
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "Ça va ?", "tu fais quoi ?", "t'es quel niveau ?", "tu veux faire un donjon ? je t'invite", "un duel ?",
+                            "merci", "t'es un bot ?", "comment aller à hurlevent ?", "où est les mortemines ?", "tu aimes le jeu ?",
+                            "comment tu t'appelles ?", "raconte une blague", "au revoir" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    char const* english[] = { "you", "good", "sure", "doing", "thanks", "around here", "invite me", "playing" };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Lower(Say(c, lines[i], sel));
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            for (char const* w : english)
+                CHECK(s.find(std::string(" ") + w + " ") == std::string::npos);
+        }
+    }
+    bool hurlevent = false, mage = false;
+    for (uint32_t sel = 0; sel < 32; ++sel)
+    {
+        hurlevent = hurlevent || Lower(Say(c, "comment aller à hurlevent ?", sel)).find("hurlevent") != std::string::npos;
+        std::string const lvl = Lower(Say(c, "t'es quel niveau ?", sel));
+        mage = mage || lvl.find("mage") != std::string::npos;
+        CHECK(lvl.find("out questing") == std::string::npos);
+    }
+    CHECK(hurlevent);
+    CHECK(mage);
+    // English lines with French-looking words keep their English meaning.
+    CHECK(Cls("a ton of ore, where is the vendor") != ConvIntent::WhereAreYou);
+}
+
+TEST_CASE("BotConversation: Spanish and Mexican players get their own Spanish", "[botconversation]")
+{
+    char const* lines[] = { "¿Qué tal?", "¿qué haces?", "¿qué nivel eres?", "¿quieres hacer una mazmorra? te invito", "¿un duelo?",
+                            "gracias", "¿eres un bot?", "¿cómo llego a ventormenta?", "¿dónde está minas de la muerte?", "¿te gusta el juego?",
+                            "¿cómo te llamas?", "cuéntame un chiste", "adiós" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    for (uint8_t lang : { uint8_t(4), uint8_t(5) })   // Locale::Lang::EsES, EsMX
+    {
+        INFO("lang " << int(lang));
+        ConversationContext c = Ctx();
+        c.lang = lang;
+        c.duel = DuelAnswer::Yes;
+        for (size_t i = 0; i < std::size(lines); ++i)
+        {
+            INFO(lines[i]);
+            CHECK(Cls(lines[i]) == want[i]);
+            for (uint32_t sel = 0; sel < 8; ++sel)
+            {
+                std::string const s = Lower(Say(c, lines[i], sel));
+                INFO(s);
+                CHECK(s.find('{') == std::string::npos);
+                for (char const* w : { " you ", " sure ", " doing ", " thanks " })
+                    CHECK(s.find(w) == std::string::npos);
+                if (lang == 5)
+                    for (char const* w : { "vale", "vosotros", "coger", "coge ", "tío", "mola" })
+                        CHECK(s.find(w) == std::string::npos);
+            }
+        }
+        bool ventormenta = false;
+        for (uint32_t sel = 0; sel < 32; ++sel)
+            ventormenta = ventormenta || Lower(Say(c, "¿cómo llego a ventormenta?", sel)).find("ventormenta") != std::string::npos;
+        CHECK(ventormenta);
+    }
+    CHECK(Cls("¿qué onda?") == ConvIntent::HowAreYou);
+    CHECK(Cls("nos vidrios") == ConvIntent::Goodbye);
+}
+
+TEST_CASE("BotConversation: a Brazilian player gets Brazilian Portuguese", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 6;   // Locale::Lang::PtBR
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "tudo bem?", "tá fazendo o quê?", "qual seu nível?", "bora fazer uma masmorra? te convido", "x1?",
+                            "valeu", "você é um bot?", "como chego em ventobravo?", "onde fica minas mortas?", "você curte o jogo?",
+                            "qual seu nome?", "conta uma piada", "tchau" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Lower(Say(c, lines[i], sel));
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            for (char const* w : { " you ", " sure ", " doing ", " thanks " })
+                CHECK(s.find(w) == std::string::npos);
+        }
+    }
+    bool ventobravo = false;
+    for (uint32_t sel = 0; sel < 32; ++sel)
+        ventobravo = ventobravo || Lower(Say(c, "como chego em ventobravo?", sel)).find("ventobravo") != std::string::npos;
+    CHECK(ventobravo);
+}
+
+TEST_CASE("BotConversation: a Korean player gets Korean", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 7;   // Locale::Lang::Ko
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "잘 지내요?", "뭐해?", "몇렙이야?", "던전 같이 갈래?", "결투할래?", "고마워", "님 봇이야?",
+                            "스톰윈드 어떻게 가?", "죽음의 폐광 어디 있어?", "재밌어?", "이름이 뭐야?", "웃긴 얘기 해줘", "ㅂㅂ" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    // A Hangul syllable starts with a UTF-8 lead byte 0xEA..0xED.
+    auto hangul = [](std::string const& s) { for (char ch : s) { unsigned const b = static_cast<unsigned char>(ch); if (b >= 0xEA && b <= 0xED) return true; } return false; };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Say(c, lines[i], sel);
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            CHECK(hangul(s));
+        }
+    }
+}
+
+TEST_CASE("BotConversation: a Simplified Chinese player gets Simplified Chinese", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 8;   // Locale::Lang::ZhCN
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "你最近怎么样？", "你在干嘛？", "你几级？", "一起组队打副本吗？", "决斗吗？", "谢谢", "你是机器人吗？",
+                            "暴风城怎么走？", "死亡矿井在哪？", "你觉得好玩吗？", "你叫什么？", "讲个笑话", "拜拜" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    // A CJK ideograph starts with a UTF-8 lead byte 0xE4..0xE9.
+    auto han = [](std::string const& s) { for (char ch : s) { unsigned const b = static_cast<unsigned char>(ch); if (b >= 0xE4 && b <= 0xE9) return true; } return false; };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Say(c, lines[i], sel);
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            CHECK(han(s));
+        }
+    }
+    // Chinese keywords never fire inside English lines.
+    CHECK(Cls("which way is this") != ConvIntent::Greeting);
+}
+
+TEST_CASE("BotConversation: a Taiwanese player gets Traditional Chinese", "[botconversation]")
+{
+    ConversationContext c = Ctx();
+    c.lang = 9;   // Locale::Lang::ZhTW
+    c.duel = DuelAnswer::Yes;
+    char const* lines[] = { "你最近好嗎？", "你在幹嘛？", "你幾等？", "要不要一起揪團打副本？", "單挑嗎？", "感恩", "你是機器人嗎？",
+                            "暴風城怎麼走？", "死亡礦坑在哪？", "你覺得好玩嗎？", "你叫什麼？", "講個笑話", "掰掰" };
+    ConvIntent const want[] = { ConvIntent::HowAreYou, ConvIntent::WhatDoing, ConvIntent::Level, ConvIntent::GroupInvite, ConvIntent::Duel,
+                                ConvIntent::Thanks, ConvIntent::AreYouBot, ConvIntent::Directions, ConvIntent::Directions, ConvIntent::LikeIt,
+                                ConvIntent::Name, ConvIntent::Joke, ConvIntent::Goodbye };
+    auto han = [](std::string const& s) { for (char ch : s) { unsigned const b = static_cast<unsigned char>(ch); if (b >= 0xE4 && b <= 0xE9) return true; } return false; };
+    for (size_t i = 0; i < std::size(lines); ++i)
+    {
+        INFO(lines[i]);
+        CHECK(Cls(lines[i]) == want[i]);
+        for (uint32_t sel = 0; sel < 8; ++sel)
+        {
+            std::string const s = Say(c, lines[i], sel);
+            INFO(s);
+            CHECK(s.find('{') == std::string::npos);
+            CHECK(han(s));
+            // Written in Traditional characters: none of these Simplified forms.
+            for (char const* w : { "们", "这", "说", "么", "还", "风", "为", "级" })
+                CHECK(s.find(w) == std::string::npos);
+        }
+    }
+    bool stormwind = false;
+    for (uint32_t sel = 0; sel < 32; ++sel)
+        stormwind = stormwind || Say(c, "暴風城怎麼走？", sel).find("暴風城") != std::string::npos;
+    CHECK(stormwind);
 }

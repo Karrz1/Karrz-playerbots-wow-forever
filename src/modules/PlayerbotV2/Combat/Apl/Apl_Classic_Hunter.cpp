@@ -190,6 +190,59 @@ void DoLoneWolfDismiss(ApPredicateContext const& ctx, BotIntentEmitter& e)
     e.dismiss_pet();
 }
 
+// Scoon's DPS patch: the pet's own attacks on autocast. The bot logic switched only the pet's taunts (Growl) on or off, so a pet whose
+// Bite / Claw / Lightning Breath / Scorpid Poison stood off autocast never used them and only swung (dps_scorecard_raid 0.1.40: the beast
+// mastery pet 69-75 dps, all white). One attack is switched on per tick until every one is on. A pet that holds no attack at all is
+// logged once in 10 minutes ([pet_spells]): then it needs teaching, not autocast.
+// Pet Bite by the pet's level (ranks at 1, 8, 16, 24, 32, 40, 48, 56).
+uint32 PetBiteRank(uint8 level)
+{
+    static constexpr uint32 kRanks[] = { 17253, 17255, 17256, 17257, 17258, 17259, 17260, 17261 };
+    static constexpr uint8 kLevels[] = { 1, 8, 16, 24, 32, 40, 48, 56 };
+    uint32 best = 0;
+    for (size_t i = 0; i < 8; ++i)
+        if (level >= kLevels[i]) best = kRanks[i];
+    return best;
+}
+
+bool ShouldPetAttackAutocast(ApPredicateContext const& ctx)
+{
+    if (!ctx.bot.has_pet() || ctx.bot.owner_pet_off()) return false;
+    auto const& pet = ctx.bot.raw().pet;
+    if (pet.pet_attack_count == 0)
+    {
+        // No attack at all: ask for Bite (API::pet_toggle_autocast teaches it), at most once a minute per hunter.
+        static std::mutex mx;
+        static std::unordered_map<uint64, uint32> last;
+        uint32 const now = ctx.bot.published_at_ms();
+        std::lock_guard<std::mutex> lk(mx);
+        uint32& at = last[ctx.bot.guid().GetCounter()];
+        if (at != 0 && now - at < 60000) return false;
+        at = now ? now : 1;
+        TC_LOG_INFO("playerbot.v2", "[pet_spells] {} pet {} (family {}, level {}) holds {} spells and no autocastable attack: asks for Bite",
+                    ctx.bot.name(), pet.pet_name, pet.pet_family, uint32(pet.pet_level), uint32(pet.pet_spell_count));
+        return PetBiteRank(pet.pet_level) != 0;
+    }
+    uint8 const all = uint8((1u << pet.pet_attack_count) - 1u);
+    return (pet.pet_attack_autocast_mask & all) != all;
+}
+void DoPetAttackAutocast(ApPredicateContext const& ctx, BotIntentEmitter& e)
+{
+    auto const& pet = ctx.bot.raw().pet;
+    if (pet.pet_attack_count == 0)
+    {
+        e.pet_toggle_autocast(PetBiteRank(pet.pet_level), true);
+        return;
+    }
+    for (uint8 i = 0; i < pet.pet_attack_count; ++i)
+        if (!(pet.pet_attack_autocast_mask & (1u << i)))
+        {
+            TC_LOG_INFO("playerbot.v2", "[pet_spells] {} turns on autocast of pet spell {}", ctx.bot.name(), pet.pet_attack_spells[i]);
+            e.pet_toggle_autocast(pet.pet_attack_spells[i], true);
+            return;
+        }
+}
+
 bool ShouldMendPet(ApPredicateContext const& ctx)
 {
     return ctx.bot.has_pet() && ctx.bot.pet_hp_pct() <= 50 && Ready(ctx, MEND_PET)
@@ -533,6 +586,7 @@ ApRule const kRules[] = {
     { ShouldCallPet,       DoCallPet,       "classic_hunter:call_pet" },
     { ShouldRevivePet,     DoRevivePet,     "classic_hunter:revive_pet" },
     { ShouldMendPet,       DoMendPet,       "classic_hunter:mend_pet" },
+    { ShouldPetAttackAutocast, DoPetAttackAutocast, "classic_hunter:pet_attack_autocast" },
     { ShouldAspect,        DoAspect,        "classic_hunter:aspect" },
     { ShouldTrueshotAura,  DoTrueshotAura,  "classic_hunter:trueshot_aura" },
     { ShouldPrePullTrap,   DoPrePullTrap,   "classic_hunter:freezing_trap" },

@@ -2368,9 +2368,45 @@ void SpellCheckRow(SweepItem const& it, std::uint32_t id, char const* verdict, s
         g.check_failed += fmt::format("{}{} ({})", g.check_failed.empty() ? "" : ", ", it.spell, id);
 }
 
+// Scoon's DPS patch: what changes a hit besides the spell data, logged once per class at its first spell ([spell_check_auras]): the
+// bot's damage done auras (percent and flat, by school mask), its spell modifiers (talents that add damage to some spells) and the
+// dummy's damage taken auras. SpellCheckDataValue counts none of them, so a mean above the spell data reads against this line.
+void LogSpellCheckAuras(Player* p, Creature* d)
+{
+    LocaleConstant const loc = sWorld->GetDefaultDbcLocale();
+    auto list = [&](Unit* u, std::initializer_list<AuraType> types)
+    {
+        std::string out;
+        for (AuraType t : types)
+            for (AuraEffect const* eff : u->GetAuraEffectsByType(t))
+            {
+                SpellInfo const* si = eff->GetSpellInfo();
+                out += fmt::format("{}{}({}) aura {} misc {} amount {}", out.empty() ? "" : "; ", si ? si->Id : 0,
+                                   (si && si->SpellName) ? (*si->SpellName)[loc] : "?", uint32(t), eff->GetMiscValue(), eff->GetAmount());
+            }
+        return out.empty() ? std::string("none") : out;
+    };
+    TC_LOG_INFO("playerbot.v2", "[spell_check_auras] class={} bot damage done: {}", g.cls_name,
+                list(p, { SPELL_AURA_MOD_DAMAGE_PERCENT_DONE, SPELL_AURA_MOD_DAMAGE_DONE, SPELL_AURA_MOD_SPELL_DAMAGE_OF_STAT_PERCENT }));
+    TC_LOG_INFO("playerbot.v2", "[spell_check_auras] class={} bot spell modifiers: {}", g.cls_name,
+                list(p, { SPELL_AURA_ADD_PCT_MODIFIER, SPELL_AURA_ADD_FLAT_MODIFIER }));
+    if (d)
+        TC_LOG_INFO("playerbot.v2", "[spell_check_auras] class={} dummy damage taken: {}", g.cls_name,
+                    list(d, { SPELL_AURA_MOD_DAMAGE_PERCENT_TAKEN, SPELL_AURA_MOD_DAMAGE_TAKEN }));
+}
+
 void SpellCheckItemDone(Player* p, Creature* d)
 {
     SweepItem const& it = g.items[g.item];
+    {
+        // Once per class check (the item index is not 0 here when the first spell finishes).
+        static std::string s_aura_logged_for;
+        if (s_aura_logged_for != g.cls_name)
+        {
+            s_aura_logged_for = g.cls_name;
+            LogSpellCheckAuras(p, d);
+        }
+    }
     SpellInfo const* info = sSpellMgr->GetSpellInfo(g.cast_spell_id, DIFFICULTY_NONE);
     double const data = it.measure == Measure::DotTotal ? 0.0 : SpellCheckDataValue(p, d, info, it.measure == Measure::Heal);
     std::vector<double> const& got = g.check_samples;

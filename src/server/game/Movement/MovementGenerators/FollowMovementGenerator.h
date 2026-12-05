@@ -61,7 +61,19 @@ class FollowMovementGenerator : public MovementGenerator, public AbstractFollowe
         Optional<TimeTracker> _duration;
         std::unique_ptr<PathGenerator> _path;
         Optional<Position> _lastTargetPosition;
-        bool _throttleRepath = false;   // owner is a playerbot: see Update
+        uint32 _lastLaunchMs = 0;
+        uint32 _targetLastMoveMs = 0;
+        uint32 _petRestMs = 0;
+        bool _settleFacingDone = false;
+        bool _stopCorrectionDone = false;
+        float _aimVelX = 0.0f;
+        float _aimVelY = 0.0f;
+        float _aimVelZ = 0.0f;
+        float _targetVelocityX = 0.0f;
+        float _targetVelocityY = 0.0f;
+        float _targetVelocityZ = 0.0f;
+        float _predictedRepathDist = 0.0f;
+        bool _throttleRepath = false;   // owner is a playerbot, or a pet / guardian of a player: see Update
 };
 
 #endif

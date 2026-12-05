@@ -181,6 +181,23 @@ Playerbot.Population.MaxHeavyFactor = 0.40
 Playerbot.Population.SpawnCapFactor = 1.10
 
 #-----------------------------------------------------------------------------
+# Bot names (Fleet/BotNamePool)
+#-----------------------------------------------------------------------------
+
+# Give created bots a surname — the Classic 1.60 client shows them as
+# "Firstname Surname" (character select, party frames, mail, /who).
+# Surnames come from {shared}.playerbots_surnames (whole names) and
+# {shared}.playerbots_surname_parts (combinable halves), both race-keyed;
+# filled by the bot migrations 0063/0064 (sql/playerbot_v2), applied at startup.
+# HR-no
+Playerbot.Names.Surnames = 1
+
+# Chance (0..1) that a bot's surname is composed from two surname_parts
+# halves ("Hammer"+"fist") instead of taken whole from playerbots_surnames.
+# HR-no
+Playerbot.Names.SurnameCompoundChance = 0.5
+
+#-----------------------------------------------------------------------------
 # World bots around real players (proximity spawner, Fleet/WorldBotSpawner)
 #-----------------------------------------------------------------------------
 # Ambient bots that live around the real players, like ike3 / mod-playerbots random bots: they log in near a
@@ -354,7 +371,8 @@ Playerbot.World.IdleSwapCooldownSec = 180
 Playerbot.World.TownLife = 1
 
 # Town errands: a capital's residents run from place to place across the city (the auction house, the bank, their class trainer, the
-# inn, a mailbox, the flight master, a vendor, now and then the city gate), stop there LingerMinSec..LingerMaxSec facing the NPC and run
+# inn, a mailbox, the flight master, a vendor, a craft station, now and then the city gate), stop there a while — LingerMinSec..
+# LingerMaxSec for a plain errand, the per-kind ranges below for the bank, the auction house and a craft station — and run
 # on to the next. Each walk is one pathed move, so they run smooth lines through the streets instead of short hops with a stop and a turn.
 # 0 = off (the old NPC-to-NPC visits within 60 yards and the random wander).
 Playerbot.World.Town.Errands = 1
@@ -362,6 +380,35 @@ Playerbot.World.Town.Errands = 1
 Playerbot.World.Town.ErrandRadius = 300
 Playerbot.World.Town.LingerMinSec = 4
 Playerbot.World.Town.LingerMaxSec = 12
+# A stop at the bank or the auction house is a longer one: a player paging through bags or the auction list.
+Playerbot.World.Town.LingerBankMinSec = 20
+Playerbot.World.Town.LingerBankMaxSec = 40
+Playerbot.World.Town.LingerAhMinSec = 20
+Playerbot.World.Town.LingerAhMaxSec = 40
+# Working at a craft station (anvil/forge, cooking fire, loom, moonwell) takes the longest of all.
+Playerbot.World.Town.LingerCraftMinSec = 45
+Playerbot.World.Town.LingerCraftMaxSec = 90
+# 1 = a bot at a craft station really casts a recipe it knows that needs that station (and the reagents for);
+# 0 = show only: it plays a looped work emote instead.
+Playerbot.World.Town.CraftCast = 1
+#   Sound kits pushed to nearby players on each station-work beat — the real Tradeskills kits (emote
+#   beats carry no audio on their own). Per station kind; 0 = silent like vanilla emote work.
+Playerbot.World.Town.CraftSound.Forge    = 4614
+Playerbot.World.Town.CraftSound.Cookfire = 7035
+Playerbot.World.Town.CraftSound.Loom     = 6425
+Playerbot.World.Town.CraftSound.Moonwell = 0
+#   The kits are one-shots: re-push period while the work emote loops, tuned so the clang lands
+#   on the hammer-strike frame. A fixed period, no jitter — lengthen it if the strike drifts.
+Playerbot.World.Town.CraftSoundBeatMs    = 1000
+# Fixture places: the bots a living city never leaves empty. While a kind's places hold fewer than its target,
+# the next errand of a resident is drawn there before the usual weighted pick (bots on their way already count,
+# and SpotCap still applies, so the fill cannot over-shoot and the crowd keeps rotating). 0 = no fixture for the kind.
+Playerbot.World.Town.Fixture.Bank = 3
+Playerbot.World.Town.Fixture.Ah = 3
+Playerbot.World.Town.Fixture.Forge = 2
+Playerbot.World.Town.Fixture.Cookfire = 1
+Playerbot.World.Town.Fixture.Loom = 0
+Playerbot.World.Town.Fixture.Moonwell = 0
 # Crowd caps: bots at one place at once (a bank, an auction house, a trainer), at one inn (resting or on an errand) and at one mailbox.
 # A bot that finds a place full goes somewhere else. InnCap = 0 or MailboxCap = 0 turns that show off.
 Playerbot.World.Town.SpotCap = 5
@@ -464,6 +511,10 @@ Playerbot.World.Gathering.ChatModelPerMinute = 4
 # gatherings' own (chat model or bot bridge, ChatModelPerMinute shared, else the written talks that fit a city street). A chat lasts
 # 3 to 6 minutes, then they go on with their day and others may start one. CityChats = how many at once in one city, 0 = none.
 Playerbot.World.Gathering.CityChats = 3
+# TalkStyle = rp: the bots speak in character, as people of Azeroth (their race and homeland, the war, the zone's weather, the Defias
+# outside Stormwind) instead of players chatting about the game - the written talks come from a role-play set gated on the talkers'
+# races, the weather and the time of day, and the chat model / bot bridge is asked for in-character lines the same way.
+Playerbot.World.Gathering.TalkStyle = players
 
 # How many other players may stand within 40 yards of a world bot working a quest objective before it gives that objective up for 15
 # minutes and takes another quest (real players and their companions keep their place first, then world bots by id). Keeps a popular mob
@@ -772,9 +823,10 @@ Playerbot.Behavior.TankRangedWeapon = 1
 #                     generic pick (item level 63 target) stands.
 Playerbot.Behavior.RaidGear = 1
 #   AcceptOwnerTrade  a companion accepts a trade its OWNER opens (gear, money gifts) once the owner has accepted; the bot
-#                     never offers anything, so an owner cannot take items back through the trade window. Items that are
-#                     upgrades for its role are worn by the auto-equip rules, the rest stays in the bags. Anyone else's
-#                     trade is still declined. Off: every trade is declined.
+#                     puts nothing of its own into a window its owner opens. It hands things over only when the owner
+#                     whispers "trade me <things>" (the bot then opens the trade and puts them in; nothing changes hands
+#                     until both accept). Items that are upgrades for its role are worn by the auto-equip rules, the rest
+#                     stays in the bags. Anyone else's trade is still declined. Off: every trade is declined, "trade me" too.
 Playerbot.Behavior.AcceptOwnerTrade = 1
 
 #   Playerbot.Gear.MaxTier       the best raid tier RaidGear may pick, as an effective item level ceiling (approximate
@@ -830,6 +882,64 @@ Playerbot.Gear.Owned.OwnerSlack = 6
 #                                The choice is kept per owner account (table playerbot_v2_owner_gear). World and battleground bots
 #                                ignore it. Example for a server that keeps raid tiers to be earned: AllowedModes = "match,best"
 Playerbot.OwnedGear.AllowedModes = ""
+
+# Hired bots: the Hire/ part of the module (src/modules/PlayerbotV2/Hire/README.md). Built in by default; a build with
+# -DPLAYERBOT_V2_HIRE=0 leaves it out, these lines then do nothing and bots are always free.
+#   Playerbot.Hire.Mode         hired bots (an idea from Neylem): 0 = off (default; .bot add, Quick party and the Group finder make bots for
+#                                free), 1 = on for everyone, 2 = each player chooses (`.bot hire on|off`, the add-on's Settings, or a broker's
+#                                gossip). With hired bots on, nothing is made out of nothing: a companion you already have that is not out
+#                                comes instead (the same role, the same class first), and standing next to a broker a Sellsword is hired for
+#                                you. Brokers: a Sellsword Captain at the inns and in the capitals (Sellsword: your level, normal companion
+#                                gear), a Veteran Recruiter in the capitals (Veteran: level cap only, raid gear up to Playerbot.Gear.MaxTier
+#                                whatever you wear), a Black Market Broker in Gadgetzan, Booty Bay and Ratchet (Legend: level cap only, best
+#                                in slot). Bots you owned before hired mode came on count as Sellswords with no upkeep. World bots are not
+#                                affected, and a listed Group finder group you join plays with you without becoming yours.
+#                                Hired bots only (Karrz 2026-11-03): with it on the ForeverBots add-on hides its "Add a bot" buttons (the server
+#                                says so in HIRE_RESP). The Group finder and the dungeon finder (`.bot lfg`, `.bot dungeon`, a posted listing)
+#                                still fill the group for free, but those bots are only lent: they cannot be called on their own and are
+#                                deleted once they leave that group.
+#   Playerbot.Hire.GmBypass     1 = a GM account (security above player) makes bots for free as before. Default 0 (since 0.1.29: on a
+#                                local realm the player's own account is a GM, and hired bots only must hold for them too).
+#   Playerbot.Hire.BrokerRange  yards from a broker in which `.bot add` and Quick party hire. Default 15.
+#   Playerbot.Hire.<Grade>.PartyPrice / RaidPrice   copper, at the level cap: what the 4 bots of a 5-man / the 39 bots of a 40-man cost
+#                                together. One bot costs the party price / 4, or the raid price / 39 in a raid group or an instance for
+#                                more than 5. A Sellsword below the cap costs (level / cap)^2 of that, never under 1 silver.
+#                                Defaults: Sellsword 1g / 20g, Veteran 3g / 60g, Legend 5g / 100g.
+#   Playerbot.Hire.UpkeepPct    a hired bot's wages: this share of what was paid for it, once for each day it is called (a day it stays
+#                                home costs nothing). A bot whose owner cannot pay stays home. 0 = no upkeep. Default 25.
+#   Playerbot.Hire.MaxPerAccount         the most bots one account may own while it hires (0 = no limit). Default 0.
+#   Playerbot.Hire.Legend.MaxPerAccount  the most Legends one account may hire (0 = no limit). Default 0.
+#   Playerbot.Hire.<Grade>.Gear       the gear a hired bot of that grade wears: match (normal gear for its level, up to your own),
+#                                best (raid gear up to Playerbot.Gear.MaxTier), bis (best in slot), t1 / t2 / t3 (that tier set).
+#                                The raid modes only work at the level cap; below it the bot wears match.
+#                                Defaults: Sellsword match, Veteran best, Legend bis.
+#   Playerbot.Hire.<Grade>.HealthPct  a hired bot's health, in percent of what its class, level and gear give it (25 to 1000).
+#                                Default 100 (normal health) for every grade.
+#   Playerbot.Hire.<Broker>.Sells     the grades each kind of broker sells: Inn (the Sellsword Captains at the inns), Capital (the
+#                                Veteran Recruiters in the capitals), BlackMarket (Gadgetzan, Booty Bay, Ratchet). A list of
+#                                sellsword, veteran, legend; "none" = sells nothing. Defaults: Inn "sellsword", Capital
+#                                "sellsword, veteran", BlackMarket "legend". Veterans and Legends still only sign on at the level cap.
+Playerbot.Hire.Mode = 0
+Playerbot.Hire.GmBypass = 0
+Playerbot.Hire.BrokerRange = 15
+Playerbot.Hire.Sellsword.PartyPrice = 10000
+Playerbot.Hire.Sellsword.RaidPrice = 200000
+Playerbot.Hire.Veteran.PartyPrice = 30000
+Playerbot.Hire.Veteran.RaidPrice = 600000
+Playerbot.Hire.Legend.PartyPrice = 50000
+Playerbot.Hire.Legend.RaidPrice = 1000000
+Playerbot.Hire.UpkeepPct = 25
+Playerbot.Hire.MaxPerAccount = 0
+Playerbot.Hire.Legend.MaxPerAccount = 0
+Playerbot.Hire.Sellsword.Gear = "match"
+Playerbot.Hire.Veteran.Gear = "best"
+Playerbot.Hire.Legend.Gear = "bis"
+Playerbot.Hire.Sellsword.HealthPct = 100
+Playerbot.Hire.Veteran.HealthPct = 100
+Playerbot.Hire.Legend.HealthPct = 100
+Playerbot.Hire.Inn.Sells = "sellsword"
+Playerbot.Hire.Capital.Sells = "sellsword, veteran"
+Playerbot.Hire.BlackMarket.Sells = "legend"
 #   Scenario.DummyEntry   the creature the damage_parity scenarios hit (`.playerbot scenario run damage_parity_<class>`, finisher_sweep_<class>,
 #                         talent_audit_<class>): a creature_template entry that can be attacked and does nothing; the runner makes it level 63,
 #                         3731 armor, 2 billion health. 0 (default): the first "Training Dummy" / "Target Dummy" template without a script.
@@ -855,6 +965,10 @@ Playerbot.Behavior.OwnerMainTank = 1
 Playerbot.Behavior.HealClaims = 1
 Playerbot.Behavior.CastFacing = 1
 Playerbot.Behavior.GroundSnap = 1
+#   Dungeon.FinderGoodbye  a dungeon finder run with a player in the group: once the last boss is dead, each bot in turn (4-24 s
+#                     apart) says goodbye in party chat, hearths and leaves the group, like players do. A party made by hand keeps
+#                     its bots. Default 1 (on).
+Playerbot.Dungeon.FinderGoodbye = 1
 Playerbot.Behavior.ReFace = 1
 Playerbot.Behavior.AvoidCircles = 1
 Playerbot.Behavior.PackStop = 1
@@ -993,12 +1107,36 @@ Playerbot.AddonHint.DelaySec = 30
 Playerbot.AddonHint.Url = "https://github.com/Karrz1/Karrz-playerbots-wow-forever/raw/main/addon/ForeverBots-addon.zip"
 
 #
-#  Playerbot.Language.Enable  (default 1, on) The bots answer each player in the language of that player's game client (Russian for
-#                             a ruRU client, English otherwise): whispers, party / raid chat, say, and the .bot command replies. A
-#                             line with no translation yet comes in English. A player can choose with .bot language auto|en|ru
-#                             (kept per account). 0: every reply in English, as before.
+#  Playerbot.Language.Enable  (default 1, on) The bots answer each player in the language of that player's game client (enUS,
+#                             deDE, esES, esMX, frFR, ruRU, koKR, ptBR, zhCN, zhTW; any other client reads English): whispers,
+#                             party / raid chat, say, channels, guild chat and the .bot command replies. Each reader gets their own
+#                             language, also in a group of mixed clients. A line with no translation yet comes in English (an esMX
+#                             reader first gets the esES line). A player can choose with
+#                             .bot language auto|en|ru|de|fr|es|mx|pt|ko|cn|tw (kept per account). 0: every reply in English.
+#
+#  Playerbot.Localization.DefaultLocale
+#                             (default "auto") The language of lines no single reader decides: a bot's General / Trade post or
+#                             street talk through the external program when no real player is on the map. "auto" = the realm's
+#                             DBCLocale; or one of enUS deDE esES esMX frFR ruRU koKR ptBR zhCN zhTW. An unknown value is logged
+#                             and read as "auto"; it never stops the server.
+#
+#  Playerbot.Localization.NameLocale
+#                             (default "default") The name list new bot characters take their names from. Every client
+#                             language has its own list of names in its players' style (Fleet/Names/BotNames*.cpp):
+#                               "default"  the language of Playerbot.Localization.DefaultLocale; on an English (enUS) realm
+#                                          the database name pools as before (set "enUS" for the English list)
+#                               "players"  the client languages of the real players seen since the start, weighted by how many
+#                                          read each one (a realm of German and French players gets German and French names)
+#                               "off"      no list: the database name pools as before
+#                               enUS deDE esES esMX frFR ruRU koKR ptBR zhCN zhTW   that list only (deDE: German names only)
+#                             A name is used only when it is free and passes the realm's own name check (StrictPlayerNames:
+#                             koKR / zhCN / zhTW names need a realm that allows Hangul / Hanzi, as the default 0 does). A used-up
+#                             list falls back to the database pools. Only new bots are named this way; existing characters keep
+#                             their names. An unknown value is logged and read as "default".
 #
 Playerbot.Language.Enable = 1
+Playerbot.Localization.DefaultLocale = "auto"
+Playerbot.Localization.NameLocale = "default"
 #   SoloFlee          a solo open-world bot (no group, not in an instance or battleground) losing a fight (HP under 30%,
 #                     35% for casters / hunters / rogues, 25% for melee; the mob not nearly dead) uses its escape tools
 #                     (Disengage, Frost Nova + Blink, Fade / Psychic Scream, Death Coil, Vanish / Sprint, Intimidating
@@ -1510,6 +1648,11 @@ PlayerbotV2.Threat.OpeningLeadBoss    = 900
 PlayerbotV2.Threat.OpeningLeadTrash   = 250
 PlayerbotV2.Threat.OpeningWaitBossMs  = 6000
 PlayerbotV2.Threat.OpeningWaitTrashMs = 2000
+# PlayerbotV2.Threat.PartyPullDelayMs  in a group led by a player, damage dealer bots wait this long after the tank's pull
+#   (the start of the group's fight) before they open on a mob the tank holds, so the tank gets its threat first. A mob
+#   that hits them or another member, and the leader's Attack / focus on that mob, are answered at once. 0 = no wait.
+#   Limited to 0-4000 (a bot idle 5 s in its group's fight is a fault). Default 2000.
+PlayerbotV2.Threat.PartyPullDelayMs   = 2000
 
 # Bot speech, carried over from the ike3 playerbot texts (shared DB table
 # playerbot_v2_bot_text, migration 0019). Covers greetings on joining a group,

@@ -464,6 +464,22 @@ SchoolHint::SchoolChoice const kEnhSchoolChoices[] = {
 bool ShouldEnhSchoolNuke(ApPredicateContext const& ctx) { return SchoolHint::ShouldCast(ctx, kEnhSchoolChoices); }
 void DoEnhSchoolNuke(ApPredicateContext const& ctx, BotIntentEmitter& e) { SchoolHint::DoCast(ctx, e, kEnhSchoolChoices); }
 
+// Scoon 2026-11-30: Lightning Bolt for Enhancement while it levels. A shaman with no spec (levels 1-9 have no talents) plays
+// Enhancement, and before Earth Shock (level 4) it only auto-attacked: a new shaman never cast a spell. A levelling shaman pulls
+// with Lightning Bolt from range, and until it has its shocks keeps casting it in melee while the mana lasts (it regenerates
+// between pulls). Once Earth Shock is known, Lightning Bolt stays the pull only.
+bool ShouldEnhLightningBoltPull(ApPredicateContext const& ctx)
+{
+    // Solo only: in a group the tank pulls, and in a raid an Enhancement shaman's place is in melee.
+    return HasLiveTarget(ctx) && !ctx.bot.in_group() && !ctx.bot.in_combat() && ManaPct(ctx) >= 30 && DistToVictim(ctx) > 8.f
+        && Ready(ctx, LIGHTNING_BOLT) && ctx.bot.victim_in_spell_range(LIGHTNING_BOLT);
+}
+bool ShouldEnhLightningBoltLevelling(ApPredicateContext const& ctx)
+{
+    return HasLiveTarget(ctx) && !ctx.bot.knows_spell(EARTH_SHOCK) && ManaPct(ctx) >= 40 && Ready(ctx, LIGHTNING_BOLT)
+        && ctx.bot.victim_in_spell_range(LIGHTNING_BOLT);
+}
+
 ApRule const kEnhRules[] = {
     { ShouldEnhEarthShockInterrupt, DoEarthShockInterrupt, "classic_sham_enh:earth_shock_interrupt" },
     { ShouldSelfHeal,               DoSelfHeal,        "classic_sham_enh:self_heal" },
@@ -476,6 +492,8 @@ ApRule const kEnhRules[] = {
     { ShouldCure,                   DoCure,            "classic_sham_enh:cure" },
     { ShouldEnhFlameShock,          DoFlameShock,      "classic_sham_enh:flame_shock" },
     { ShouldEnhEarthShock,          DoEarthShock,      "classic_sham_enh:earth_shock" },
+    { ShouldEnhLightningBoltPull,   DoLightningBolt,   "classic_sham_enh:lightning_bolt_pull" },
+    { ShouldEnhLightningBoltLevelling, DoLightningBolt, "classic_sham_enh:lightning_bolt_levelling" },
     { ShouldResurrection,           DoResurrection,    "classic_sham_enh:ancestral_spirit" },
     { HasLiveTarget,                DoAutoAttack,      "classic_sham_enh:auto_attack" },
 };

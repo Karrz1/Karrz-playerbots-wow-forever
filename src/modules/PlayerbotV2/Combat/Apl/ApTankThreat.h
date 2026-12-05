@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "Bot/SelfControl.h"
+
 #include "Bot/BotSnapshotView.h"
 #include "Bot/ClassicUpkeep.h"     // Classic::BossFight
 #include "Bot/Raid/RaidEncounters.h"   // Raid::OffTankMob
@@ -99,6 +101,7 @@ inline bool VictimSettled(BotSnapshotView const& s)
 // around for a Sunder.
 inline NearbyUnit const* SpreadTarget(BotSnapshotView const& s, float range)
 {
+    if (!s.self_allows(SelfControl::Aggro)) return nullptr;   // a self bot's player spreads threat himself
     if (!s.in_combat() || !s.is_in_instance() || s.in_battleground()) return nullptr;
     if (!VictimSettled(s)) return nullptr;
     const bool boss_fight = Classic::BossFight(s);
@@ -168,6 +171,7 @@ inline bool AoeRipsOtherTank(BotSnapshotView const& s, float radius, char const*
 // Loose mobs (on a non-tank member) within `range` no other tank was given.
 inline size_t UnclaimedLooseWithin(BotSnapshotView const& s, float range)
 {
+    if (!s.self_allows(SelfControl::Aggro)) return 0;
     const float r2 = range * range;
     size_t n = 0;
     for (NearbyUnit const& u : s.nearby_enemies())
@@ -195,6 +199,7 @@ inline NearbyUnit const* CcLockedWithin(BotSnapshotView const& s, float range)
 // the loose mobs nobody else was given, and no crowd-controlled mob in reach.
 inline bool AreaTauntWorth(BotSnapshotView const& s, float range, char const* what)
 {
+    if (!s.self_allows(SelfControl::AoeAggro)) return false;   // a self bot's player keeps the area taunts for himself
     // Majordomo: every tank holds its own add, a shout would pull all eight onto one tank.
     for (NearbyUnit const& u : s.nearby_enemies())
         if (Engaged(u) && Raid::OffTankMob(s.map_id(), u.entry))

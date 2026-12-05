@@ -1,4 +1,5 @@
 #include "BotIntentEmitter.h"
+#include "ClassTables.h"   // IsTankSpec: the tank area-aggro gate
 #include <atomic>
 #include <mutex>
 #include "BotAI.h"
@@ -6,7 +7,10 @@
 #include "AoeDeny.h"
 #include "BotSnapshot.h"
 #include "BotSnapshotView.h"
+#include "PullDelay.h"
 #include "Log.h"
+#include "GameTime.h"
+#include <unordered_map>
 #include "SharedDefines.h"
 #include "SpellInfo.h"
 #include <algorithm>
@@ -242,9 +246,157 @@ bool BotIntentEmitter::fight_denied(uint32 spell_id, ObjectGuid target, bool pet
     return false;
 }
 
+bool BotIntentEmitter::self_keeps(char const* what) const
+{
+    if (!school_snap_ || !school_snap_->self_bot)
+        return false;
+    static std::mutex s_mutex;
+    static std::unordered_map<BotId, uint32> s_last_ms;
+    uint32 const now = GameTime::GetGameTimeMS();
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        uint32& last = s_last_ms[bot_id_];
+        if (last != 0 && now - last < 60000u)
+            return true;
+        last = now ? now : 1u;
+    }
+    char const* rule = ai_ && ai_->last_rule_fired() ? ai_->last_rule_fired() : "?";
+    TC_LOG_INFO("playerbot.v2", "[self_keep] bot {} is a self bot: no {} on its own (last rule {})", bot_id_, what, rule);
+    return true;
+}
+
+SelfControl::Mask BotIntentEmitter::self_features_now() const
+{
+    return ai_ ? ai_->self_features() : SelfControl::kAll;
+}
+
+SelfControl::Mask BotIntentEmitter::self_spell_need(uint32 spell_id, ObjectGuid target, bool pet, bool ground) const
+{
+    SelfControl::SpellFacts f;
+    SpellInfo const* si = spell_id ? sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE) : nullptr;
+    if (!si)
+        return SelfControl::SpellNeed(f);
+    ObjectGuid const me = school_snap_ ? school_snap_->guid : ObjectGuid::Empty;
+    ObjectGuid const my_pet = school_snap_ ? school_snap_->pet.pet_guid : ObjectGuid::Empty;
+    f.known       = true;
+    f.positive    = si->IsPositive();
+    f.has_target  = !target.IsEmpty();
+    f.on_self     = f.has_target && target == me;
+    f.on_pet      = f.has_target && !my_pet.IsEmpty() && target == my_pet;
+    f.pet_cast    = pet;
+    f.auto_repeat = si->IsAutoRepeatRangedSpell();
+    f.raid_group  = school_snap_ && school_snap_->combat.raid_group;
+    // Magic / curse vs poison / disease removal, read from a dispel effect's dispel type (also through a periodic triggered spell:
+    // Abolish Poison / Disease cure by a spell they trigger).
+    auto const note_dispel = [&f](SpellEffectInfo const& eff)
+    {
+        if (!eff.IsEffect(SPELL_EFFECT_DISPEL))
+            return;
+        uint32 const type = uint32(eff.MiscValue);
+        if (type == DISPEL_MAGIC || type == DISPEL_CURSE)
+            f.dispels = true;
+        else if (type == DISPEL_POISON || type == DISPEL_DISEASE)
+            f.cleanses = true;
+    };
+    for (SpellEffectInfo const& eff : si->GetEffects())
+    {
+        if (eff.IsEffect(SPELL_EFFECT_HEAL) || eff.IsEffect(SPELL_EFFECT_HEAL_PCT) || eff.IsEffect(SPELL_EFFECT_HEAL_MAX_HEALTH) ||
+            eff.IsAura(SPELL_AURA_PERIODIC_HEAL))
+            f.heals = true;
+        if (eff.IsEffect(SPELL_EFFECT_RESURRECT) || eff.IsEffect(SPELL_EFFECT_RESURRECT_WITH_AURA))
+            f.resurrects = true;
+        if (eff.IsEffect(SPELL_EFFECT_SUMMON_PET) || eff.IsEffect(SPELL_EFFECT_RESURRECT_PET))
+            f.summons_pet = true;
+        if (eff.IsEffect(SPELL_EFFECT_ATTACK_ME) || eff.IsAura(SPELL_AURA_MOD_TAUNT))
+            f.taunts = true;
+        if (eff.IsAura(SPELL_AURA_PERIODIC_DAMAGE) || eff.IsAura(SPELL_AURA_PERIODIC_DAMAGE_PERCENT) || eff.IsAura(SPELL_AURA_PERIODIC_LEECH))
+            f.periodic_damage = true;
+        note_dispel(eff);
+        if (eff.IsAura(SPELL_AURA_PERIODIC_TRIGGER_SPELL) && eff.TriggerSpell)
+            if (SpellInfo const* trig = sSpellMgr->GetSpellInfo(eff.TriggerSpell, DIFFICULTY_NONE))
+                for (SpellEffectInfo const& te : trig->GetEffects())
+                    note_dispel(te);
+    }
+    if (!f.positive && !f.on_self && !f.on_pet)
+    {
+        f.fight = fight_start(target, ground);
+        // A harmful spell that needs a unit target but was sent without one goes at the bot's victim: that is the unit the targeting
+        // gate checks. Ground spells and area spells around the caster (Thunder Clap, Arcane Explosion) pick no target: not gated.
+        ObjectGuid const aim = !target.IsEmpty() ? target
+                             : (ground || !school_snap_ || !si->NeedsExplicitUnitTarget()) ? ObjectGuid::Empty
+                             : school_snap_->combat.victim;
+        f.has_target = !aim.IsEmpty();
+        f.on_selection = on_selection(aim);
+        for (SpellEffectInfo const& eff : si->GetEffects())
+            if (eff.IsEffect(SPELL_EFFECT_INTERRUPT_CAST) || eff.IsAura(SPELL_AURA_MOD_SILENCE))
+                f.interrupts = true;
+        if (f.interrupts)
+            f.target_casting = target_casting(target);
+    }
+    uint32 const first = sSpellMgr->GetFirstSpellInChain(spell_id);
+    f.first_rank = first ? first : spell_id;
+    return SelfControl::SpellNeed(f);
+}
+
+bool BotIntentEmitter::on_selection(ObjectGuid target) const
+{
+    if (!school_snap_ || target.IsEmpty())
+        return true;   // nothing known, or no unit target (ground spells): not gated
+    return target == school_snap_->combat.current_target;
+}
+
+bool BotIntentEmitter::target_casting(ObjectGuid target) const
+{
+    if (!school_snap_)
+        return false;
+    ObjectGuid const t = !target.IsEmpty() ? target : school_snap_->combat.victim;
+    if (t.IsEmpty())
+        return false;
+    for (NearbyUnit const& u : school_snap_->combat.attackers)
+        if (u.guid == t) return u.is_casting;
+    for (NearbyUnit const& u : school_snap_->combat.nearby_enemies)
+        if (u.guid == t) return u.is_casting;
+    return false;
+}
+
+SelfControl::FightStart BotIntentEmitter::fight_start(ObjectGuid target, bool ground) const
+{
+    using SelfControl::FightStart;
+    if (!school_snap_)
+        return FightStart::AttacksMe;   // nothing known: not gated
+    bool const in_combat = school_snap_->vitals.in_combat;
+    if (ground)
+        return in_combat ? FightStart::AttacksMe : FightStart::New;   // an area spell in its own fight, or one that opens a fight
+    ObjectGuid const t = !target.IsEmpty() ? target
+                       : !school_snap_->combat.victim.IsEmpty() ? school_snap_->combat.victim : school_snap_->combat.current_target;
+    if (t.IsEmpty())
+        return in_combat ? FightStart::AttacksMe : FightStart::New;
+    // The bot's attackers (units that swing at it, and its PvP partners) attack it.
+    for (NearbyUnit const& u : school_snap_->combat.attackers)
+        if (u.guid == t)
+            return FightStart::AttacksMe;
+    for (NearbyUnit const& u : school_snap_->combat.nearby_enemies)
+        if (u.guid == t)
+        {
+            if (!u.unit_in_combat)
+                return FightStart::New;   // a fresh mob, also while the bot fights another one: a pull (no chain pulls with Pull off)
+            if (u.victim == school_snap_->guid)
+                return FightStart::AttacksMe;   // a caster nuking the bot from range
+            return FightStart::Ongoing;
+        }
+    // Not in sight of the snapshot: out of combat nothing says it fights already; in combat it is taken as the bot's own fight.
+    return in_combat ? FightStart::AttacksMe : FightStart::New;
+}
+
 bool BotIntentEmitter::aoe_denied(uint32 spell_id) const
 {
-    if (!school_snap_ || !school_snap_->aoe_denied || !spell_id)
+    // The owner's "aoe off" (snapshot), or a self bot's player who switched the aoe feature off (SelfControl::Aoe), or the area
+    // threat of a self bot tank whose player keeps it (SelfControl::AoeAggro).
+    if (!school_snap_ || !spell_id)
+        return false;
+    bool const tank_area_kept = !self_allows(SelfControl::AoeAggro) &&
+        IsTankSpec(school_snap_->identity.cls, uint16(school_snap_->identity.spec));
+    if (!(school_snap_->aoe_denied || !self_allows(SelfControl::Aoe) || tank_area_kept))
         return false;
     SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE);
     if (!si)
@@ -467,6 +619,10 @@ bool BotIntentEmitter::start_attack(ObjectGuid target)
         if (ai_->start_attack_recently_refused(target.GetCounter(), now_ms))
             return false;
     }
+    // The damage dealers' wait after their tank's pull (Bot/PullDelay.h): every engage path starts its attack here, so the wait
+    // holds whichever rule picked the mob (af76 dev run: the rogue opened 0.1 s after the tank by a path that never asked the hold).
+    if (ai_ && school_snap_ && PartyPullDelayHolds(*ai_, BotSnapshotView{ *school_snap_ }, target))
+        return false;
     // An enemy the raid brain forbids this bot is attacked by no rule: the raid layer's own steps honour the list, and so must the
     // rotations and the combat state's own target picks, or the bot swings at it between two raid passes and the next pass drops it
     // again. naxx_horsemen af43: resting spare tanks had Mograine forbidden and still opened on him ("attack_start ... last_rule
@@ -574,6 +730,60 @@ bool BotIntentEmitter::move_already_emitted(float x, float y, float z) const
 
 bool BotIntentEmitter::move_to(float x, float y, float z, bool run, bool direct, bool drop, bool follow_drop)
 {
+    // A self bot whose player walks himself (SelfControl::Move off): no move, and none of the dedup / refusal bookkeeping below,
+    // which would mark a reachable spot as refused.
+    if (ai_ && !ai_->self_allows(SelfControl::Move))
+        return false;
+    // A self bot whose client has just been handed a corpse's loot window stands still for a few seconds while the client takes it.
+    // The bot opens the party loot window and leaves it to the client (PlayerbotAPI::LootCorpse); walking off at once made the
+    // client's item requests come too late and the server refused them as too far (loot error 4): selfbot-loot r5 on GM Island
+    // (2026-12-02), 14 copper taken, the item refused, the bot already 30 y away. Only for a few seconds: a window the player leaves
+    // open (an item left on it) held the bot for good, and it never walked to the next corpse (selfbot-loot r6, kill 2). The client
+    // closes the window itself once the character walks out of reach. In combat it moves as before.
+    if (school_snap_ && !school_snap_->self_loot_window.IsEmpty() && !school_snap_->vitals.in_combat)
+    {
+        constexpr uint32 kSelfLootHoldMs = 5000u;
+        struct Hold { ObjectGuid window; uint32 since_ms = 0; uint32 logged_ms = 0; };
+        static std::mutex s_mutex;
+        static std::unordered_map<BotId, Hold> s_holds;
+        uint32 const now = GameTime::GetGameTimeMS();
+        bool hold = false, log_it = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            Hold& h = s_holds[bot_id_];
+            if (h.window != school_snap_->self_loot_window)
+            {
+                h.window = school_snap_->self_loot_window;
+                h.since_ms = now;
+                h.logged_ms = 0;
+            }
+            hold = now - h.since_ms < kSelfLootHoldMs;
+            if (hold && h.logged_ms == 0)
+            {
+                h.logged_ms = now ? now : 1u;
+                log_it = true;
+            }
+        }
+        if (log_it)
+            TC_LOG_INFO("playerbot.v2", "[self_loot_hold] bot {} holds still up to {} ms: its client has the loot window of {} open (last rule {})",
+                        bot_id_, kSelfLootHoldMs, school_snap_->self_loot_window.ToString(),
+                        ai_ && ai_->last_rule_fired() ? ai_->last_rule_fired() : "?");
+        if (hold)
+            return false;
+    }
+    // A move to the far end of a committed nav-link crossing (DungeonNavLinkHop: a DB traversal link across a real navmesh split)
+    // IS that crossing, whichever rule emits it, so it goes as the straight no-pathfind spline. The hop hands its far end back to
+    // its caller as the next step, and the callers emit it as a plain move_to: State_InGroup's rejoin of the tank did, and the
+    // pathed move toward the far side of the split came back Incomplete 0.9 y on, the bot stopped, and DungeonHonorCross's direct
+    // re-assert of the same point 3 y away was then swallowed by the dedup below. WC wc_full af67 (24 Nov): the tank crossed
+    // Serpentis' cliff link 1, the four behind it hopped at (-292,-2,-57.7) and stood 8 y short of (-289.1,3.2,-64.0), walked
+    // back, the tank was relocated back to them and the group stalled under the ledge.
+    if (ai_ && !direct && !drop && ai_->dungeon_cross_direct() && ai_->dungeon_cross_active(GameTime::GetGameTimeMS()))
+    {
+        const float cdx = x - ai_->dungeon_cross_x(), cdy = y - ai_->dungeon_cross_y(), cdz = z - ai_->dungeon_cross_z();
+        if (cdx * cdx + cdy * cdy + cdz * cdz <= 1.0f)
+            direct = true;
+    }
     // Per-bot dedup: skip if the previous move_to went to ~the same XYZ
     // within the lockout window. See BotAI::kMoveToEmitLockoutMs / the long
     // comment on note_move_to_emitted for the rationale (spline thrash,

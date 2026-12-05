@@ -27,15 +27,20 @@
 #include "GameTime.h"
 #include "GossipDef.h"
 #include "Language.h"
+#include "ListUtils.h"
 #include "Log.h"
 #include "MapManager.h"
 #include "MapUtils.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "SharedDefines.h"
+#include "StringFormat.h"
+#include "VMapFactory.h"
+#include "VMapManager.h"
 #include "World.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <filesystem>
 
 bool BattlegroundTemplate::IsArena() const
 {
@@ -198,7 +203,7 @@ void BattlegroundMgr::BuildBattlegroundStatusNeedConfirmation(WorldPackets::Batt
     BuildBattlegroundStatusHeader(&battlefieldStatus->Hdr, player, ticketId, joinTime, queueId);
     battlefieldStatus->Mapid = bg->GetMapId();
     battlefieldStatus->Timeout = timeout;
-    battlefieldStatus->Role = 0;
+    battlefieldStatus->Role = Battleground::GetLfgRole(player->GetPrimarySpecializationEntry());
 }
 
 void BattlegroundMgr::BuildBattlegroundStatusActive(WorldPackets::Battleground::BattlefieldStatusActive* battlefieldStatus, Battleground const* bg, Player const* player, uint32 ticketId, uint32 joinTime, BattlegroundQueueTypeId queueId)
@@ -236,21 +241,28 @@ void BattlegroundMgr::BuildBattlegroundStatusFailed(WorldPackets::Battleground::
         battlefieldStatus->ClientID = *errorGuid;
 }
 
-Battleground* BattlegroundMgr::GetBattleground(uint32 instanceId, BattlegroundTypeId bgTypeId)
+Battleground* BattlegroundMgr::GetBattleground(uint32 instanceId, BattlegroundQueueTypeId queueId)
 {
     if (!instanceId)
         return nullptr;
 
+    BattlegroundTemplate const* battlegroundTemplate = GetBattlegroundTemplateByTypeId(BattlegroundTypeId(queueId.BattlemasterListId));
+    if (!battlegroundTemplate)
+        return nullptr;
+
     BattlegroundDataContainer::const_iterator begin, end;
 
-    if (bgTypeId == BATTLEGROUND_TYPE_NONE || IsRandomBattleground(bgTypeId))
+    // A queue that picks another template ("All Arenas" 6, the random battlegrounds) has its matches stored under the picked
+    // template, so look through all of them, also when it lists just one map. Before, an arena match was never found here: Enter did
+    // nothing and the invite never ran out.
+    if (battlegroundTemplate->MapIDs.size() > 1 || queueId.BattlemasterListId == BATTLEGROUND_AA || IsRandomBattleground(queueId.BattlemasterListId))
     {
         begin = bgDataStore.begin();
         end = bgDataStore.end();
     }
     else
     {
-        end = bgDataStore.find(bgTypeId);
+        end = bgDataStore.find(BattlegroundTypeId(queueId.BattlemasterListId));
         if (end == bgDataStore.end())
             return nullptr;
         begin = end++;
@@ -260,8 +272,8 @@ Battleground* BattlegroundMgr::GetBattleground(uint32 instanceId, BattlegroundTy
     {
         BattlegroundContainer const& bgs = it->second.m_Battlegrounds;
         BattlegroundContainer::const_iterator itr = bgs.find(instanceId);
-        if (itr != bgs.end())
-           return itr->second.get();
+        if (itr != bgs.end() && itr->second->GetQueueID() == queueId)
+            return itr->second.get();
     }
 
     return nullptr;
@@ -342,16 +354,16 @@ uint32 BattlegroundMgr::CreateClientVisibleInstanceId(BattlegroundTypeId bgTypeI
     // the optimalization would be to use as bitmask std::vector<uint32> - but that would only make code unreadable
 
     BattlegroundClientIdsContainer& clientIds = bgDataStore[bgTypeId].m_ClientBattlegroundIds[bracket_id];
-    uint32 lastId = 0;
-    for (BattlegroundClientIdsContainer::const_iterator itr = clientIds.begin(); itr != clientIds.end();)
+    uint32 nextId = 1;
+    for (uint32 id : clientIds)
     {
-        if ((++lastId) != *itr)                             //if there is a gap between the ids, we will break..
+        if (nextId != id)
             break;
-        lastId = *itr;
+        ++nextId;
     }
 
-    clientIds.insert(++lastId);
-    return lastId;
+    clientIds.insert(nextId);
+    return nextId;
 }
 
 // create a new battleground that will really be used to play
@@ -365,6 +377,28 @@ Battleground* BattlegroundMgr::CreateNewBattleground(BattlegroundQueueTypeId que
     if (!bg_template)
     {
         TC_LOG_ERROR("bg.battleground", "Battleground: CreateNewBattleground - bg template not found for {}", bgTypeId);
+        return nullptr;
+    }
+
+    if (bg_template->MapIDs.empty())
+    {
+        TC_LOG_ERROR("bg.battleground", "Battleground: CreateNewBattleground - bg template {} has no map", bgTypeId);
+        return nullptr;
+    }
+
+    // A template that is only a choice of others ("All Arenas", the random battlegrounds) loads no start points
+    // (LoadBattlegroundTemplates), and SendToBattleground reads them for everyone who enters: playing one crashed the server
+    // when someone entered (".debug arena 6", TestPlayer 2026-11-19).
+    if (!bg_template->StartLocation[TEAM_ALLIANCE] || !bg_template->StartLocation[TEAM_HORDE])
+    {
+        TC_LOG_ERROR("bg.battleground", "Battleground: CreateNewBattleground - bg template {} has no start points, it cannot be played itself", bgTypeId);
+        return nullptr;
+    }
+
+    if (bg_template->MissingMapData)
+    {
+        TC_LOG_ERROR("bg.battleground", "Battleground: CreateNewBattleground - bg template {} plays map {}, which has no game data files on this server (see the startup log)",
+            bgTypeId, bg_template->MapIDs.front());
         return nullptr;
     }
 
@@ -383,15 +417,35 @@ Battleground* BattlegroundMgr::CreateNewBattleground(BattlegroundQueueTypeId que
 
     bg->SetBracket(bracketEntry);
     bg->SetInstanceID(sMapMgr->GenerateInstanceId());
-    bg->SetClientInstanceID(CreateClientVisibleInstanceId(BattlegroundTypeId(queueId.BattlemasterListId), bracketEntry->GetBracketId()));
+    bg->SetClientInstanceID(CreateClientVisibleInstanceId(bgTypeId, bracketEntry->GetBracketId()));
     // reset the new bg (set status to status_wait_queue from status_none)
     // this shouldn't be needed anymore as a new Battleground instance is created each time. But some bg sub classes still depend on it.
     bg->Reset();
     bg->SetStatus(STATUS_WAIT_JOIN); // start the joining of the bg
-    bg->SetArenaType(queueId.TeamSize);
-    bg->SetRated(queueId.Rated);
+    bg->SetQueueId(queueId);
 
     return bg;
+}
+
+namespace
+{
+// The files the server reads for a map's ground and line of sight. The extractors write both for every map they build, also for a map made
+// only of buildings (Blackrock Depths has a tile list and no grid files), so these are checked and not the grid under a start point.
+std::vector<std::string> FindMissingMapDataFiles(uint32 mapId)
+{
+    std::vector<std::string> missing;
+    auto check = [&](std::string name)
+    {
+        std::error_code error;
+        if (!std::filesystem::exists(sWorld->GetDataPath() + name, error))
+            missing.push_back(std::move(name));
+    };
+
+    check(Trinity::StringFormat("maps/{:04}.tilelist", mapId));
+    if (VMAP::VMapManager* vmgr = VMAP::VMapFactory::createOrGetVMapManager(); vmgr && vmgr->isMapLoadingEnabled())
+        check("vmaps/" + VMAP::VMapManager::getMapFileName(mapId));
+    return missing;
+}
 }
 
 void BattlegroundMgr::LoadBattlegroundTemplates()
@@ -439,7 +493,10 @@ void BattlegroundMgr::LoadBattlegroundTemplates()
         bgTemplate.BattlemasterEntry = bl;
         bgTemplate.MapIDs            = std::move(mapsByBattleground[bgTypeId]);
 
-        if (bgTemplate.Id != BATTLEGROUND_AA && !IsRandomBattleground(bgTemplate.Id))
+        // Only a battleground that is played itself needs start points. "All Arenas" (6) and the random battlegrounds pick another
+        // template, even when they list just one map; with start points 0 they were dropped
+        // here and every arena join failed.
+        if (bgTemplate.MapIDs.size() == 1 && bgTypeId != BATTLEGROUND_AA && !IsRandomBattleground(bgTypeId))
         {
             uint32 startId = fields[1].GetUInt32();
             if (WorldSafeLocsEntry const* start = sObjectMgr->GetWorldSafeLoc(startId))
@@ -464,10 +521,46 @@ void BattlegroundMgr::LoadBattlegroundTemplates()
                 _battlegroundTemplates.erase(bgTypeId);
                 continue;
             }
+
         }
 
-        if (bgTemplate.MapIDs.size() == 1)
-            _battlegroundMapTemplates[bgTemplate.MapIDs.front()] = &_battlegroundTemplates[bgTypeId];
+        // A battleground or arena whose map has no game data files on this server cannot be played: its bots stand still and the match
+        // ends as soon as the gates open. Such a battleground is not played, and the reason is written here once at startup.
+        bgTemplate.MissingMapData = false;
+        if (bgTemplate.StartLocation[TEAM_ALLIANCE] && bgTemplate.StartLocation[TEAM_HORDE] && bgTemplate.MapIDs.size() == 1)
+        {
+            uint32 const mapId = bgTemplate.MapIDs.front();
+            std::vector<std::string> const missing = FindMissingMapDataFiles(mapId);
+            if (!missing.empty())
+            {
+                bgTemplate.MissingMapData = true;
+                std::string files;
+                for (std::string const& file : missing)
+                    files += (files.empty() ? "" : ", ") + sWorld->GetDataPath() + file;
+                TC_LOG_ERROR("server.loading", "Battleground {} ({}) is turned off: the game data of map {} is missing on this server ({}). Build the game data "
+                    "again.", bgTypeId, bl->Name[sWorld->GetDefaultDbcLocale()], mapId, files);
+            }
+            else if (DisableMgr::IsPathfindingEnabled(mapId))
+            {
+                // pathing is not needed to play, so this only warns
+                std::string const mmapFile = Trinity::StringFormat("{}mmaps/{:04}.mmap", sWorld->GetDataPath(), mapId);
+                std::error_code error;
+                if (!std::filesystem::exists(mmapFile, error))
+                    TC_LOG_WARN("server.loading", "Battleground {} ({}): map {} has no pathing file {}, bots in it cannot walk.",
+                        bgTypeId, bl->Name[sWorld->GetDefaultDbcLocale()], mapId, mmapFile);
+            }
+        }
+
+        if (bgTemplate.MapIDs.empty())
+            TC_LOG_ERROR("bg.battleground", "Battleground ID {} has no map in BattlemasterListXMap, nobody can join it.", bgTypeId);
+        // "All Arenas" (6) and the random battlegrounds are queues that pick another template; they must not take the place
+        // of that template when they list only one map
+        else if (bgTemplate.MapIDs.size() == 1 && bgTypeId != BATTLEGROUND_AA && !IsRandomBattleground(bgTypeId))
+        {
+            // this key combination is not unique for brawl battlegrounds
+            // it is not a problem for now because currently no "random brawl" exists
+            _battlegroundMapTemplates[{ bgTemplate.MapIDs.front(), GetKeyFlags(bl->GetFlags()) }] = &_battlegroundTemplates[bgTypeId];
+        }
 
         ++count;
     }
@@ -512,12 +605,10 @@ void BattlegroundMgr::SendBattlegroundList(Player* player, ObjectGuid const& gui
 
 bool BattlegroundMgr::IsArenaType(BattlegroundTypeId bgTypeId)
 {
-    return bgTypeId == BATTLEGROUND_AA
-            || bgTypeId == BATTLEGROUND_BE
-            || bgTypeId == BATTLEGROUND_NA
-            || bgTypeId == BATTLEGROUND_DS
-            || bgTypeId == BATTLEGROUND_RV
-            || bgTypeId == BATTLEGROUND_RL;
+    if (BattlemasterListEntry const* entry = sBattlemasterListStore.LookupEntry(bgTypeId))
+        return entry->GetType() == BattlemasterType::Arena;
+
+    return false;
 }
 
 bool BattlegroundMgr::IsRandomBattleground(uint32 battlemasterListId)
@@ -545,6 +636,15 @@ bool BattlegroundMgr::ToggleArenaTesting(uint32 battlemasterListId)
             return false;
 
         if (!bgTemplate->IsArena())
+            return false;
+
+        // The test plays this arena itself (GetRandomBG), so it must be one with start points: not "All Arenas" (6), which only
+        // picks another arena and has none.
+        if (!bgTemplate->StartLocation[TEAM_ALLIANCE] || !bgTemplate->StartLocation[TEAM_HORDE])
+            return false;
+
+        // nor one whose map files are missing (LoadBattlegroundTemplates)
+        if (bgTemplate->MissingMapData)
             return false;
     }
 
@@ -687,6 +787,24 @@ void BattlegroundMgr::CheckBattleMasters()
     }
 }
 
+BattlegroundTypeId BattlegroundMgr::GetBattleMasterBG(uint32 entry) const
+{
+    BattleMastersMap::const_iterator itr = mBattleMastersMap.find(entry);
+    if (itr != mBattleMastersMap.end())
+        return itr->second;
+    return BATTLEGROUND_TYPE_NONE;
+}
+
+BattlegroundTemplate const* BattlegroundMgr::GetBattlegroundTemplateByTypeId(BattlegroundTypeId id)
+{
+    return Trinity::Containers::MapGetValuePtr(_battlegroundTemplates, id);
+}
+
+BattlegroundTemplate const* BattlegroundMgr::GetBattlegroundTemplateByMapId(uint32 mapId, BattlemasterListFlags flags)
+{
+    return Trinity::Containers::MapGetValuePtr(_battlegroundMapTemplates, { mapId, GetKeyFlags(flags) });
+}
+
 HolidayIds BattlegroundMgr::BGTypeToWeekendHolidayId(BattlegroundTypeId bgTypeId)
 {
     switch (bgTypeId)
@@ -734,8 +852,9 @@ BattlegroundTypeId BattlegroundMgr::GetRandomBG(BattlegroundTypeId bgTypeId)
         std::vector<BattlegroundTemplate const*> ids;
         ids.reserve(bgTemplate->MapIDs.size());
         for (int32 mapId : bgTemplate->MapIDs)
-            if (BattlegroundTemplate const* bg = GetBattlegroundTemplateByMapId(mapId))
-                ids.push_back(bg);
+            if (BattlegroundTemplate const* bg = GetBattlegroundTemplateByMapId(mapId, bgTemplate->BattlemasterEntry->GetFlags()))
+                if (!bg->MissingMapData) // the files of its map are missing on this server: the queue plays the others
+                    ids.push_back(bg);
 
         if (!ids.empty())
             return (*Trinity::Containers::SelectRandomWeightedContainerElement(ids, [](BattlegroundTemplate const* bg) { return bg->Weight; }))->Id;
@@ -744,24 +863,44 @@ BattlegroundTypeId BattlegroundMgr::GetRandomBG(BattlegroundTypeId bgTypeId)
     return BATTLEGROUND_TYPE_NONE;
 }
 
-BGFreeSlotQueueContainer& BattlegroundMgr::GetBGFreeSlotQueueStore(uint32 mapId)
+bool BattlegroundMgr::HasMapDataToPlay(BattlegroundTemplate const* bgTemplate)
 {
-    return m_BGFreeSlotQueue[mapId];
+    // the same choice as GetRandomBG
+    if (bgTemplate->IsArena() && isArenaTesting())
+    {
+        BattlegroundTemplate const* testArena = GetBattlegroundTemplateByTypeId(static_cast<BattlegroundTypeId>(m_ArenaTesting));
+        return testArena && !testArena->MissingMapData;
+    }
+
+    bool missing = false;
+    for (int32 mapId : bgTemplate->MapIDs)
+    {
+        if (BattlegroundTemplate const* bg = GetBattlegroundTemplateByMapId(mapId, bgTemplate->BattlemasterEntry->GetFlags()))
+        {
+            if (!bg->MissingMapData)
+                return true;
+            missing = true;
+        }
+    }
+
+    // a queue with no playable template at all is not a missing-files case
+    return !missing;
+}
+
+BGFreeSlotQueueContainer& BattlegroundMgr::GetBGFreeSlotQueueStore(BattlegroundQueueTypeId queueId)
+{
+    return m_BGFreeSlotQueue[queueId];
 }
 
 void BattlegroundMgr::AddToBGFreeSlotQueue(Battleground* bg)
 {
-    m_BGFreeSlotQueue[bg->GetMapId()].push_front(bg);
+    m_BGFreeSlotQueue[bg->GetQueueID()].push_front(bg);
 }
 
-void BattlegroundMgr::RemoveFromBGFreeSlotQueue(uint32 mapId, uint32 instanceId)
+void BattlegroundMgr::RemoveFromBGFreeSlotQueue(Battleground* bg)
 {
-    if (BGFreeSlotQueueContainer* freeSlotQueue = Trinity::Containers::MapGetValuePtr(m_BGFreeSlotQueue, mapId))
-    {
-        auto itr = std::ranges::find(*freeSlotQueue, instanceId, [](Battleground const* bg) { return bg->GetInstanceID(); });
-        if (itr != freeSlotQueue->end())
-            freeSlotQueue->erase(itr);
-    }
+    if (BGFreeSlotQueueContainer* freeSlotQueue = Trinity::Containers::MapGetValuePtr(m_BGFreeSlotQueue, bg->GetQueueID()))
+        Trinity::Containers::Lists::RemoveUnique(*freeSlotQueue, bg);
 }
 
 void BattlegroundMgr::AddBattleground(Battleground* bg)

@@ -1,6 +1,6 @@
 # id -> candidate names scraped from the VMaNGOS scripts (SPELL_X = id, // comment) and Forever's Classic scripts. A hint for authoring only.
 import re, os, collections, sys
-ROOTS = [os.environ.get('VMANGOS_SCRIPTS', 'vmangos/core/src/scripts'), os.path.join(os.environ.get('FOREVER_REPO', '.'), 'src/server/scripts/Custom/Classic')]
+ROOTS = ['/path/to/vmangos/core/src/scripts', '/path/to/wow-foverver/src/server/scripts/Custom/Classic']
 pat = re.compile(r'\b((?:SPELL|AURA)_[A-Z0-9_]+)\s*=\s*(\d+)\s*,?\s*(?://\s*(.*))?')
 def scan():
     d = collections.defaultdict(set)

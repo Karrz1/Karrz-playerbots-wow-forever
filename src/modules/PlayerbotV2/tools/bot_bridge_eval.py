@@ -152,6 +152,10 @@ def main():
     b.write_reply = lambda _folder, reply: replies.append(reply)      # nothing goes to a server
     run_opts = argparse.Namespace(no_swearing=True, no_typing_delay=True, workers=1)
     b.log = lambda *a: None
+    api_calls = []
+    orig_chat = api.chat
+    api.chat = lambda *a, **k: (api_calls.append(1), orig_chat(*a, **k))[1]
+    orig_chat("You are a game bot.", "Say ok.")          # warm-up: a cold model can stall the first real calls for a minute
 
     results, total, times = [], 0.0, []
     for case in cases:
@@ -163,6 +167,7 @@ def main():
             event.setdefault("prompt", server_facts(event))
             event.update({"id": len(results) + 1, "_seen": time.time(), "_folder": folder})
             replies.clear()
+            api_calls.clear()
             t0 = time.time()
             b.answer(event, api, True, minds, run_opts)
             took = time.time() - t0
@@ -172,6 +177,7 @@ def main():
             total += s
             times.append(took)
             results.append({"id": case["id"], "cat": case.get("cat", ""), "run": run, "score": round(s, 3), "seconds": round(took, 2),
+                            "calls": len(api_calls),
                             "said": (reply or {}).get("say", ""), "do": (reply or {}).get("do", ""),
                             "failed": [name for name, ok in checks if not ok]})
             mark = "ok " if s == 1 else "%.0f%%" % (s * 100)

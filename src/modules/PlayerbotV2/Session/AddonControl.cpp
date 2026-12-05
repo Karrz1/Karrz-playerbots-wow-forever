@@ -1,5 +1,7 @@
 #include "AddonControl.h"
 
+#include "Bot/SelfControl.h"
+#include "Session/SelfBotController.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotCommandParser.h"
 #include "Bot/BotPersonality.h"
@@ -13,6 +15,7 @@
 #include "Fleet/BotIdentityRegistry.h"
 #include "Fleet/BotPopulationManager.h"
 #include "Fleet/BotSize.h"
+#include "HireHooks.h"
 #include "LfgBotFill.h"
 #include "Services.h"
 #include "Session/BotSessionMgr.h"
@@ -892,6 +895,24 @@ void HandlePopReq(uint32 client_seq, WorldSession* sess, std::vector<std::string
 }
 
 // ----------------------------------------------------------------------------
+// HIRE_REQ - hired bots only (Playerbot.Hire.Mode): the ForeverBots Bots tab greys its
+// "Add a bot" buttons for a player who must hire (Karrz 2026-11-03). Returns:
+//   HIRE_RESP|<must hire 0/1>|<mode 0 off, 1 everyone, 2 each player>
+// ----------------------------------------------------------------------------
+void HandleHireReq(uint32 client_seq, WorldSession* sess)
+{
+    Player* me = sess ? sess->GetPlayer() : nullptr;
+    if (!me || !Services::Initialized())
+    {
+        SendFields(sess, client_seq, "HIRE_RESP", {"0", "0"});
+        return;
+    }
+    V2::Fleet::HireHooks const& hire = V2::Fleet::Hiring();
+    bool const must = hire.MustHire(me);
+    SendFields(sess, client_seq, "HIRE_RESP", { must ? "1" : "0", std::to_string(uint32(hire.ConfigMode())) });
+}
+
+// ----------------------------------------------------------------------------
 // PLACE_REQ - the ForeverBots Positions tab: chosen bots stand in a shape at a spot
 // and stay there (BotCommandParser::PlaceBots, Bot/Placement.h).
 //   PLACE_REQ|<shape>|<tight|normal|wide>|<here|target>|<who>|<who>|...
@@ -1152,12 +1173,14 @@ void HandleAltsReq(uint32 client_seq, WorldSession* sess)
 
 // ----------------------------------------------------------------------------
 // SELF — addon counterpart to `.playerbot self on|off|status`. Attaches
-// or detaches the V2 bot logic to the issuing player's OWN character. Mirrors
-// HandleSelf in cs_playerbot_v2.cpp 1:1; keep these two paths in lock-step
-// so a future RBAC tightening (or perf cap on self-attach) lands in both.
+// or detaches the V2 bot logic to the issuing player's OWN character. Both
+// paths share Session/SelfBotController (Activate / Deactivate / SetFeatures).
 //
-// Wire:  SELF|on        SELF|off       SELF|status (or empty)
-// Reply: SELF_RESP|attached=<0|1>|marked=<0|1>
+// Wire:  SELF|on[|<mask>]   SELF|off   SELF|set|<mask>   SELF|role|<auto|tank|healer|dps>   SELF|mode|<auto|combat|custom>
+//        SELF|status (or empty)
+//        <mask>: decimal SelfControl feature mask (Bot/SelfControl.h)
+// Reply: SELF_RESP|attached=<0|1>|marked=<0|1>|features=<mask>|keys=<client|server>|role=<auto|tank|healer|dps>|mode=<mode>
+//        A role the class cannot play is refused with EVENT_PUSH warn|0|self_role|<role>.
 // ----------------------------------------------------------------------------
 void HandleSelfToggle(uint32 client_seq, WorldSession* sess,
                       std::vector<std::string> const& fields)
@@ -1179,89 +1202,46 @@ void HandleSelfToggle(uint32 client_seq, WorldSession* sess,
     for (char& c : mode)
         if (c >= 'A' && c <= 'Z') c = char(c + 32);
 
-    const BotId id          = BotId(me->GetGUID().GetCounter());
-    const bool  was_bot     = Services::Lifecycle().is_bot(id);
-    const bool  was_attached= Services::Registry().has(id);
-
+    // Self bot features (SelfControl.h), as `.playerbot self set/only`: SELF|set|<mask> stores the player's choice (a decimal
+    // SelfControl mask) and hands it to the running bot logic; SELF|on|<mask> does the same before attaching. On, off and the
+    // feature change go through the controller `.playerbot self` uses too (Session/SelfBotController.h). The add-on's toggle
+    // takes the movement keys while the bot may move (KeyPolicy::LockWhileMoving), as it always did.
+    if ((mode == "set" || mode == "on") && fields.size() >= 2 && !fields[1].empty())
+    {
+        SelfControl::SetFeatures(me, SelfControl::Mask(std::strtoul(fields[1].c_str(), nullptr, 10)));
+        SelfControl::SetMode(me, SelfControl::SelfMode::Custom);
+    }
+    if (mode == "mode" && fields.size() >= 2)
+    {
+        SelfControl::Command const mc = SelfControl::Parse("mode " + fields[1]);
+        if (mc.verb == SelfControl::Verb::Mode)
+        {
+            SelfControl::SetFeatures(me, SelfControl::Apply(mc, SelfControl::Query(me).features));
+            SelfControl::SetMode(me, mc.mode);
+        }
+        else
+            PushEvent(sess, "warn", "0", "self_mode", fields[1]);
+    }
+    if (mode == "role" && fields.size() >= 2)
+    {
+        SelfControl::Command const rc = SelfControl::Parse("role " + fields[1]);
+        if (rc.verb != SelfControl::Verb::Role || SelfControl::SetRole(me, rc.role) != SelfControl::RoleResult::Set)
+            PushEvent(sess, "warn", "0", "self_role", fields[1]);
+    }
     if (mode == "on")
-    {
-        if (!was_attached)
-        {
-            // CRITICAL: use TRANSIENT mark. .playerbot self toggles a
-            // real human character into bot logic mode for the duration of
-            // their session — it must NEVER persist to
-            // playerbot_v2_character, otherwise BotPopulationManager
-            // ::LoginExisting will grab the character on the next
-            // server boot and the human can't log in (observed
-            // 2026-05-20: 6 user alts locked out after a restart
-            // because mark_as_bot wrote them all to the table).
-            if (!was_bot)
-                Services::Lifecycle().mark_as_bot_transient(id);
-            Services::Owners().SetOwner(
-                id, sess->GetAccountId(), /*player_guid=*/0u);
-            if (!Services::Registry().has(id))
-            {
-                BotPersonality personality =
-                    Services::Config().random_personality()
-                        ? RandomPersonality(SeedForBot(id))
-                        : DefaultPersonality();
-                Services::Registry().register_bot(
-                    id, personality, BotRng{SeedForBot(id)});
-                Services::Scheduler().register_bot(id, ActivityTier::Idle);
-                // Give the transient self-bot logic bot a coherent archetype too
-                // (deterministic roll, NO DB write — this is a human's own
-                // character marked transient; it must never touch
-                // playerbot_v2_character per the comment above).
-                if (Services::Config().archetype_enabled())
-                    if (BotAI* sai = Services::Registry().ai(id))
-                        sai->set_archetype(RollArchetype(SeedForBot(id)));
-            }
-            // Hand server-side movement control off the WoW client. Without
-            // this the client keeps sending CMSG_MOVE_* every frame, which
-            // overwrites every server-driven MotionMaster command, so the
-            // Bot logic's MoveChase / MovePoint visibly fight client input and
-            // the character barely moves. Full-takeover mode: WASD is
-            // locked while self-bot logic is on; re-enabled below on "off".
-            // SAFE post-transient-mark fix: ControlUpdate is purely
-            // runtime/network state, no DB persistence, so a crash mid
-            // session can't lock the character — the next login defaults
-            // to client control via Player::SendInitialPacketsAfterAddToMap
-            // (Player.cpp:25125 SetMovedUnit(this)).
-            me->SetClientControl(me, false);
-        }
-    }
+        SelfControl::Activate(me, SelfControl::KeyPolicy::LockWhileMoving);
     else if (mode == "off")
-    {
-        if (Services::Registry().has(id))
-        {
-            Services::Scheduler().unregister_bot(id);
-            Services::Snapshots().remove(id);
-            Services::Registry().unregister_bot(id);
-        }
-        // The same as `.playerbot self off`: the player's own character loses the saved mark too (a summoned alt kept it, and
-        // the transient unmark here brought the bot logic back at the next login). A bot pool character keeps its database row.
-        bool const marked = Services::Lifecycle().is_bot(id);
-        HumanLoginAction const action = HumanClientAction(marked, false, marked && Services::Accounts().is_pool_account(sess->GetAccountId()));
-        if (action == HumanLoginAction::Release)
-            Services::Lifecycle().unmark_as_bot(id);
-        else if (action == HumanLoginAction::SkipThisLogin)
-            Services::Lifecycle().unmark_as_bot_transient(id);
-        Services::Owners().ClearOwner(id);
-        // The bot logic's last move (a path to a quest giver, a follow, a chase) is a server spline the client cannot steer out of:
-        // it kept the character for up to a minute after `off` (Discord 11-20, Oxide). Stop it before handing control back.
-        me->GetMotionMaster()->Clear();
-        me->StopMoving();
-        // Return movement control to the WoW client — the human takes
-        // the wheel back. Pairs with the on-branch SetClientControl.
-        me->SetClientControl(me, true);
-    }
-    // "status" (or anything else) falls through — just report current state.
+        SelfControl::Deactivate(me);
+    // "status" (or anything else) falls through: just report the current state.
 
-    const bool now_bot      = Services::Lifecycle().is_bot(id);
-    const bool now_attached = Services::Registry().has(id);
+    SelfControl::SelfStatus const st = SelfControl::Query(me);
     std::vector<std::string> resp = {
-        Escape(std::string("attached=") + (now_attached ? "1" : "0")),
-        Escape(std::string("marked=")   + (now_bot      ? "1" : "0")),
+        Escape(std::string("attached=") + (st.attached ? "1" : "0")),
+        Escape(std::string("marked=")   + (st.marked   ? "1" : "0")),
+        Escape(std::string("features=") + std::to_string(unsigned(st.features))),
+        Escape(std::string("keys=")     + (st.client_keys ? "client" : "server")),
+        Escape(std::string("role=")     + SelfControl::RoleName(st.role)),
+        Escape(std::string("mode=")     + SelfControl::ModeName(st.mode)),
     };
     SendFields(sess, client_seq, "SELF_RESP", resp);
 }
@@ -1683,6 +1663,10 @@ void DispatchAssembled(WorldSession* sess, uint32 seq,
     {
         HandlePopReq(seq, sess, fields);
     }
+    else if (mtype == "HIRE_REQ")
+    {
+        HandleHireReq(seq, sess);
+    }
     else if (mtype == "PLACE_REQ")
     {
         HandlePlaceReq(seq, sess, fields);
@@ -1798,6 +1782,7 @@ bool OnAddonWhisper(Player* sender, Player* /*receiver*/,
             && mtype != "POP_REQ"
             && mtype != "BOT_TRADE_VIEW"
             && mtype != "BOT_TRADE_ACCEPT"
+            && mtype != "HIRE_REQ"
             && mtype != "ASSIGN_REQ")
             return false;
     }

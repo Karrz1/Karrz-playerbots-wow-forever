@@ -24,6 +24,7 @@
 #include <cmath>
 #include <set>
 #include <string>
+#include <string_view>
 
 using namespace Playerbot::Diagnostics;
 
@@ -132,6 +133,42 @@ TEST_CASE("ScenarioMonitor: a group that all waits is stalled, not idle, and end
     CHECK(at <= 122000);
     CHECK(Has(m, ScenarioFailKind::GroupStalled));
     CHECK_FALSE(Has(m, ScenarioFailKind::Idle));
+}
+
+TEST_CASE("ScenarioMonitor: a squad that waited together is not idle when the tank sets off again", "[scenariomonitor]")
+{
+    // sfk_full af59: all five stood 60 s at the Courtyard Door while the prisoner walked to it; the tank left first.
+    ScenarioMonitor m(Limits());
+    for (std::uint32_t t = 0; t <= 60000; t += 1000)
+        m.Feed(t, Squad(-100.f, -500.f), true);
+    for (std::uint32_t t = 61000; t <= 64000; t += 1000)
+    {
+        auto squad = Squad(-100.f, -500.f);
+        squad[0].x = -100.f - float(t - 60000) / 1000.f * 5.f;   // only the tank walks on, the others follow a few seconds later
+        m.Feed(t, squad, true);
+    }
+    for (std::uint32_t t = 65000; t <= 90000; t += 1000)
+        m.Feed(t, Squad(-120.f - float(t - 65000) / 1000.f, -500.f), true);
+    CHECK_FALSE(Has(m, ScenarioFailKind::Idle));
+}
+
+TEST_CASE("ScenarioMonitor: a bot that stays behind after a shared wait is idle 45 seconds after the others set off", "[scenariomonitor]")
+{
+    ScenarioMonitor m(Limits());
+    for (std::uint32_t t = 0; t <= 60000; t += 1000)
+        m.Feed(t, Squad(-100.f, -500.f), true);
+    std::uint32_t idle_at = 0;
+    for (std::uint32_t t = 61000; t <= 130000; t += 1000)
+    {
+        auto squad = Squad(-100.f - float(t - 60000) / 1000.f, -500.f);
+        squad[2].x = -108.f; squad[2].y = -497.f;       // the mage never moves
+        m.Feed(t, squad, true);
+        for (ScenarioFailure const& f : m.failures())
+            if (f.kind == ScenarioFailKind::Idle && !idle_at)
+                idle_at = f.at_ms;
+    }
+    CHECK(idle_at >= 105000);
+    CHECK(idle_at <= 108000);
 }
 
 TEST_CASE("ScenarioMonitor: a fight keeps a standing group from counting as stalled", "[scenariomonitor]")
@@ -821,14 +858,53 @@ TEST_CASE("ScenarioDefs: the other raids are one boss each, 40 raiders (BWL, AQ4
                 CHECK((m.race == ScnRace::Human || m.race == ScnRace::Dwarf || m.race == ScnRace::NightElf || m.race == ScnRace::Gnome));
             }
             CHECK(names.size() == f.raiders);
-            CHECK(tanks == (f.raiders == 40 ? 4u : 2u));
-            CHECK(healers == (f.raiders == 40 ? 12u : 6u));
+            // The Four Horsemen bring eight tanks (kHorsemenRaid: a tank hands his horseman to one without that mark); every other raid four or two.
+            CHECK(tanks == (std::string_view(r.name) == "naxx_horsemen" ? 8u : f.raiders == 40 ? 4u : 2u));
+            // Loatheb brings fifteen healers (kLoathebRaid: Corrupted Mind leaves each one heal a minute); every other raid twelve or six.
+            CHECK(healers == (std::string_view(r.name) == "naxx_loatheb" ? 15u : f.raiders == 40 ? 12u : 6u));
         }
     // The three fights that keep two or three kinds of add: the bug trio (Yauj, Kri), Thekal (Zath, Lor'Khan), the Horsemen (the other three).
     CHECK(FindScenario("aq40_bugtrio")->keep_entry_c == 0);
     CHECK(FindScenario("zg_thekal")->keep_entry_b == 11347);
+    CHECK(FindScenario("zg_mandokir")->start_add == 11391);   // the order is onto the Vilebranch Speaker; Mandokir is immune until he dies
+    CHECK(FindScenario("zg_jindo")->start_add == 0);
+    // Ouro has no spawn row: his Spawner summons him (Summon Ouro) when the attack is due; every other boss stands in his room.
+    CHECK(FindScenario("aq40_ouro")->summoner_entry == 15957);
+    CHECK(FindScenario("aq40_ouro")->summoner_spell == 26061);
+    CHECK(FindScenario("aq40_ouro")->lair_z == 0.f);
+    CHECK(FindScenario("aq40_cthun")->summoner_entry == 0);
+    // Hakkar is fought after the five High Priests: their DONE states, then his Power stacks recounted (type 0).
+    REQUIRE(FindScenario("zg_hakkar")->start_instance_data.size() == 6);
+    CHECK(FindScenario("zg_hakkar")->start_instance_data.back() == std::pair<std::uint32_t, std::uint32_t>{ 0u, 0u });
+    CHECK(FindScenario("zg_jindo")->start_instance_data.empty());
     CHECK(FindScenario("naxx_horsemen")->keep_entry_c == 16065);
-    CHECK(found.size() == 5 + 8 + 5 + 8 + 14);
+    // Kel'Thuzad has a scenario of its own (MakeNaxxKelThuzadScenario): the runner starts his phase 1 as his room's area trigger does.
+    {
+        ScenarioDef const* kt = FindScenario("naxx_kelthuzad");
+        REQUIRE(kt != nullptr);
+        CHECK(found.insert(kt->name).second);
+        CHECK(kt->map == 533);
+        CHECK(kt->level == 60);
+        CHECK(kt->squad.size() == 40);
+        CHECK(kt->goal_entry == 15990u);
+        CHECK(kt->start_npc == 15990u);
+        CHECK(kt->start_npc_action == 1);
+    }
+    // Every boss row of the five families, and Kel'Thuzad's scenario on top.
+    std::size_t rows = 0;
+    for (Family const& f : families)
+        rows += f.n;
+    CHECK(found.size() == rows + 1);
+    CHECK(rows == 5 + 13 + 5 + 9 + 14);
+    // Arlokk has no creature row (the gong summons her): the runner summons her at the gong's spot.
+    CHECK(FindScenario("zg_arlokk")->lair_z != 0.f);
+    // Nor do the four Edge of Madness bosses (the Brazier of Madness brings one a lockout): each is summoned in front of the brazier.
+    for (char const* eom : { "zg_grilek", "zg_hazzarah", "zg_renataki", "zg_wushoolay" })
+    {
+        INFO(eom);
+        REQUIRE(FindScenario(eom) != nullptr);
+        CHECK(FindScenario(eom)->lair_z > 60.f);
+    }
 }
 
 TEST_CASE("deadmines_full is a whole-dungeon clear that runall leaves out", "[ScenarioMonitor]")
@@ -979,5 +1055,169 @@ TEST_CASE("ScenarioDefs: a Molten Core boss with no creature row carries the lai
         ScenarioDef const* d = FindScenario(name);
         REQUIRE(d != nullptr);
         CHECK(d->lair_z == 0.f);
+    }
+}
+
+TEST_CASE("ScenarioDefs: the Deadmines cove beach and water are inside the deadmines_full box", "[scenariomonitor]")
+{
+    for (char const* name : { "deadmines_full", "deadmines_player" })
+    {
+        ScenarioDef const* d = FindScenario(name);
+        REQUIRE(d != nullptr);
+        ScenarioMonitor m(d->limits);
+        auto squad = Squad(-90.f, -707.f);
+        for (ScenarioSample& s : squad)
+            s.z = -0.04f;                               // 048360b9: the squad at the cove's water line, printed as z 0.0
+        squad[1].x = -59.4f; squad[1].y = -701.2f; squad[1].z = 0.138f;   // route chain [37], the beach past the Iron Clad Door
+        m.Feed(0, squad, true);
+        CHECK_FALSE(Has(m, ScenarioFailKind::OutOfBounds));
+        // Every boss staging spot is inside the box too.
+        for (auto const& c : d->checkpoints)
+        {
+            ScenarioSample s = Bot(9, "Spot", ScenarioRoleKind::Dps, c.stage_x, c.stage_y);
+            s.z = c.stage_z;
+            ScenarioMonitor one(d->limits);
+            one.Feed(0, { s }, true);
+            CHECK_FALSE(Has(one, ScenarioFailKind::OutOfBounds));
+        }
+        // Falling through the map is still out of bounds.
+        ScenarioMonitor fell(d->limits);
+        squad[2].z = -200.f;
+        fell.Feed(0, squad, true);
+        CHECK(Has(fell, ScenarioFailKind::OutOfBounds, "Mage"));
+    }
+}
+
+TEST_CASE("ScenarioMonitor: a non-healer idle more than 5 s in the group's fight fails group_idle, once per streak", "[scenariomonitor]")
+{
+    ScenarioMonitor m(Limits());
+    for (std::uint32_t t = 0; t <= 10000; t += 1000)
+    {
+        auto squad = Squad(-100.f, -500.f);
+        for (ScenarioSample& s : squad)
+            s.in_combat = true;
+        squad[3].group_idle_ms = t;          // the rogue has done nothing since the fight began
+        squad[1].group_idle_ms = t;          // a healer with nobody to heal is not idle
+        squad[2].group_idle_ms = t <= 5000 ? t : 0;   // the mage was idle 5 s, then cast
+        m.Feed(t, squad, true);
+    }
+    CHECK(Has(m, ScenarioFailKind::GroupIdle, "Rogue"));
+    CHECK_FALSE(Has(m, ScenarioFailKind::GroupIdle, "Healer"));
+    CHECK_FALSE(Has(m, ScenarioFailKind::GroupIdle, "Mage"));
+    std::size_t n = 0;
+    for (ScenarioFailure const& f : m.failures())
+        if (f.kind == ScenarioFailKind::GroupIdle)
+        {
+            ++n;
+            CHECK(f.at_ms == 6000);
+        }
+    CHECK(n == 1);
+}
+
+TEST_CASE("ScenarioMonitor: water checks find a bot under the water, one that bobs, and one that does not swim", "[scenariomonitor]")
+{
+    ScenarioLimits l = Limits();
+    l.water_under_ms = 15000;
+    l.water_flips = 6;
+    l.water_noswim_ms = 5000;
+
+    SECTION("swimming bots pass")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 120000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) { s.deep_water = true; s.swim_flag = true; }
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::Water));
+    }
+    SECTION("head under water for 15 s")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) { s.deep_water = true; s.swim_flag = true; }
+            squad[2].head_under = true;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE(Has(m, ScenarioFailKind::Water, "Mage"));
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::Water, "Tank"));
+    }
+    SECTION("under and back up again and again")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 30000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) { s.deep_water = true; s.swim_flag = true; }
+            squad[3].head_under = (t / 3000) % 2 == 1;   // 3 s down, 3 s up
+            m.Feed(t, squad, true);
+        }
+        REQUIRE(Has(m, ScenarioFailKind::Water, "Rogue"));
+    }
+    SECTION("in deep water without swimming")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 8000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) { s.deep_water = true; s.swim_flag = true; }
+            squad[4].swim_flag = false;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE(Has(m, ScenarioFailKind::Water, "Hunter"));
+    }
+    SECTION("off unless the scenario asks")
+    {
+        ScenarioMonitor m(Limits());
+        for (std::uint32_t t = 0; t <= 30000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            for (auto& s : squad) { s.deep_water = true; s.head_under = true; }
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::Water));
+    }
+}
+
+TEST_CASE("ScenarioMonitor: a leading tank that holds a trash pull for mana fails mana_hold, once", "[scenariomonitor]")
+{
+    ScenarioLimits l = Limits();
+    l.no_mana_hold = true;
+
+    SECTION("no hold passes")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+            m.Feed(t, Squad(-100.f + float(t) * 0.001f, -500.f), true);
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::ManaHold));
+    }
+    SECTION("\"waiting for mana\" fails, once")
+    {
+        ScenarioMonitor m(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[0].mana_hold = t >= 5000;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE(Has(m, ScenarioFailKind::ManaHold, "Tank"));
+        std::size_t n = 0;
+        for (auto const& f : m.failures())
+            if (f.kind == ScenarioFailKind::ManaHold) ++n;
+        REQUIRE(n == 1);
+    }
+    SECTION("off unless the scenario asks")
+    {
+        ScenarioMonitor m(Limits());
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[0].mana_hold = true;
+            m.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(m, ScenarioFailKind::ManaHold));
     }
 }

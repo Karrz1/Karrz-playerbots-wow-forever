@@ -21,6 +21,7 @@
 #include "GameObject.h"
 #include "InstanceScript.h"
 #include "Unit.h"
+#include <set>
 
 static constexpr ObjectData creatureData[] =
 {
@@ -66,10 +67,39 @@ public:
         // Open a progression door tracked via ObjectData. HandleGameObject
         // tolerates a null GO (falls back to the guid, here Empty = no-op),
         // so this is safe even before the GO has spawned.
+        // A door's grid can be unloaded when its boss dies (Springvale and Fenrus die far from their gates), and then there is no
+        // GameObject to open: the gate came up closed and stayed closed (Discord 2026-11-05, Sorcerer's Gate after Fenrus). The
+        // instance remembers which doors are open and opens each one again when its GameObject is created.
         void OpenDoor(uint32 type)
         {
+            _openDoors.insert(type);
             if (GameObject* go = GetGameObject(type))
                 HandleGameObject(ObjectGuid::Empty, /*open=*/true, go);
+        }
+
+        void OnGameObjectCreate(GameObject* go) override
+        {
+            InstanceScript::OnGameObjectCreate(go);
+            uint32 type = 0;
+            switch (go->GetEntry())
+            {
+                case GO_COURTYARD_DOOR: type = DATA_COURTYARD_DOOR; break;
+                case GO_SORCERERS_DOOR: type = DATA_SORCERER_GATE;  break;
+                case GO_ARUGALS_LAIR:   type = DATA_ARUGAL_DOOR;    break;
+                default: return;
+            }
+            if (_openDoors.contains(type))
+                HandleGameObject(ObjectGuid::Empty, /*open=*/true, go);
+        }
+
+        // Classic: the freed prisoner (Deathstalker Adamant for the Horde, Sorcerer Ashcrombe for the Alliance) walks from his cell to
+        // the Courtyard Door after Rethilgore, and his waypoint script sets instance data 1 to DONE (the VMaNGOS TYPE_FREE_NPC, carried
+        // over in the converted SmartAI: SET_INST_DATA 1, 3). Nothing here took it, so the door stayed shut (sfk_full af58: the party
+        // walked back and forth at the door, z 90, for 45 minutes).
+        void SetData(uint32 type, uint32 data) override
+        {
+            if (type == DATA_CLASSIC_FREE_NPC && data == DONE)
+                OpenDoor(DATA_COURTYARD_DOOR);
         }
 
         // The five Cataclysm-revamp SFK bosses (Ashbury, Silverlaine,
@@ -118,9 +148,19 @@ public:
                 case NPC_LORD_GODFREY:
                     SetBossState(BOSS_LORD_GODFREY, DONE);
                     break;
+                // Classic bosses (no Walden in this keep, so the lair door never opened)
+                case NPC_FENRUS_THE_DEVOURER:
+                    OpenDoor(DATA_SORCERER_GATE);
+                    break;
+                case NPC_WOLF_MASTER_NANDOS:
+                    OpenDoor(DATA_ARUGAL_DOOR);
+                    break;
                 default: break;
             }
         }
+
+    private:
+        std::set<uint32> _openDoors;
     };
 
     InstanceScript* GetInstanceScript(InstanceMap* map) const override

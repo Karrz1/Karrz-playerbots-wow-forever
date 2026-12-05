@@ -284,6 +284,10 @@ struct classic_npc_squire_rowe : public ScriptedAI
 
     bool OnGossipHello(Player* player) override
     {
+        // Squire Rowe also takes Stormwind Rendezvous (Wowhead WoW Forever lists him as a second turn-in), so a completed quest is not
+        // stranded when Windsor's event fails or reloads (ntlf9t, ForeverCore fork, 3dcd8652).
+        player->PrepareQuestMenu(me->GetGUID());
+
         if (ClassicIsQuestDone(player, QUEST_STORMWIND_RENDEZVOUS) && !ClassicIsQuestDone(player, QUEST_THE_GREAT_MASQUERADE))
         {
             if (!m_bWindsorUp)

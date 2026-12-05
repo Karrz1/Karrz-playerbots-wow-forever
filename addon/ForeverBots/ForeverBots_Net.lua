@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Net: hidden requests to the server's bot module, for the windows (roster, gear, quests, spec).
 

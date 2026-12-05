@@ -50,6 +50,9 @@
 #include <map>
 #include <vector>
 
+// classic_boss_razorgore.cpp
+void ClassicBwlRazSetChannel(Unit* unit, ObjectGuid target, uint32 spellId);
+
 namespace
 {
 Position const ClassicBwlEggSpawnCoords[] =
@@ -96,7 +99,6 @@ enum ClassicBwlInstanceMisc : uint32
     CLASSIC_BWL_SPELL_NATURE_IMMUNITY       = 7941,
     CLASSIC_BWL_SPELL_FROST_IMMUNITY        = 7940,
     CLASSIC_BWL_SPELL_FIRE_IMMUNITY         = 7942,
-    CLASSIC_BWL_SPELL_ARCANE_IMMUNITY       = 33020, // VMaNGOS spell_mod (custom spell)
     CLASSIC_BWL_SPELL_MIND_EXHAUSTION       = 23958,
     CLASSIC_BWL_SPELL_WARMING_FLAMES        = 23040,
     CLASSIC_BWL_SPELL_DESTROY_EGG           = 19873,
@@ -462,6 +464,9 @@ public:
                     break;
                 case CLASSIC_BWL_NPC_GRETHOK_THE_CONTROLLER:
                     m_guids[CLASSIC_BWL_DATA_GRETOK_GUID] = pCreature->GetGUID();
+                    // respawned by Razorgore's reset as a new creature (TC dynamic spawns): channel like the original
+                    if (pCreature->IsAlive() && GetBossState(CLASSIC_BWL_TYPE_RAZORGORE) != IN_PROGRESS && GetBossState(CLASSIC_BWL_TYPE_RAZORGORE) != DONE)
+                        ClassicBwlRazSetChannel(pCreature, ObjectGuid::Empty, CLASSIC_BWL_SPELL_POSSESS);
                     [[fallthrough]]; // VMaNGOS: "no break - intended?"
                 case CLASSIC_BWL_NPC_BLACKWING_GUARDSMAN:
                     if (std::find(m_razorgoreGuards.begin(), m_razorgoreGuards.end(), pCreature->GetGUID()) == m_razorgoreGuards.end())
@@ -915,6 +920,39 @@ struct classic_go_oeuf_raz : public GameObjectAI
     }
 };
 
+/*######
+## go_chromaggus_lever
+######*/
+
+// The lever opens Chromaggus's side portcullis; the boss script sees the open door and walks out. The template used to keep the
+// stock go_chromaggus_lever script, which belongs to the stock instance script and does nothing on our map, so a pull of the lever
+// left the door shut and Chromaggus unattackable (scenario bwl_chromaggus 2026-10-28, "still not attackable 30 s after 179148").
+// OnLootStateChanged covers every way in: a player click, a bot use, or a script calling Use().
+struct classic_go_chromaggus_lever : public GameObjectAI
+{
+    classic_go_chromaggus_lever(GameObject* go) : GameObjectAI(go) { }
+
+    void OnLootStateChanged(uint32 state, Unit* unit) override
+    {
+        if (state != GO_ACTIVATED)
+            return;
+
+        InstanceScript* pInstance = me->GetInstanceScript();
+        if (!pInstance)
+            return;
+
+        GameObject* pDoor = me->GetMap()->GetGameObject(pInstance->GetGuidData(CLASSIC_BWL_DATA_DOOR_CHROMAGGUS_SIDE));
+        if (!pDoor)
+        {
+            TC_LOG_INFO("classic.bwl.lever", "Chromaggus lever used by {}: side door not loaded", unit ? unit->GetName() : "nobody");
+            return;
+        }
+
+        pDoor->SetGoState(GO_STATE_ACTIVE);
+        TC_LOG_INFO("classic.bwl.lever", "Chromaggus lever used by {}: side door opened", unit ? unit->GetName() : "nobody");
+    }
+};
+
 /*###############
 ## go_suppression
 ################*/
@@ -1327,7 +1365,8 @@ struct classic_npc_corrupted_whelp : public ScriptedAI
             case CLASSIC_BWL_NPC_CORRUPTED_GREEN_WHELP:  ClassicBwlAddPermanentAura(me, CLASSIC_BWL_SPELL_NATURE_IMMUNITY); break;
             case CLASSIC_BWL_NPC_CORRUPTED_BLUE_WHELP:   ClassicBwlAddPermanentAura(me, CLASSIC_BWL_SPELL_FROST_IMMUNITY); break;
             case CLASSIC_BWL_NPC_CORRUPTED_RED_WHELP:    ClassicBwlAddPermanentAura(me, CLASSIC_BWL_SPELL_FIRE_IMMUNITY); break;
-            case CLASSIC_BWL_NPC_CORRUPTED_BRONZE_WHELP: ClassicBwlAddPermanentAura(me, CLASSIC_BWL_SPELL_ARCANE_IMMUNITY); break; // TODO(classic): 33020 is a VMaNGOS custom spell
+            // VMaNGOS gives the bronze whelp its custom spell 33020; 70532 has no arcane immunity aura, so the school immunity is set directly.
+            case CLASSIC_BWL_NPC_CORRUPTED_BRONZE_WHELP: me->ApplySpellImmune(0, IMMUNITY_SCHOOL, SPELL_SCHOOL_MASK_ARCANE, true); break;
             default: break;
         }
     }
@@ -1383,6 +1422,7 @@ void AddSC_classic_instance_blackwing_lair()
     RegisterGameObjectAI(classic_go_orbe_domination);
     RegisterGameObjectAI(classic_go_oeuf_raz);
     RegisterGameObjectAI(classic_go_suppression);
+    RegisterGameObjectAI(classic_go_chromaggus_lever);
     RegisterSpellScript(classic_spell_bwl_suppression_aura);
     new classic_at_orb_of_command();
     new classic_at_enter_vael_room();

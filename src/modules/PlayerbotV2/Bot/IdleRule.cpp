@@ -2,6 +2,7 @@
 
 #include "IdleRule.h"
 #include "IdleRuleErrands.h"
+#include "SelfControl.h"
 #include "BotSnapshotView.h"
 #include "BotAI.h"
 #include "BotIntentEmitter.h"
@@ -59,6 +60,7 @@ void IdleRuleRegistry::finalize()
         rule.owner_gather = rule.name == "idle:gather" || rule.name == "idle:gather_detour";
         rule.quest_seek = rule.name == "idle:walk_to_known_hub" || rule.name == "idle:wander_to_quest_hub";
         rule.fight_exempt = rule.name.starts_with("idle:autoact_dispatch");
+        rule.self_need = SelfControl::IdleRuleSelfFeatures(rule.name);
     }
     std::stable_sort(rules_.begin(), rules_.end(),
         [](IdleRule const& a, IdleRule const& b) { return a.priority > b.priority; });
@@ -92,12 +94,15 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
         finalize();
     }
     bool const follows_bot_leader = FollowsBotLeader(s, g);
+    // A self bot's player keeps some of the play for himself (SelfControl.h): the rules that need one of those features do not run.
+    SelfControl::Mask const self_features = ai.self_features();
     for (size_t ri = 0; ri < rules_.size(); ++ri)
     {
         auto const& r = rules_[ri];
         if (r.priority < min_priority) break;   // rules_ sorted desc — bail early
         if (!r.enabled) continue;
         if (!r.gate)    continue;
+        if (r.self_need && (r.self_need & self_features) != r.self_need) continue;
         // A bot in a group with a player (its owner, or the player who invited it) never runs world errands, but picks the herbs
         // and ore near it once the owner said "gather on".
         if (r.world_errand && (s.is_led_by_player() || follows_bot_leader) && !(r.owner_gather && s.is_led_by_player() && ai.gather_ordered()))

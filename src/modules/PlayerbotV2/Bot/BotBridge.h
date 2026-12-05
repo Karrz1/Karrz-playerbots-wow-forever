@@ -96,6 +96,11 @@ public:
 
     // World thread, from Module::Shutdown: writes the stop event, marks the stop as clean, stops the worker.
     static void Shutdown();
+
+    // World thread. "trade me <things>": `bot` opens a trade with `speaker` and puts in what he asked for (TradeShop::PickGifts),
+    // the program's trade action and the owner's whispered order alike (BotCommandParser). The caller has checked that `speaker`
+    // may order the bot. Returns why not (empty: done, `detail` says what in words); `speaks_later`: the bot tells him itself.
+    static std::string Trade(Player* bot, Player* speaker, std::string const& items, std::string& detail, bool& speaks_later);
 };
 
 } // namespace Playerbot

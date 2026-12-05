@@ -83,8 +83,13 @@ bool ChaseMovementGenerator::Initialize(Unit* owner)
 
     _path = nullptr;
     _lastTargetPosition.reset();
+    // Pets and guardians of a player are throttled too: the stock rule re-launches on ANY leader movement, and each relaunch used
+    // to arrive as a stop packet plus new spline on a player-owned pet (Karrz, Ironforge 2026-10-26: a bot hunter's wolf). Pet
+    // splines now merge freely on the client (official capture shows ~70% mid-flight replacement), but the throttle still keeps
+    // relaunches at follow cadence instead of one per tick and aims them ahead of the leader.
     Player const* playerOwner = owner->ToPlayer();
-    _throttleRepath = playerOwner && playerOwner->GetSession() && playerOwner->GetSession()->IsBot();
+    _throttleRepath = (playerOwner && playerOwner->GetSession() && playerOwner->GetSession()->IsBot())
+        || (!owner->IsPlayer() && owner->GetCharmerOrOwnerGUID().IsPlayer());
     return true;
 }
 
@@ -213,12 +218,15 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
             bool success = _path->CalculatePath(x, y, z, owner->CanFly());
             if (!success || (_path->GetPathType() & (PATHFIND_NOPATH /* | PATHFIND_INCOMPLETE*/)))
             {
+                if (_noPathStreak < 255)
+                    ++_noPathStreak;
                 if (cOwner)
                     cOwner->SetCannotReachTarget(true);
                 owner->StopMoving();
                 return true;
             }
 
+            _noPathStreak = 0;
             if (shortenPath)
                 _path->ShortenPathUntilDist(PositionToVector3(target->GetPosition()), maxTarget);
 

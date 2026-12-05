@@ -119,6 +119,11 @@ namespace BattlePets
     struct BattlePet;
 }
 
+namespace DayCycle
+{
+    enum class SkyMode : uint8;
+}
+
 namespace WorldPackets
 {
     namespace Character
@@ -430,9 +435,11 @@ struct ActionButton
     }
 };
 
-#define MAX_ACTION_BUTTONS 180
+// Classic 1.60.1.70009 sends 360 action buttons (SMSG_UPDATE_ACTION_BUTTONS decoder asserts 8 * 360 + 1); the
+// controller UI binds above 180, so the server stores all 360 (was 180).
+#define MAX_ACTION_BUTTONS 360
 
-typedef std::map<uint8, ActionButton> ActionButtonList;
+typedef std::map<uint16, ActionButton> ActionButtonList;
 
 struct PvPInfo
 {
@@ -714,7 +721,7 @@ enum PlayerSlots
     // first slot for item stored (in any way in player m_items data)
     PLAYER_SLOT_START           = 0,
     // last+1 slot for item stored (in any way in player m_items data)
-    PLAYER_SLOT_END             = 108,                  // Classic 1.60: 9 bank bag slots, everything after them +3
+    PLAYER_SLOT_END             = 144,                  // Classic 1.60: 9 bank bag slots, everything after them +3; key ring 112..143
     PLAYER_SLOTS_COUNT          = (PLAYER_SLOT_END - PLAYER_SLOT_START)
 };
 
@@ -833,6 +840,16 @@ enum AccountBankBagSlots
     ACCOUNT_BANK_SLOT_BAG_START = 103,
     ACCOUNT_BANK_SLOT_BAG_END   = 108
 };
+
+// Classic 1.60 key ring: container -2 in the client (32 slots, GetBagName "KEYRING"), stored straight in InvSlots 112..143
+// (client 70790 bag/slot to InvSlot at rva 0x2605400: slot + 112 for slots 0..31). 108..111 are the client's account bank tabs 6..9.
+enum KeyRingSlots : uint8                                   // 32 slots
+{
+    KEYRING_SLOT_START          = 112,
+    KEYRING_SLOT_END            = 144
+};
+
+static_assert(int(KEYRING_SLOT_END) == int(PLAYER_SLOT_END));
 
 struct ItemPosCount
 {
@@ -1030,6 +1047,8 @@ enum PlayerLoginQueryIndex
     PLAYER_LOGIN_QUERY_LOAD_DATA_ELEMENTS,
     PLAYER_LOGIN_QUERY_LOAD_DATA_FLAGS,
     PLAYER_LOGIN_QUERY_LOAD_BANK_TAB_SETTINGS,
+    PLAYER_LOGIN_QUERY_LOAD_DAY_CYCLE,
+    PLAYER_LOGIN_QUERY_LOAD_ACCOUNT_LEGACY_ACHIEVEMENTS,
     MAX_PLAYER_LOGIN_QUERY
 };
 
@@ -1212,6 +1231,7 @@ private:
 
 uint32 constexpr PLAYER_MAX_HONOR_LEVEL = 500;
 uint8 constexpr PLAYER_LEVEL_MIN_HONOR = 10;
+uint32 constexpr CURRENCY_HONOR_CLASSIC = 1792; // Classic 1.60: Honor currency spent at the PvP quartermasters
 uint32 constexpr SPELL_PVP_RULES_ENABLED = 134735;
 float constexpr MAX_AREA_SPIRIT_HEALER_RANGE = 20.0f;
 
@@ -1275,6 +1295,15 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
         void SendInitialPacketsBeforeAddToMap();
         void SendInitialPacketsAfterAddToMap();
+        // the sky's clock (DayCycle.h): the realm's sky at Forever.DayCycle.Speed, or this character's own noon or midnight
+        void SendDayCycle() const;
+        DayCycle::SkyMode GetSkyMode() const;
+        void SetSkyMode(DayCycle::SkyMode mode);   // saved at once and sent
+        // .time day / night: a fixed light over every area light of the map (the client does not light the world again from
+        // a new clock); restore: give the map its own lights back (.time auto). Open world maps only.
+        void SendSkyLights(bool restore = false);
+        // the light this player's sky puts over an area light of the map they are on; 0: none
+        int32 GetSkyOverrideLight(uint32 areaLightId) const;
         void SendSupercededSpell(uint32 oldSpell, uint32 newSpell) const;
         void SendTransferAborted(uint32 mapid, TransferAbortReason reason, uint8 arg = 0, int32 mapDifficultyXConditionID = 0) const;
 
@@ -1321,6 +1350,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void SetTaxiCheater(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_TAXICHEAT; else m_ExtraFlags &= ~PLAYER_EXTRA_TAXICHEAT; }
         bool isGMVisible() const { return !(m_ExtraFlags & PLAYER_EXTRA_GM_INVISIBLE); }
         void SetGMVisible(bool on);
+        void UpdateInvisibilityVisFlags();
         void SetPvPDeath(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_PVP_DEATH; else m_ExtraFlags &= ~PLAYER_EXTRA_PVP_DEATH; }
         bool HasRaceChanged() const { return (m_ExtraFlags & PLAYER_EXTRA_HAS_RACE_CHANGED) != 0; }
         void SetHasRaceChanged() { m_ExtraFlags |= PLAYER_EXTRA_HAS_RACE_CHANGED; }
@@ -1350,6 +1380,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         // See WorldObject::ModSpellCastTime and Spell::TriggerGlobalCooldown.
         float GetBotCastSpeedMod() const { return _botCastSpeedMod.load(std::memory_order_relaxed); }
         void SetBotCastSpeedMod(float mod) { _botCastSpeedMod.store(mod, std::memory_order_relaxed); }
+        // PlayerbotV2 ambient show: keep drawn weapons out past the 3s idle resheath
+        // (the smith's hammer at the forge). Set by API::set_sheath; combat clears it.
+        bool BotSheathHold() const { return m_botSheathHold; }
+        void SetBotSheathHold(bool hold) { m_botSheathHold = hold; }
 
         // Played Time Stuff
         time_t m_logintime;
@@ -1446,6 +1480,11 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
                         if (callback(pItem) == ItemSearchCallbackResult::Stop)
                             return false;
 
+                for (uint8 i = KEYRING_SLOT_START; i < KEYRING_SLOT_END; ++i)
+                    if (Item* pItem = GetItemByPos(INVENTORY_SLOT_BAG_0, i))
+                        if (callback(pItem) == ItemSearchCallbackResult::Stop)
+                            return false;
+
                 for (uint8 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)
                     if (Bag* pBag = GetBagByPos(i))
                         for (uint32 j = 0; j < GetBagSize(pBag); ++j)
@@ -1506,6 +1545,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         // has no model: the client draws a white box for it, nocked and in flight.
         static uint32 GetAmmoDisplayId(ItemTemplate const* proto);
         static bool HasDrawableAmmoDisplay(ItemTemplate const* proto) { uint32 const id = GetAmmoDisplayId(proto); return id && id < 500000; }
+        // A player without a client to choose its ammo (a bot) sets this: AutoSelectAmmo then takes a stack that is drawn with a model.
+        void SetPreferDrawableAmmo(bool on) { m_preferDrawableAmmo = on; }
         bool NeedsAmmo() const;                             // bow, gun or crossbow equipped
         Item* GetShield(bool useable = false) const;
         Item* GetChildItemByGuid(ObjectGuid guid) const;
@@ -1520,6 +1561,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         static bool IsBankPos(uint8 bag, uint8 slot);
         static bool IsChildEquipmentPos(uint16 pos) { return IsChildEquipmentPos(pos >> 8, pos & 255); }
         static bool IsChildEquipmentPos(uint8 bag, uint8 slot);
+        static bool IsKeyRingPos(uint16 pos) { return IsKeyRingPos(pos >> 8, pos & 255); }
+        static bool IsKeyRingPos(uint8 bag, uint8 slot);
+        static bool CanGoInKeyRing(ItemTemplate const* proto);
         static bool IsAccountBankPos(uint16 pos) { return IsBankPos(pos >> 8, pos & 255); }
         static bool IsAccountBankPos(uint8 bag, uint8 slot);
         bool IsValidPos(uint16 pos, bool explicit_pos) const { return IsValidPos(pos >> 8, pos & 255, explicit_pos); }
@@ -1666,7 +1710,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         Item* GetItemFromBuyBackSlot(uint32 slot);
         void RemoveItemFromBuyBackSlot(uint32 slot, bool del);
         void SendEquipError(InventoryResult msg, Item const* item1 = nullptr, Item const* item2 = nullptr, uint32 itemId = 0) const;
-        void SendBuyError(BuyResult msg, Creature* creature, uint32 item, uint32 param) const;
+        void SendBuyError(BuyResult msg, Creature const* creature, uint32 vendorslot) const;
         void SendSellError(SellResult msg, Creature* creature, ObjectGuid guid) const;
         void AddWeaponProficiency(uint32 newflag) { m_WeaponProficiency |= newflag; }
         void AddArmorProficiency(uint32 newflag) { m_ArmorProficiency |= newflag; }
@@ -1785,6 +1829,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool SatisfyQuestMonth(Quest const* qInfo, bool msg) const;
         bool SatisfyQuestSeasonal(Quest const* qInfo, bool msg) const;
         bool SatisfyQuestExpansion(Quest const* qInfo, bool msg) const;
+        bool SatisfyQuestLibraryBooks(Quest const* qInfo) const;
         bool GiveQuestSourceItem(Quest const* quest);
         bool TakeQuestSourceItem(uint32 questId, bool msg);
         bool GetQuestRewardStatus(uint32 quest_id) const;
@@ -2060,6 +2105,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         UF::TraitConfig const* GetClassicSpecGroupConfig(bool secondary) const;   // Classic 1.60 dual spec
         bool ActivateClassicSpecGroup(bool secondary);
         bool PurchaseClassicDualSpec();
+        bool UntrainClassicPet(int64 cost);
         static bool IsClassicDualSpecGossipOption(int32 gossipOptionId);
         TalentLearnResult LearnTalent(uint32 talentId, int32* spellOnCooldown);
         bool AddTalent(TalentEntry const* talent, uint8 spec, bool learning);
@@ -2154,12 +2200,12 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 GetMovie() const { return m_movie; }
         void SetMovie(uint32 movie) { m_movie = movie; }
 
-        ActionButton* AddActionButton(uint8 button, uint64 action, uint8 type);
-        void RemoveActionButton(uint8 button);
-        ActionButton const* GetActionButton(uint8 button);
+        ActionButton* AddActionButton(uint16 button, uint64 action, uint8 type);
+        void RemoveActionButton(uint16 button);
+        ActionButton const* GetActionButton(uint16 button);
         void SendInitialActionButtons() const { SendActionButtons(0); }
         void SendActionButtons(uint32 state) const;
-        bool IsActionButtonDataValid(uint8 button, uint64 action, uint8 type) const;
+        bool IsActionButtonDataValid(uint16 button, uint64 action, uint8 type) const;
         void SetMultiActionBars(uint8 mask) { SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::MultiActionBars), mask); }
 
         PvPInfo pvpInfo;
@@ -2233,7 +2279,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void SendRaidGroupOnlyMessage(RaidGroupReason reason, int32 delay) const;
 
         bool UpdateSkillPro(uint16 skillId, int32 chance, uint32 step);
-        bool UpdateCraftSkill(SpellInfo const* spellInfo);
+        // skillLineIsSkillup: a spell row without a SkillupSkillLineID levels its own SkillLine (Classic 1.60 Comprehension 3012)
+        bool UpdateCraftSkill(SpellInfo const* spellInfo, bool skillLineIsSkillup = false);
         bool UpdateGatherSkill(uint32 skillId, uint32 skillValue, uint32 redLevel, uint32 multiplicator = 1, WorldObject const* object = nullptr);
         bool UpdateFishingSkill(int32 expansion);
         // Classic 1.60: weapon and defense skills grow in melee / ranged combat (vanilla rules)
@@ -2294,6 +2341,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         int32 GetClassicSpellPenetration(uint32 schoolMask) const;
         int32 GetClassicAttackPowerVersus(uint32 creatureTypeMask) const;
         int32 GetClassicSpellDamageVersus(uint32 creatureTypeMask) const;
+        // Classic 1.60 item stats ITEM_MOD_SPELL_HEALING_DONE / ITEM_MOD_SPELL_DAMAGE_DONE ("Increases healing done by up to X and damage
+        // done by up to Y for all magical spells and effects"): healing only / damage of every magic school only
+        int32 GetClassicSpellHealingDoneBonus() const { return m_classicSpellHealingDone; }
+        int32 GetClassicSpellDamageDoneBonus() const { return m_classicSpellDamageDone; }
         uint32 GetClassicShieldBlockValue() const override;
 
         bool CanApplyResilience() const override { return true; }
@@ -2317,12 +2368,13 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void UpdatePowerRegen(Powers power);
         float GetPowerRegen(Powers power) const;
 
-        void SetPetSpellPower(uint32 spellPower) { SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::PetSpellPower), spellPower); }
 
         ObjectGuid const& GetLootGUID() const { return m_playerData->LootTargetGUID; }
         void SetLootGUID(ObjectGuid const& guid) { SetUpdateFieldValue(m_values.ModifyValue(&Player::m_playerData).ModifyValue(&UF::PlayerData::LootTargetGUID), guid); }
         Loot* GetLootByWorldObjectGUID(ObjectGuid const& lootWorldObjectGuid) const;
         std::unordered_map<ObjectGuid, Loot*> const& GetAELootView() const { return m_AELootView; }
+        // Drops loot view entries whose Loot is already freed (see Loot::IsLive), without reading them. Call before walking the view.
+        void PruneDeadLootViews();
         LootRoll* GetLootRoll(ObjectGuid const& lootObjectGuid, uint8 lootListId);
         void AddLootRoll(LootRoll* roll);
         void RemoveLootRoll(LootRoll* roll);
@@ -2432,6 +2484,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void UpdateMirrorTimers();
         void StopMirrorTimers();
         bool IsMirrorTimerActive(MirrorTimerType type) const;
+        // Time left on a mirror timer in ms (the breath while under water), DISABLED_MIRROR_TIMER when it is not running (full, or the
+        // player cannot drown).
+        int32 GetMirrorTimerLeft(MirrorTimerType type) const { return m_MirrorTimer[type]; }
 
         bool CanJoinConstantChannelInZone(ChatChannelsEntry const* channel, AreaTableEntry const* zone) const;
 
@@ -2460,6 +2515,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         static uint32 GetClassicProfessionSkill(uint32 skill);
         void SyncClassicProfessionChildSkills(uint32 skill);
         void UpdateClassicLegacyUnlock();
+        void UpdateClassicPvPRank();
         void UpdateClassicProfessionTitles();
         static bool IsClassicCertificationSkill(uint32 skillId);
         // Classic 1.60 Legacy perks (Legacy trait trees 1187 Professions, 1188 Adventure, 1189 Progression)
@@ -2614,6 +2670,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         SpellSchoolMask GetMeleeDamageSchoolMask(WeaponAttackType attackType = BASE_ATTACK) const override;
 
         void CastAllObtainSpells();
+        void CastAllEquipSpellsLostOnDeath();
         void ApplyItemObtainSpells(Item* item, bool apply);
 
         void UpdateWeaponDependentCritAuras(WeaponAttackType attackType);
@@ -2632,6 +2689,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void ApplyAllAzeriteEmpoweredItemMods(bool apply);
         void _ApplyItemBonuses(Item* item, uint8 slot, bool apply);
         void _ApplyClassicItemMod(int32 statType, int32 val, bool apply);
+        void _ApplyClassicSpellHealingOrDamageMod(int32 statType, int32 val, bool apply);
         void _ApplyWeaponDamage(uint8 slot, Item* item, bool apply);
         bool EnchantmentFitsRequirements(uint32 enchantmentcondition, int8 slot) const;
         void ToggleMetaGemsActive(uint8 exceptslot, bool apply);
@@ -2800,6 +2858,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
         bool HaveAtClient(BaseEntity const* u) const;
 
+        inline static constexpr char CombatNameplatePrefix[] = "FCN_PLATES1";
+        void RequestCombatNameplates(bool enabled, bool acknowledge);
+        bool HidesCombatNameplate(Unit const* unit) const;
+
         bool IsNeverVisibleFor(WorldObject const* seer, bool allowServersideObjects) const override;
 
         bool IsVisibleGloballyFor(Player const* player) const;
@@ -2832,6 +2894,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 GetTemporaryUnsummonedPetNumber() const { return m_temporaryUnsummonedPetNumber; }
         void SetTemporaryUnsummonedPetNumber(uint32 petnumber) { m_temporaryUnsummonedPetNumber = petnumber; }
         void DelayPetResummon(uint32 ms) { m_petResummonDelay = ms; }
+        void ParkPetForTravel();
+        void UpdateParkedPet(uint32 diff);
         Optional<ReactStates> GetTemporaryPetReactState() const { return m_temporaryPetReactState; }
         void DisablePetControlsOnMount(ReactStates reactState, CommandStates commandState);
         void EnablePetControlsOnDismount();
@@ -2938,6 +3002,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 GetAchievementPoints() const;
         std::vector<uint32> GetCompletedAchievementIds() const;
         bool HasAchieved(uint32 achievementId) const;
+        // HasAchieved, or a Legacy Points challenge another character of the account did (Classic 1.60: Legacy Points are per account)
+        bool HasAchievedOnAccount(uint32 achievementId) const;
+        struct AccountLegacyAchievement { ObjectGuid Owner; time_t Date = 0; };   // the first character of the account that did it
+        std::unordered_map<uint32, AccountLegacyAchievement> const& GetAccountLegacyAchievements() const { return m_accountLegacyAchievements; }
         void ResetAchievements();
         void FailCriteria(CriteriaFailEvent condition, int32 failAsset);
         void UpdateCriteria(CriteriaType type, uint64 miscValue1 = 0, uint64 miscValue2 = 0, uint64 miscValue3 = 0, WorldObject* ref = nullptr);
@@ -2953,6 +3021,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
         //bool isActiveObject() const { return true; }
         bool CanSeeGossipOn(Creature const* creature) const;
+        bool HasPendingTalkToObjective(uint32 creatureEntry) const;
         bool CanSeeSpellClickOn(Creature const* creature) const;
 
         uint32 GetChampioningFaction() const { return m_ChampioningFaction; }
@@ -3171,6 +3240,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         GuidList WhisperList;
         TimePoint m_regenInterruptTimestamp;
         TimePoint m_manaSpentTimestamp;                     // Classic 1.60: the five second rule starts when mana is paid, nothing else
+        bool m_manaRegenInterrupted = true;                 // WoW Forever: last sampled FSR state, drives the pet regen-mirror recalc
         uint32 m_graveyardTeleportId = 0;                   // graveyard of a far repop teleport, checked by the worldport ack
         uint32 m_regenTimerCount;
         float m_healthFraction;
@@ -3259,6 +3329,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void _LoadCUFProfiles(PreparedQueryResult result);
         void _LoadPlayerData(PreparedQueryResult elementsResult, PreparedQueryResult flagsResult);
         void _LoadCharacterBankTabSettings(PreparedQueryResult result);
+        void _LoadDayCycle(PreparedQueryResult result);
+        void _LoadAccountLegacyAchievements(PreparedQueryResult result);
+        // the Legacy Points challenges the account's characters have done, as read at login
+        std::unordered_map<uint32, AccountLegacyAchievement> m_accountLegacyAchievements;
 
         /*********************************************************/
         /***                   SAVE SYSTEM                     ***/
@@ -3325,6 +3399,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool m_itemUpdateQueueBlocked;
 
         uint32 m_ExtraFlags;
+        bool m_preferDrawableAmmo = false;
 
         std::atomic<float> _botCastSpeedMod{ 1.0f };
 
@@ -3361,6 +3436,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         int32 m_spellPenetrationItemMod;
         std::array<int32, 140 - 83> m_classicItemMods = { };   // ItemModType 83 .. 139 (ITEM_MOD_CLASSIC_*), from equipped items
         int32 m_classicBlockValueBonus = 0;                    // ITEM_MOD_BLOCK_VALUE of equipped items
+        float m_classicItemArmor = 0.0f;                        // armor of equipped items (base and ITEM_MOD_EXTRA_ARMOR), part of UNIT_MOD_ARMOR TOTAL_VALUE
+        int32 m_classicSpellHealingDone = 0;                   // ITEM_MOD_SPELL_HEALING_DONE of equipped items and enchantments
+        int32 m_classicSpellDamageDone = 0;                    // ITEM_MOD_SPELL_DAMAGE_DONE of equipped items and enchantments
         mutable TimePoint _classicFreeHelpfulSpellsUntil;            // Legacy perk The Quick and the Dead: free helpful spells after resurrection
 
         SpellModContainer m_spellMods;
@@ -3393,6 +3471,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 m_hostileReferenceCheckTimer;
         uint32 m_drunkTimer;
         uint32 m_weaponChangeTimer;
+        uint8 m_skyMode;                    // DayCycle::SkyMode
 
         uint32 m_zoneUpdateId;
         uint32 m_areaUpdateId;
@@ -3475,6 +3554,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         std::array<int32, MAX_TIMERS> m_MirrorTimer;
         uint8 m_MirrorTimerFlags;
         uint8 m_MirrorTimerFlagsLast;
+        bool m_wasSwimmingOrSubmerged;
 
         // Current teleport data
         TeleportLocation m_teleport_dest;
@@ -3491,7 +3571,11 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         // Temporary removed pet cache
         uint32 m_temporaryUnsummonedPetNumber;
         uint32 m_botSheathIdleMs = 0;                       // bot only: ms with weapons drawn and no fight
+        bool   m_botSheathHold = false;                     // bot only: a show wants the weapons out (station tool); cleared by combat or an UNARMED set_sheath
         uint32 m_petResummonDelay;                          // ms until the pet remembered at login is summoned (0 = none pending)
+        bool m_petParkedForTravel;                          // pet put away because it could not follow the owner (boat, taxi, teleport)
+        uint32 m_petParkedCheckTimer;
+        uint8 m_petParkedLoadFails;                         // resummon loads that failed while parked; bounded so a bad record cannot retry forever
         Optional<ReactStates> m_temporaryPetReactState;
         uint32 m_oldpetspell;
         ObjectGuid m_temporaryUnsummonedBattlePet;
@@ -3537,6 +3621,14 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
     private:
         std::unique_ptr<SpellCastRequest> _pendingSpellCastRequest;
+
+        void UpdateCombatNameplates(uint32 elapsed);
+        bool RefreshCombatNameplate(Unit const* unit, Pet const* pet);
+        bool _combatNameplatesRequested = false;
+        bool _combatNameplatesEnabled = false;
+        bool _combatNameplateAckPending = false;
+        uint32 _combatNameplateTimer = 0;
+        GuidUnorderedSet _hiddenCombatNameplates;
         void ExecutePendingSpellCastRequest();
         bool ProcessItemCast(SpellCastRequest& castRequest, SpellCastTargets const& targets);
         bool CanExecutePendingSpellCastRequest();

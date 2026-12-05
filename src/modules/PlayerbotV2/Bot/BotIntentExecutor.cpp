@@ -26,6 +26,7 @@
 #include "PlayerbotAPI.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
+#include "SharedDefines.h"
 #include <mutex>
 #include <unordered_map>
 #include "Channel.h"
@@ -166,6 +167,55 @@ static void NoteCcOnset(Player const* bp)
     TC_LOG_INFO("playerbot.v2", "[bot_cc_onset] {} is {} at ({:.0f},{:.0f}):{}", bp->GetName(),
                 bp->HasUnitState(UNIT_STATE_FLEEING) ? "feared" : bp->HasUnitState(UNIT_STATE_CONFUSED) ? "confused" : "stunned",
                 bp->GetPositionX(), bp->GetPositionY(), auras.empty() ? " no crowd-control aura" : auras);
+}
+
+// Emotes.db2 EmoteSpecProc: 0 = one-shot, 1 = unit stand-state change,
+// 2 = continuous emote state. Only the last group is an activity a bare
+// owner "stop" should treat as ongoing; sit/sleep postures are already
+// controlled by the stand command rather than by EMOTE_STATE_NONE.
+bool IsContinuousEmoteState(uint32 emote_id)
+{
+    if (EmotesEntry const* entry = sEmotesStore.LookupEntry(emote_id))
+        return entry->EmoteSpecProc == 2;
+
+    // Fallback for the classic client rows if the store is unavailable or
+    // stripped: the store remains authoritative (and covers fork-added
+    // hotfix rows), but dance/work must not lose contextual stop with it.
+    switch (emote_id)
+    {
+        case EMOTE_STATE_DANCE:
+        case EMOTE_STATE_READY_UNARMED:
+        case EMOTE_STATE_WORK_SHEATHED:
+        case EMOTE_STATE_POINT:
+        case EMOTE_STATE_STUN:
+        case EMOTE_STATE_USE_STANDING:
+        case EMOTE_STATE_STUN_NO_SHEATHE:
+        case EMOTE_STATE_USE_STANDING_NO_SHEATHE:
+        case EMOTE_STATE_WORK:
+        case EMOTE_STATE_SPELL_PRECAST:
+        case EMOTE_STATE_READY_RIFLE:
+        case EMOTE_STATE_WORK_MINING:
+        case EMOTE_STATE_WORK_CHOPWOOD:
+        case EMOTE_STATE_APPLAUD:
+        case EMOTE_STATE_READY1H:
+        case EMOTE_STATE_SPELL_KNEEL_START:
+        case EMOTE_STATE_READY2H:
+        case EMOTE_STATE_READY_BOW:
+        case EMOTE_STATE_TALK:
+        case EMOTE_STATE_FISHING:
+        case EMOTE_STATE_WHIRLWIND:
+        case EMOTE_STATE_DROWNED:
+        case EMOTE_STATE_HOLD_BOW:
+        case EMOTE_STATE_HOLD_RIFLE:
+        case EMOTE_STATE_HOLD_THROWN:
+        case EMOTE_STATE_ROAR:
+        case EMOTE_STATE_LAUGH:
+        case EMOTE_STATE_CANNIBALIZE:
+        case EMOTE_STATE_DANCESPECIAL:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Visitor: dispatches to one of the API methods based on the active variant.
@@ -320,6 +370,8 @@ struct IntentVisitor
     Result operator()(PetCastSpellIntent const& i)     { return api.pet_cast(i.spell_id, i.target); }
     Result operator()(DismissPetIntent const&)         { return api.dismiss_pet(); }
     Result operator()(SetStandStateIntent const& i)    { return api.set_stand_state(i.stand_state); }
+    Result operator()(SetSheathIntent const& i)        { return api.set_sheath(i.sheath, i.hold); }
+    Result operator()(PlaySoundIntent const& i)          { return api.play_sound(i.sound_kit); }
     // SayChat/YellChat/EmoteChat/GuildChat/RaidChat/OfficerChat/RaidWarning/
     // Whisper/PartyChat are bundled into `ChatIntent`. See operator()(ChatIntent).
     Result operator()(UnstuckIntent const& i)          { return api.unstuck(i.distance); }
@@ -355,7 +407,18 @@ struct IntentVisitor
     Result operator()(SetDungeonDifficultyIntent const& i) { return api.set_dungeon_difficulty(i.difficulty_id); }
     Result operator()(SetRaidDifficultyIntent const& i)    { return api.set_raid_difficulty(i.difficulty_id, i.legacy); }
     // OfficerChat / RaidWarning bundled into ChatIntent.
-    Result operator()(PerformEmoteIntent const& i)         { return api.perform_emote(i.emote_id, i.target); }
+    Result operator()(PerformEmoteIntent const& i)
+    {
+        Result const r = api.perform_emote(i.emote_id, i.target);
+        if (r == Result::Ok && bot_ai)
+        {
+            if (i.emote_id == EMOTE_STATE_NONE)
+                bot_ai->clear_active_emote_state();
+            else if (IsContinuousEmoteState(i.emote_id))
+                bot_ai->set_active_emote_state(i.emote_id);
+        }
+        return r;
+    }
     Result operator()(FaceTargetIntent const& i)           { return api.face_target(i.target, i.combat); }
     // VendorBuyByEntry / VendorBuy / VendorSell / VendorSellTrash / RepairAll /
     // VendorBuyByCategory bundled into VendorIntent.
@@ -423,6 +486,8 @@ struct IntentVisitor
     Result operator()(LootRollIntent const& i)         { return api.loot_roll(i.loot_object, i.loot_list_id, i.vote_type); }
     Result operator()(BindHomebindIntent const& i)     { return api.bind_homebind(i.innkeeper); }
     Result operator()(EquipItemIntent const& i)        { return api.equip_item(i.from_bag, i.from_slot, i.to_slot); }
+    Result operator()(GiveItemIntent const& i)         { return api.give_item(i.item_entry, i.count); }
+    Result operator()(LearnSpellIntent const& i)       { return api.learn_spell(i.spell_id); }
 
     // ---- Subsystem-wrapper handlers (variant-pressure relief) ----
     //

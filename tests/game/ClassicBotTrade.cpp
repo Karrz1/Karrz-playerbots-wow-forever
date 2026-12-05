@@ -51,6 +51,15 @@ TEST_CASE("BotTrade: with no listing the price comes from the vendor value", "[b
     CHECK(FairUnitPrice({}) == 0);
 }
 
+TEST_CASE("BotTrade: a bot pays the market price only for gear it will wear", "[bottrade]")
+{
+    // A green the bot cannot use: market 4x vendor, but the bot can only sell it on to a vendor.
+    CHECK(PaidUnitPrice(400, 100, false) == 100);
+    CHECK(PaidUnitPrice(400, 100, true) == 400);         // an upgrade for it: worth the market price
+    CHECK(PaidUnitPrice(50, 100, false) == 50);          // never more than the market when the market is lower
+    CHECK(PaidUnitPrice(400, 0, false) == 0);            // no vendor value: worth nothing to it, refused
+}
+
 TEST_CASE("BotTrade: the market price is the median, so one absurd listing does not set it", "[bottrade]")
 {
     CHECK(MedianPrice({}) == 0);
@@ -178,6 +187,35 @@ TEST_CASE("BotTrade: items and gold from him at once is not a deal the bot can p
     CHECK(Decide(mixed).say == Say::OneWay);
 }
 
+TEST_CASE("BotTrade: everything the owner hands over is a gift, the bot pays nothing", "[bottrade]")
+{
+    View v;
+    v.gift_partner = true;
+    v.from_owner = true;
+    v.bot_gold = 0;                                     // a bot with no gold took nothing before: "not enough money"
+    v.his = { L(2, 5, 4000), L(3, 1, 1000) };           // no upgrades, no reagents, no supplies
+    CHECK(Decide(v).act == Act::Wait);                  // he has not accepted: no money is offered
+    v.his_accepted = true;
+    CHECK(Decide(v).act == Act::Accept);
+
+    v.his_money = 500;                                  // items and gold at once
+    CHECK(Decide(v).act == Act::Accept);
+
+    v.bot_has_room = false;
+    Action const full = Decide(v);
+    CHECK(full.act == Act::Cancel);
+    CHECK(full.say == Say::NoRoom);
+
+    View mate = v;                                      // a group mate who is not the owner still sells at the fair price
+    mate.from_owner = false;
+    mate.bot_has_room = true;
+    mate.his_money = 0;
+    mate.bot_gold = 100000;
+    Action const buy = Decide(mate);
+    CHECK(buy.act == Act::SetMoney);
+    CHECK(buy.money == 5000);
+}
+
 TEST_CASE("BotTrade: an order is filled when he puts in the price", "[bottrade]")
 {
     View v;
@@ -260,6 +298,19 @@ TEST_CASE("TradeTalk: an order by number or by name", "[bottrade]")
     CHECK(o.name == "linen cloth");
 
     CHECK_FALSE(TT::ParseOrder("how are you").is_order);
+
+    // Russian: the client sends UTF-8 with capitals, only ASCII is lowered before this
+    CHECK(TT::IsInventoryQuestion("Что продаёшь"));
+    CHECK(TT::IsInventoryQuestion("привет что у тебя есть"));
+    CHECK_FALSE(TT::IsInventoryQuestion("как дела"));
+    o = TT::ParseOrder("Куплю 2");
+    CHECK(o.is_order);
+    CHECK(o.buy_verb);
+    CHECK(o.index == 2);
+    o = TT::ParseOrder("беру номер 3");
+    CHECK(o.is_order);
+    CHECK_FALSE(o.buy_verb);
+    CHECK(o.index == 3);
     CHECK_FALSE(TT::ParseOrder("buy").is_order);
 }
 
@@ -293,6 +344,45 @@ TEST_CASE("BotTrade: reagents of a recipe the bot knows, from a group mate, are 
     CHECK(Decide(mixed).act == Act::Wait);
 }
 
+TEST_CASE("BotTrade: supplies the bot uses itself, from its owner, are a gift, not bought", "[bottrade]")
+{
+    View v;
+    v.gift_partner = true;
+    Line oil = L(20748, 5, 1000);                      // Brilliant Mana Oil handed to a healer (Karrz 11-16: "i'll give you 10s for that")
+    oil.supply = true;
+    v.his = { oil };
+    v.bot_gold = 100000;
+    CHECK(Decide(v).say != Say::OfferBuy);
+    CHECK(Decide(v).act == Act::Wait);                 // waits for him to accept, offers no money
+    v.his_accepted = true;
+    Action const a = Decide(v);
+    CHECK(a.act == Act::Accept);
+    CHECK(a.money == 0);
+
+    View stranger;                                     // a stranger's oil is still goods at its price
+    stranger.his = { oil };
+    stranger.bot_gold = 100000;
+    CHECK(Decide(stranger).act == Act::SetMoney);
+}
+
+TEST_CASE("BotTrade: a group mate's gear for a later level is a gift, not bought", "[bottrade]")
+{
+    View v;
+    v.gift_partner = true;
+    Line piece = L(4, 1, 1500);                        // the bot is a few levels short of it
+    piece.later = true;
+    v.his = { piece };
+    v.his_accepted = true;
+    Action const a = Decide(v);
+    CHECK(a.act == Act::Accept);
+    CHECK(a.money == 0);
+
+    View stranger;                                     // from a stranger it is still goods at the vendor price
+    stranger.his = { piece };
+    stranger.bot_gold = 100000;
+    CHECK(Decide(stranger).act == Act::SetMoney);
+}
+
 TEST_CASE("BotTrade: a finished craft order is put in the window for the requester", "[bottrade]")
 {
     View v;
@@ -307,6 +397,35 @@ TEST_CASE("BotTrade: a finished craft order is put in the window for the request
     CHECK(Decide(v).act == Act::Accept);                     // handed over for nothing once he accepts
     v.my_accepted = true;
     CHECK(Decide(v).act == Act::Wait);
+}
+
+TEST_CASE("BotTrade: what the owner asked for goes in one by one, then the bot accepts", "[bottrade]")
+{
+    View v;
+    v.gift_partner = true;
+    v.has_delivery = true;
+    v.delivery_present = true;
+    v.delivery_left = 3;                                     // the bot opened the window: food, a potion, a bag
+    CHECK(Decide(v).act == Act::AddDelivery);
+    v.mine = { L(4599, 20, 0) };
+    v.delivery_left = 2;
+    CHECK(Decide(v).act == Act::AddDelivery);
+    v.mine.push_back(L(929, 5, 0));
+    v.delivery_left = 1;
+    CHECK(Decide(v).act == Act::AddDelivery);
+    v.mine.push_back(L(4500, 1, 0));
+    v.delivery_left = 0;
+    CHECK(Decide(v).act == Act::Wait);                       // all in: waits for him
+    v.his_accepted = true;
+    CHECK(Decide(v).act == Act::Accept);
+
+    View full;                                               // six slots taken: what fits goes
+    full.has_delivery = true;
+    full.delivery_present = true;
+    full.delivery_left = 2;
+    full.mine.assign(kTradeItemSlots, L(4599, 1, 0));
+    full.his_accepted = true;
+    CHECK(Decide(full).act == Act::Accept);
 }
 
 TEST_CASE("BotTrade: a delivery that is gone closes the window", "[bottrade]")

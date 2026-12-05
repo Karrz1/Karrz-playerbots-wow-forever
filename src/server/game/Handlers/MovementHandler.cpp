@@ -443,13 +443,16 @@ void WorldSession::HandleMoveTeleportAck(WorldPackets::Movement::MoveTeleportAck
 
     if (dest.TransportGuid)
     {
-        if (GameObject* go = plMover->GetMap()->GetGameObject(*dest.TransportGuid))
+        GameObject* object = plMover->GetMap()->GetGameObject(*dest.TransportGuid);
+        if (TransportBase* transport = object ? object->ToTransportBase() : nullptr)
         {
-            if (TransportBase* transport = go->ToTransportBase())
-            {
-                transport->AddPassenger(plMover, destLocation);
-                destLocation.Relocate(transport->GetPositionWithOffset(plMover->m_movementInfo.transport.pos));
-            }
+            transport->AddPassenger(plMover, destLocation);
+            destLocation.Relocate(transport->GetPositionWithOffset(plMover->m_movementInfo.transport.pos));
+        }
+        else
+        {
+            // The transport may have left this map while the client was acknowledging the teleport.
+            destLocation.Relocate(plMover->GetPosition());
         }
     }
 
@@ -584,6 +587,10 @@ void WorldSession::HandleMovementOpcode(OpcodeClient opcode, MovementInfo& movem
     // fall damage generation (ignore in flight case that can be triggered also at lags in moment teleportation to another map).
     if (opcode == CMSG_MOVE_FALL_LAND && plrMover && !plrMover->IsInFlight())
         plrMover->HandleFall();
+
+    // Starting or stopping to swim without moving does not relocate: refresh the liquid state so the swim auras and the mount follow
+    if (opcode == CMSG_MOVE_START_SWIM || opcode == CMSG_MOVE_STOP_SWIM)
+        mover->UpdatePositionData();
 
     // interrupt parachutes upon falling or landing in water
     if (opcode == CMSG_MOVE_FALL_LAND || opcode == CMSG_MOVE_START_SWIM)
@@ -730,6 +737,34 @@ void WorldSession::HandleForceSpeedChangeAck(WorldPackets::Movement::MovementSpe
             _player->GetSession()->KickPlayer("WorldSession::HandleForceSpeedChangeAck Incorrect speed");
         }
     }
+}
+
+// The TurnSpeed CVar ("/run SetCVar("TurnSpeed", 450)"): the client asks for
+// its own key turn rate. Blizzard's servers apply it; unhandled, the client
+// kept turning at 180 deg/s. Applied like a forced change: SetSpeed sends
+// SMSG_MOVE_SET_TURN_RATE, and the client's CMSG_MOVE_FORCE_TURN_RATE_CHANGE_ACK
+// then matches the server's value in HandleForceSpeedChangeAck.
+void WorldSession::HandleMoveSetTurnRateCheat(WorldPackets::Movement::MoveSetTurnRateCheat& packet)
+{
+    if (!_player->IsInWorld())
+        return;
+
+    Unit* mover = _player->GetUnitBeingMoved();
+    if (!mover)
+        return;
+
+    // 90 to 3600 degrees per second
+    float const minRate = float(M_PI) / 2.0f;
+    float const maxRate = float(M_PI) * 20.0f;
+    if (!std::isfinite(packet.Speed) || packet.Speed < minRate || packet.Speed > maxRate)
+    {
+        TC_LOG_DEBUG("network", "WorldSession::HandleMoveSetTurnRateCheat: {} asked for turn rate {}, out of range - ignored",
+            _player->GetName(), packet.Speed);
+        return;
+    }
+
+    TC_LOG_DEBUG("network", "WorldSession::HandleMoveSetTurnRateCheat: {} turn rate {} rad/s", _player->GetName(), packet.Speed);
+    mover->SetSpeed(MOVE_TURN_RATE, packet.Speed);
 }
 
 void WorldSession::HandleSetAdvFlyingSpeedAck(WorldPackets::Movement::MovementSpeedAck& speedAck)

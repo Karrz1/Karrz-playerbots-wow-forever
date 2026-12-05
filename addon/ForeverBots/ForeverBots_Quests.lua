@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 --[[
 ForeverBots_Quests: the Quests page of the bot manager. The picked bot's quest log with each objective's progress.
 Click a quest to pick it, then Drop (asks first) or Share. Accept and Turn in work on the quest givers next to the bot.

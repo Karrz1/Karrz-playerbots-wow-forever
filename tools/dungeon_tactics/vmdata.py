@@ -5,8 +5,8 @@
 #   * damage spell names from sql/custom/world/2026_10_10_01_world_classic_spell_values.sql.
 import os, re, collections
 
-DUMP = os.environ.get('VMANGOS_DUMP', 'world_full_02_october_2017.sql')
-REPO = os.environ.get('FOREVER_REPO', '.')
+DUMP = os.environ.get('VMANGOS_DUMP', '/path/to/vmdb2/dump17/world_full_02_october_2017.sql')
+REPO = os.environ.get('FOREVER_REPO', '/path/to/wow-foverver')
 SMART = os.path.join(REPO, 'sql/custom/world/2026_09_28_15_world_vanilla_smartai.sql')
 SPELLVAL = os.path.join(REPO, 'sql/custom/world/2026_10_10_01_world_classic_spell_values.sql')
 

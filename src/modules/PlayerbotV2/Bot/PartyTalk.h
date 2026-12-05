@@ -82,6 +82,16 @@ inline size_t Letters(std::string const& s)
     return n;
 }
 
+// Korean and Chinese write a cue without a space after it ("ㅋㅋㅋ", "谢谢大家"): their words match anywhere in the line. Only
+// Hangul / Hanzi parts are listed, so an English word can never match one.
+inline bool ContainsAnyPart(std::string const& hay, std::initializer_list<char const*> parts)
+{
+    for (char const* p : parts)
+        if (hay.find(p) != std::string::npos)
+            return true;
+    return false;
+}
+
 enum class ReactKind : uint8_t
 {
     None,
@@ -110,7 +120,10 @@ enum class ReactKind : uint8_t
 inline bool IsPauseCue(std::string const& norm)
 {
     return ContainsAnyWord(norm, { "wait", "hold", "stop", "regroup", "rg", "fall back", "back up", "get back", "move back",
-                                   "жди", "ждите", "подожди", "подождите", "стоп", "стой", "стойте", "назад" });
+                                   "жди", "ждите", "подожди", "подождите", "стоп", "стой", "стойте", "назад",
+                                   "warte", "wartet", "wart mal", "halt stopp", "stopp", "moment mal", "einen moment",
+                                   "attends", "attendez", "pause", "espera", "esperad", "esperen", "pera", "calma", "aguarda" })
+        || ContainsAnyPart(norm, { "잠깐", "기다려", "멈춰", "等等", "等一下", "稍等", "别开", "別開" });
 }
 
 inline size_t Words(std::string const& norm)
@@ -126,10 +139,15 @@ inline size_t Words(std::string const& norm)
 
 // "go" as an order: "go", "ok go", "lets go", "go go", "go next", "we go", a line that starts with "go". Not "i have to go" /
 // "gotta go" (the player is leaving) or "where do we go next" (a question): before, both cleared the hold and handed the lead
-// back to the dungeon autopilot. Russian "го" / "погнали" / "вперед" are orders wherever they stand.
+// back to the dungeon autopilot. Russian "го" / "погнали" / "вперед" are orders wherever they stand. German "los" / "weiter" /
+// "auf gehts" are orders in a short line, not in "was ist los" (what's going on).
 inline bool SaysGo(std::string const& norm)
 {
-    if (ContainsAnyWord(norm, { "го", "погнали", "вперед" }))
+    if (ContainsAnyWord(norm, { "го", "погнали", "вперед", "auf gehts", "auf geht's", "los gehts", "los geht's",
+                                "on y va", "allez", "vamos", "vámonos", "vamonos", "dale", "bora", "vamo", "ㄱㄱ" })
+        || ContainsAnyPart(norm, { "가자", "고고", "冲冲", "衝衝", "走吧", "开吧", "開吧" }))
+        return true;
+    if (ContainsAnyWord(norm, { "los", "weiter" }) && !ContainsAnyWord(norm, { "ist los", "was los" }) && Words(norm) <= 3)
         return true;
     if (!ContainsWord(norm, "go"))
         return false;
@@ -143,7 +161,11 @@ inline bool IsBackCue(std::string const& norm)
 {
     return norm == "back" || norm == "im back" || norm == "i'm back" || norm == "i am back" || norm == "re" || norm == "back now"
         || norm == "back again" || norm == "ok back"
-        || norm == "я тут" || norm == "вернулся" || norm == "вернулась" || norm == "я вернулся" || norm == "я вернулась";
+        || norm == "я тут" || norm == "вернулся" || norm == "вернулась" || norm == "я вернулся" || norm == "я вернулась"
+        || norm == "wieder da" || norm == "bin wieder da" || norm == "bin zurück" || norm == "zurück" || norm == "da"
+        || norm == "de retour" || norm == "je suis de retour" || norm == "de vuelta" || norm == "ya volví" || norm == "volví"
+        || norm == "ya estoy" || norm == "voltei" || norm == "cheguei" || norm == "돌아왔어" || norm == "왔어요" || norm == "왔음"
+        || norm == "回来了" || norm == "回來了" || norm == "我回来了" || norm == "我回來了";
 }
 
 // Drink cue — healer or caster announces a mana break. Triggers a
@@ -154,14 +176,18 @@ inline bool IsBackCue(std::string const& norm)
 inline bool IsDrinkCue(std::string const& norm)
 {
     return ContainsAnyWord(norm, { "drink", "drinking", "mb", "oom",
-                                   "пью", "попью", "маны" });
+                                   "пью", "попью", "маны",
+                                   "trinke", "trinken", "kein mana", "wenig mana", "mana leer",
+                                   "je bois", "plus de mana", "bebiendo", "bebo", "sin maná", "sin mana", "bebendo", "sem mana" })
+        || ContainsAnyPart(norm, { "물 마", "물마시", "마나 없", "마나없", "喝水", "没蓝", "沒魔", "没魔" });
 }
 
 // "go" / "pull" / "pulling" — the inverse cue: clear any pause so a
 // previous "wait" doesn't keep the group frozen indefinitely.
 inline bool IsGoCue(std::string const& norm)
 {
-    return SaysGo(norm) || ContainsAnyWord(norm, { "pull", "pulling", "engage", "пул", "пулю", "пулим" });
+    return SaysGo(norm) || ContainsAnyWord(norm, { "pull", "pulling", "engage", "пул", "пулю", "пулим", "pulle", "pullen", "ich pulle" })
+        || ContainsAnyPart(norm, { "开怪", "開怪", "풀링" });
 }
 
 // "inc" / "incoming" — an alert: a short pause, not a hold.
@@ -180,7 +206,10 @@ inline ReactKind ClassifyMessage(std::string const& norm, std::string const& bot
     // DE/FR/ES/RU freely in /p chat.
     const bool has_thanks = ContainsAnyWord(norm, {
         "ty", "thx", "thanks", "thank", "tyvm", "danke", "merci", "gracias",
-        "спасибо", "спс", "пасиб", "пасибо", "спасиб", "благодарю", "сенкс" });
+        "спасибо", "спс", "пасиб", "пасибо", "спасиб", "благодарю", "сенкс",
+        "dankeschön", "danke schön", "dnk", "vielen dank",
+        "mrc", "merci beaucoup", "muchas gracias", "obrigado", "obrigada", "obg", "vlw", "valeu", "ㄳ", "ㄱㅅ", "3q" })
+        || ContainsAnyPart(norm, { "고마", "감사", "땡큐", "谢谢", "謝謝", "谢了", "謝啦", "感谢", "感謝", "感恩", "多谢", "多謝" });
     // "Ding!" / "Ding 47" — bots and players announce a level-up
     // this way. Treat it as a Grats trigger so the rest of the group
     // congratulates on the ding. "Hark!" prefix from Roleplay-verbose
@@ -189,10 +218,16 @@ inline ReactKind ClassifyMessage(std::string const& norm, std::string const& bot
     // says "ап" ("ап 20") for the same thing.
     const bool has_grats = ContainsAnyWord(norm, {
         "gz", "grats", "gratz", "congrats", "congratulations", "ding", "hark",
-        "грац", "гц", "поздравляю", "поздравляем", "ап", "динь" });
+        "грац", "гц", "поздравляю", "поздравляем", "ап", "динь",
+        "glückwunsch", "glückwünsche", "gratuliere", "gw",
+        "félicitations", "felicitations", "bravo", "felicidades", "enhorabuena", "parabéns", "parabens", "ㅊㅋ" })
+        || ContainsAnyPart(norm, { "축하", "恭喜", "叮" });
     const bool has_laugh = ContainsAnyWord(norm, {
         "lol", "haha", "lmao", "xd", "rofl",
-        "лол", "хаха", "хахаха", "ахах", "ахаха", "ахахах", "хд", "ржу", "ору" });
+        "лол", "хаха", "хахаха", "ахах", "ахаха", "ахахах", "хд", "ржу", "ору",
+        "hehe", "hihi", "lach",
+        "mdr", "ptdr", "jaja", "jajaja", "jeje", "kkk", "kkkk", "kkkkk", "rsrs", "233" })
+        || ContainsAnyPart(norm, { "ㅋㅋ", "ㅎㅎ", "哈哈", "笑死" });
     // "gg" / "wp" / "good game" — universal after-kill or end-of-BG line.
     // Folded into Grats reply pool ("gz!"/"nice"/"well done") since the
     // sentiment is the same (acknowledging a finish).
@@ -206,20 +241,26 @@ inline ReactKind ClassifyMessage(std::string const& norm, std::string const& bot
     const bool has_ack =
         IsPauseCue(norm) || IsGoCue(norm) || IsIncCue(norm) || IsBackCue(norm) ||
         ContainsAnyWord(norm, { "afk", "brb", "афк" });
-    const bool has_ready = ContainsAnyWord(norm, { "ready", "rdy", "гтв", "готов", "готова", "готовы" });
+    const bool has_ready = ContainsAnyWord(norm, { "ready", "rdy", "гтв", "готов", "готова", "готовы", "bereit", "startklar",
+        "prêt", "pret", "prête", "listo", "lista", "listos", "pronto", "pronta" })
+        || ContainsAnyPart(norm, { "준비됐", "준비 됐", "준비완료", "准备好", "準備好" });
     // Greeting tokens — the kind of thing said when a player joins
     // /p or just opens the conversation. EU mix again (German/French/
     // Spanish/Russian hello variants). "yo" / "hey" / "hi" / "sup" are also
     // common in younger-skewed groups.
     const bool has_greeting = ContainsAnyWord(norm, {
         "hi", "hello", "hey", "yo", "sup", "hallo", "bonjour", "hola", "moin",
-        "привет", "прив", "приветик", "хай", "ку", "здарова", "здравствуйте", "салют", "хеллоу" });
+        "привет", "прив", "приветик", "хай", "ку", "здарова", "здравствуйте", "салют", "хеллоу",
+        "servus", "tach", "moinsen", "huhu", "grüß dich", "hallöchen",
+        "salut", "coucou", "buenas", "oi", "olá", "ola", "eae", "ㅎㅇ" })
+        || ContainsAnyPart(norm, { "안녕", "하이", "你好", "嗨", "哈喽", "哈囉", "安安" });
     // Location query — "where are you" / "wo bist du" / "где ты".
     // Triggers a zone-aware reply ("im in {zone}") instead of the generic
     // "?" direct-address response, on the whisper and the party path. It is
     // only classified as a LocationQuery when the bot is addressed (a bare
     // party "where do we go next?" must not trip a zone dump from every bot).
-    const bool has_location_query = ContainsAnyWord(norm, { "where", "wherer", "wo", "где" });
+    const bool has_location_query = ContainsAnyWord(norm, { "where", "wherer", "wo", "где", "où", "ou es tu", "dónde", "donde", "onde" })
+        || ContainsAnyPart(norm, { "어디", "在哪" });
 
     // When a social keyword AND the bot's name are both present, the social
     // keyword wins ("gz Aron" → Aron replies "ty!", not "yes?"). When only

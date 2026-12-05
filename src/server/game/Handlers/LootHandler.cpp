@@ -35,6 +35,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 #include "SpellMgr.h"
 #include "World.h"
 
@@ -77,6 +78,7 @@ private:
 void WorldSession::HandleAutostoreLootItemOpcode(WorldPackets::Loot::LootItem& packet)
 {
     Player* player = GetPlayer();
+    player->PruneDeadLootViews();
     AELootResult aeResult;
     AELootResult* aeResultPtr = player->GetAELootView().size() > 1 ? &aeResult : nullptr;
 
@@ -142,6 +144,7 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPackets::Loot::LootItem& p
 void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet*/)
 {
     Player* player = GetPlayer();
+    player->PruneDeadLootViews();
     std::vector<Loot*> forceLootRelease;
     for (std::pair<ObjectGuid const, Loot*> const& lootView : player->GetAELootView())
     {
@@ -173,6 +176,7 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
 
                 (*i)->ModifyMoney(goldPerPlayer + goldMod);
                 (*i)->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, goldPerPlayer);
+                sScriptMgr->OnPlayerLootMoney(*i, goldPerPlayer + goldMod);
 
                 WorldPackets::Loot::LootMoneyNotify packet;
                 packet.Money = goldPerPlayer;
@@ -187,6 +191,7 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
 
             player->ModifyMoney(loot->gold + goldMod);
             player->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, loot->gold);
+            sScriptMgr->OnPlayerLootMoney(player, loot->gold + goldMod);
 
             WorldPackets::Loot::LootMoneyNotify packet;
             packet.Money = loot->gold;
@@ -405,9 +410,20 @@ void WorldSession::DoLootRelease(Loot* loot)
 
 void WorldSession::DoLootReleaseAll()
 {
-    std::unordered_map<ObjectGuid, Loot*> lootView = _player->GetAELootView();
-    for (auto const& [lootGuid, loot] : lootView)
-        DoLootRelease(loot);
+    // Releasing one loot can free another the player also has open (a chest or vein that resets, an item destroyed with its
+    // loot). That loot's destructor takes it out of the view, but a copy of the view still held its pointer, and releasing it
+    // next erased from freed memory (live worldserver segfaults in set<ObjectGuid>::equal_range under DoLootRelease, 11-25/26).
+    // Walk the loot guids and look each one up again in the live view, so a loot freed on the way is skipped.
+    _player->PruneDeadLootViews();
+
+    std::vector<ObjectGuid> lootGuids;
+    lootGuids.reserve(_player->GetAELootView().size());
+    for (auto const& [lootGuid, loot] : _player->GetAELootView())
+        lootGuids.push_back(lootGuid);
+
+    for (ObjectGuid const& lootGuid : lootGuids)
+        if (Loot* loot = Trinity::Containers::MapGetValuePtr(_player->GetAELootView(), lootGuid); Loot::IsLive(loot, lootGuid))
+            DoLootRelease(loot);
 }
 
 void WorldSession::HandleLootMasterGiveOpcode(WorldPackets::Loot::MasterLootItem& masterLootItem)
@@ -430,6 +446,7 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPackets::Loot::MasterLootItem
 
     TC_LOG_DEBUG("network", "WorldSession::HandleLootMasterGiveOpcode (CMSG_LOOT_MASTER_GIVE, 0x02A3) Target = [{}].", target->GetName());
 
+    _player->PruneDeadLootViews();
     for (WorldPackets::Loot::LootRequest const& req : masterLootItem.Loot)
     {
         Loot* loot = Trinity::Containers::MapGetValuePtr(_player->GetAELootView(), req.Object);
@@ -459,7 +476,10 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPackets::Loot::MasterLootItem
         }
 
         LootItem& item = loot->items[req.LootListID];
-        if (item.type != LootItemType::Item)
+        // An item that was already given (a second give for the same slot, sent before the first one's removal reached the client):
+        // giving it again made nothing for its count of 0 but still ran its looted spell and counted it off the corpse once more, so
+        // the corpse never read as looted.
+        if (item.is_looted || item.type != LootItemType::Item)
         {
             _player->SendLootError(req.Object, loot->GetOwnerGUID(), LOOT_ERROR_MASTER_OTHER);
             return;

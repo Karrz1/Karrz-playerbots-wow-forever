@@ -25,6 +25,12 @@ std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_w
 // and an unknown one stays silent, so "Lentha nice heals" does nothing.
 std::optional<std::string> AddressedGroupOrder(std::string_view msg, std::function<bool(std::string_view)> const& is_group_bot);
 
+// The order an everyday line stands for, in any of the ten client languages: "wait here" / "wartet hier" / "esperen aquí" ->
+// "stay", "follow me" / "folgt mir" / "跟我来" -> "follow", "come here", "mount up", "get off your mount". The whole line
+// only (case, trailing ! . and blanks aside), so "folgt mir bitte zum Händler" stays chatter. Used by party chat
+// (ClassifyGroupOrder) and by whispers (BotCommandParser), which then run the order as if it had been typed.
+std::optional<std::string> EverydayOrder(std::string_view msg);
+
 // The same for an addon message: only the fixed prefix counts, the text is classified as party chat would be.
 std::optional<std::string> ClassifyAddonOrder(std::string_view prefix, std::string_view text, bool owner_words);
 

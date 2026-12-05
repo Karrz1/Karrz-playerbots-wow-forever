@@ -13,6 +13,7 @@
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotIntentEmitter.h"
 #include "Bot/States/MaintainHelpers.h"
+#include "Combat/Apl/ApClassicHeal.h"   // IsDirectHealSpell: idle:ooc_heal holds its cast
 
 namespace Playerbot {
 
@@ -135,6 +136,14 @@ bool OocHealFire(BotSnapshotView const& s, BotAI& ai,
                  BotIntentEmitter& emit, uint32)
 {
     if (s.is_in_damaging_liquid() || s.is_swimming()) return false;
+    // A top-up heal on its way holds the tick: MaintainOocHeal stands aside while the bot casts, so a lower rule (a tank's lead
+    // or spacing walk) took the tick and moved it, and the move broke the cast. pal463 af120: a Protection paladin started Flash of
+    // Light 19750 five times on the hurt player and none landed. Healers did not show it: their lower rules stand still out of combat.
+    if (s.is_casting() && !s.in_combat() && Combat::ClassicHeal::IsDirectHealSpell(s.current_cast_spell_id()))
+    {
+        ai.set_last_rule_fired("idle:ooc_heal_cast");
+        return true;
+    }
     if (!MaintainOocHeal(s, g, emit, ai.effective_role(s))) return false;
     ai.set_last_rule_fired("idle:ooc_heal");
     return true;

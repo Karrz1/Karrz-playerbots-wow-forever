@@ -16,6 +16,7 @@
  */
 
 #include "AuctionHouseMgr.h"
+#include <limits>
 #include "AccountMgr.h"
 #include "AuctionHouseBot.h"
 #include "AuctionHousePackets.h"
@@ -441,18 +442,29 @@ Item* AuctionHouseMgr::GetAItem(ObjectGuid itemGuid)
     return Trinity::Containers::MapGetValuePtr(_itemsByGuid, itemGuid);
 }
 
+// Rate.Auction.Deposit (worldserver.conf, 1 = normal, 0 = no deposit) was read but never used, so changing it did nothing.
+static uint64 ApplyAuctionDepositRate(uint64 deposit)
+{
+    float rate = sWorld->getRate(RATE_AUCTION_DEPOSIT);
+    if (rate == 1.0f)
+        return deposit;
+    return uint64(std::max(0.0, std::floor(double(deposit) * rate)));
+}
+
 uint64 AuctionHouseMgr::GetCommodityAuctionDeposit(ItemTemplate const* item, Minutes time, uint32 quantity, uint32 depositRate /*= 5*/)
 {
     uint32 sellPrice = item->GetSellPrice();
     // Classic 1.60: deposit DepositRate% of the vendor price per 2 hours (AuctionHouse.db2: 5 at the faction houses, 25 at the
     // neutral goblin house, like vanilla), at least 1 copper, no silver rounding
-    return uint64(std::max(1.0, std::floor(depositRate / 100.0 * quantity * sellPrice))) * (time.count() / (MIN_AUCTION_TIME / MINUTE));
+    uint64 deposit = uint64(std::max(1.0, std::floor(depositRate / 100.0 * quantity * sellPrice))) * (time.count() / (MIN_AUCTION_TIME / MINUTE));
+    return ApplyAuctionDepositRate(deposit);
 }
 
 uint64 AuctionHouseMgr::GetItemAuctionDeposit(Player const* player, Item const* item, Minutes time, uint32 depositRate /*= 5*/)
 {
     uint32 sellPrice = item->GetSellPrice(player);
-    return uint64(std::max(1.0, std::floor(sellPrice * (depositRate / 100.0)))) * (time.count() / (MIN_AUCTION_TIME / MINUTE));
+    uint64 deposit = uint64(std::max(1.0, std::floor(sellPrice * (depositRate / 100.0)))) * (time.count() / (MIN_AUCTION_TIME / MINUTE));
+    return ApplyAuctionDepositRate(deposit);
 }
 
 std::string AuctionHouseMgr::BuildItemAuctionMailSubject(AuctionMailType type, AuctionPosting const* auction)
@@ -856,9 +868,23 @@ AuctionPosting* AuctionHouseObject::GetAuction(uint32 auctionId)
 std::vector<uint32> AuctionHouseObject::GetOwnedAuctionIds(ObjectGuid owner) const
 {
     std::vector<uint32> result;
-    for (auto const& entry : Trinity::Containers::MapEqualRange(_playerOwnedAuctions, owner))
-        result.push_back(entry.second);
+    if (std::unordered_set<uint32> const* ids = Trinity::Containers::MapGetValuePtr(_playerOwnedAuctions, owner))
+        result.assign(ids->begin(), ids->end());
     return result;
+}
+
+namespace
+{
+void EraseAuctionId(std::unordered_map<ObjectGuid, std::unordered_set<uint32>>& auctionsByPlayer, ObjectGuid player, uint32 auctionId)
+{
+    auto itr = auctionsByPlayer.find(player);
+    if (itr == auctionsByPlayer.end())
+        return;
+
+    itr->second.erase(auctionId);
+    if (itr->second.empty())
+        auctionsByPlayer.erase(itr);
+}
 }
 
 void AuctionHouseObject::AddAuction(CharacterDatabaseTransaction trans, AuctionPosting auction)
@@ -989,9 +1015,9 @@ void AuctionHouseObject::AddAuction(CharacterDatabaseTransaction trans, AuctionP
         sAuctionMgr->AddAItem(item);
 
     auction.Bucket = bucket;
-    _playerOwnedAuctions.emplace(auction.Owner, auction.Id);
+    _playerOwnedAuctions[auction.Owner].insert(auction.Id);
     for (ObjectGuid bidder : auction.BidderHistory)
-        _playerBidderAuctions.emplace(bidder, auction.Id);
+        _playerBidderAuctions[bidder].insert(auction.Id);
 
     AuctionPosting* addedAuction = &(_itemsByAuctionId[auction.Id] = std::move(auction));
 
@@ -1076,9 +1102,9 @@ std::map<uint32, AuctionPosting>::node_type AuctionHouseObject::RemoveAuction(Ch
 
     sScriptMgr->OnAuctionRemove(this, auction);
 
-    Trinity::Containers::MultimapErasePair(_playerOwnedAuctions, auction->Owner, auction->Id);
+    EraseAuctionId(_playerOwnedAuctions, auction->Owner, auction->Id);
     for (ObjectGuid bidder : auction->BidderHistory)
-        Trinity::Containers::MultimapErasePair(_playerBidderAuctions, bidder, auction->Id);
+        EraseAuctionId(_playerBidderAuctions, bidder, auction->Id);
 
     if (auctionItr)
         return _itemsByAuctionId.extract((*auctionItr)++);
@@ -1163,20 +1189,24 @@ void AuctionHouseObject::BuildListBuckets(WorldPackets::AuctionHouse::AuctionLis
         boost::from_block_range(knownPetBits.begin(), knownPetBits.end(), knownPetSpecies);
     }
 
-    AuctionsResultBuilder<AuctionsBucketData> builder(offset, player->GetSession()->GetSessionDbcLocale(), sorts, AuctionHouseResultLimits::Browse);
+    LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
+    AuctionsResultBuilder<AuctionsBucketData> builder(offset, locale, sorts, AuctionHouseResultLimits::Browse);
 
+    // FullName is kept lower case with the locale's accents folded (wstrCaseAccentInsensitiveParse); the searched text is folded the
+    // same way, so "Льняная ткань" from a shift-click finds "льняная ткань" (fbsionika, ruRU, 2026-11-01).
+    std::wstring const searched = wstrCaseAccentInsensitiveParse(name, locale);
     for (std::pair<AuctionsBucketKey const, AuctionsBucketData> const& bucket : _buckets)
     {
         AuctionsBucketData const* bucketData = &bucket.second;
-        if (!name.empty())
+        if (!searched.empty())
         {
             if (filters.HasFlag(AuctionHouseFilterMask::ExactMatch))
             {
-                if (bucketData->FullName[player->GetSession()->GetSessionDbcLocale()] != name)
+                if (bucketData->FullName[locale] != searched)
                     continue;
             }
             else
-                if (bucketData->FullName[player->GetSession()->GetSessionDbcLocale()].find(name) == std::wstring::npos)
+                if (bucketData->FullName[locale].find(searched) == std::wstring::npos)
                     continue;
         }
 
@@ -1268,8 +1298,16 @@ void AuctionHouseObject::BuildListBuckets(WorldPackets::AuctionHouse::AuctionLis
             if (bucketData->RequiredLevel && player->GetLevel() < bucketData->RequiredLevel)
                 continue;
 
-            if (player->CanUseItem(sObjectMgr->GetItemTemplate(bucket.first.ItemId), true) != EQUIP_ERR_OK)
+            ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(bucket.first.ItemId);
+            if (player->CanUseItem(itemTemplate, true) != EQUIP_ERR_OK)
                 continue;
+
+            // Classic 1.60: CanUseItem(ItemTemplate const*) leaves out the weapon and armor proficiency that equipping checks
+            // (CanUseItem(Item*)), so "usable only" listed staves to a paladin (Discord bug-report 2026-11-20, Sagiroth)
+            if (itemTemplate && (itemTemplate->GetClass() == ITEM_CLASS_WEAPON || itemTemplate->GetClass() == ITEM_CLASS_ARMOR))
+                if (uint32 proficiency = itemTemplate->GetSkill())
+                    if (!player->GetSkillValue(proficiency))
+                        continue;
 
             // cannot learn caged pets whose level exceeds highest level of currently owned pet
             if (bucketData->MinBattlePetLevel && bucketData->MinBattlePetLevel > maxKnownPetLevel)
@@ -1333,9 +1371,10 @@ void AuctionHouseObject::BuildListBiddedItems(WorldPackets::AuctionHouse::Auctio
 {
     // always full list
     std::vector<AuctionPosting const*> auctions;
-    for (auto const& auctionId : Trinity::Containers::MapEqualRange(_playerBidderAuctions, player->GetGUID()))
-        if (AuctionPosting const* auction = Trinity::Containers::MapGetValuePtr(_itemsByAuctionId, auctionId.second))
-            auctions.push_back(auction);
+    if (std::unordered_set<uint32> const* ids = Trinity::Containers::MapGetValuePtr(_playerBidderAuctions, player->GetGUID()))
+        for (uint32 auctionId : *ids)
+            if (AuctionPosting const* auction = Trinity::Containers::MapGetValuePtr(_itemsByAuctionId, auctionId))
+                auctions.push_back(auction);
 
     AuctionPosting::Sorter sorter(player->GetSession()->GetSessionDbcLocale(), sorts);
     std::ranges::sort(auctions, std::cref(sorter));
@@ -1411,9 +1450,10 @@ void AuctionHouseObject::BuildListOwnedItems(WorldPackets::AuctionHouse::Auction
 {
     // always full list
     std::vector<AuctionPosting const*> auctions;
-    for (auto const& auctionId : Trinity::Containers::MapEqualRange(_playerOwnedAuctions, player->GetGUID()))
-        if (AuctionPosting const* auction = Trinity::Containers::MapGetValuePtr(_itemsByAuctionId, auctionId.second))
-            auctions.push_back(auction);
+    if (std::unordered_set<uint32> const* ids = Trinity::Containers::MapGetValuePtr(_playerOwnedAuctions, player->GetGUID()))
+        for (uint32 auctionId : *ids)
+            if (AuctionPosting const* auction = Trinity::Containers::MapGetValuePtr(_itemsByAuctionId, auctionId))
+                auctions.push_back(auction);
 
     AuctionPosting::Sorter sorter(player->GetSession()->GetSessionDbcLocale(), sorts);
     std::ranges::sort(auctions, std::cref(sorter));
@@ -1435,10 +1475,26 @@ void AuctionHouseObject::BuildReplicate(WorldPackets::AuctionHouse::AuctionRepli
     auto throttleItr = _replicateThrottleMap.find(player->GetGUID());
     if (throttleItr != _replicateThrottleMap.end())
     {
-        if (throttleItr->second.Global != global || throttleItr->second.Cursor != cursor || throttleItr->second.Tombstone != tombstone)
+        bool const sameScan = throttleItr->second.Global == global && throttleItr->second.Cursor == cursor && throttleItr->second.Tombstone == tombstone;
+        // Classic 1.60: a full scan from the start (all change numbers 0, as add-ons like Auctionator ask) may start again once
+        // the cooldown of the last one is over. A scan that asks for everything at once (count 0) may never send the follow-up
+        // request that marks it finished, so "restart an unfinished scan at once" let every new request rebuild the whole
+        // auction list, item data included, with no cooldown at all; with the auction house bot's thousands of listings that
+        // can slow the auction house down for everyone. The cooldown now holds for every new scan.
+        bool const freshScan = !global && !cursor && !tombstone;
+        if (!sameScan && !freshScan)
             return;
 
-        if (!throttleItr->second.IsReplicationInProgress() && throttleItr->second.NextAllowedReplication > curTime)
+        if (freshScan && !sameScan)
+        {
+            if (throttleItr->second.NextAllowedReplication > curTime)
+                return;
+
+            throttleItr->second = PlayerReplicateThrottleData{};
+            throttleItr->second.NextAllowedReplication = curTime + Seconds(sWorld->getIntConfig(CONFIG_AUCTION_REPLICATE_DELAY));
+            throttleItr->second.Global = sAuctionMgr->GenerateReplicationId();
+        }
+        else if (!throttleItr->second.IsReplicationInProgress() && throttleItr->second.NextAllowedReplication > curTime)
             return;
     }
     else
@@ -1448,8 +1504,12 @@ void AuctionHouseObject::BuildReplicate(WorldPackets::AuctionHouse::AuctionRepli
         throttleItr->second.Global = sAuctionMgr->GenerateReplicationId();
     }
 
-    if (_itemsByAuctionId.empty() || !count)
+    if (_itemsByAuctionId.empty())
         return;
+
+    // Classic 1.60: a count of 0 asks for everything at once (the answer was empty before).
+    if (!count)
+        count = std::numeric_limits<uint32>::max();
 
     auto itr = _itemsByAuctionId.upper_bound(cursor);
     for (; itr != _itemsByAuctionId.end(); ++itr)
@@ -1457,7 +1517,9 @@ void AuctionHouseObject::BuildReplicate(WorldPackets::AuctionHouse::AuctionRepli
         AuctionPosting const& auction = itr->second;
 
         WorldPackets::AuctionHouse::AuctionItem& auctionItem = replicateResponse.Items.emplace_back();
-        auction.BuildAuctionItem(&auctionItem, false, true, true, auction.Bidder.IsEmpty());
+        // Classic 1.60 has no separate commodity scan, so stackable goods (cloth, herbs, potions: most of what the auction
+        // house bot sells) carry their item too; without it a scanning add-on could not tell what they were.
+        auction.BuildAuctionItem(&auctionItem, true, true, true, auction.Bidder.IsEmpty());
         if (!--count)
             break;
     }
@@ -1625,6 +1687,7 @@ bool AuctionHouseObject::BuyCommodity(CharacterDatabaseTransaction trans, Player
         else if (*uniqueSeller != auction->Owner)
             uniqueSeller = ObjectGuid::Empty;
 
+        uint32 const countBeforePurchase = auction->GetTotalItemCount();
         uint32 boughtFromAuction = 0;
         std::size_t removedItems = 0;
         for (Item* auctionItem : auction->Items)
@@ -1659,6 +1722,15 @@ bool AuctionHouseObject::BuyCommodity(CharacterDatabaseTransaction trans, Player
             boughtFromAuction += auctionItem->GetCount();
             remainingQuantity -= auctionItem->GetCount();
             ++removedItems;
+
+            // A purchase that ends exactly on a stack's end is complete: going on split the next stack for 0 items, which cannot be made,
+            // so buying for example 20 Linen Cloth out of stacks of 20 failed ("Item is no longer available"; Discord 2026-11-20) while
+            // buying everything worked. The price check above stops at the same stack.
+            if (!remainingQuantity)
+            {
+                auctionItr = bucketItr->second.Auctions.end();
+                break;
+            }
         }
 
         removedItemsFromAuction.push_back(removedItems);
@@ -1677,8 +1749,20 @@ bool AuctionHouseObject::BuyCommodity(CharacterDatabaseTransaction trans, Player
         }
 
         uint64 auctionHouseCut = CalculateAuctionHouseCut(auction->BuyoutOrUnitPrice * boughtFromAuction);
-        uint64 depositPart = AuctionHouseMgr::GetCommodityAuctionDeposit(items[0].Items[0]->GetTemplate(), std::chrono::duration_cast<Minutes>(auction->EndTime - auction->StartTime),
-            boughtFromAuction, _auctionHouse->DepositRate);
+        // The deposit given back is the bought items' share of what is left of the listing's deposit. Working it out again from the
+        // vendor price gave back at least 1 copper per purchase and used the listed time with Rate.Auction.Time applied, so many small
+        // purchases gave back more than was paid. The listing also kept its whole deposit, so buying the rest of it by its auction id
+        // (the whole-listing buyout) gave the whole deposit back a second time.
+        uint64 const depositPart = boughtFromAuction >= countBeforePurchase ? auction->Deposit
+            : auction->Deposit * boughtFromAuction / countBeforePurchase;
+        auction->Deposit -= depositPart;
+        if (boughtFromAuction < countBeforePurchase)
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_AUCTION_DEPOSIT);
+            stmt->setUInt64(0, auction->Deposit);
+            stmt->setUInt32(1, auction->Id);
+            trans->Append(stmt);
+        }
         uint64 profit = auction->BuyoutOrUnitPrice * boughtFromAuction + depositPart - auctionHouseCut;
 
         if (Player* owner = ObjectAccessor::FindConnectedPlayer(auction->Owner))
@@ -1801,9 +1885,6 @@ void AuctionHouseObject::SendAuctionWon(AuctionPosting const* auction, Player* b
     // receiver exist
     if ((bidder || bidderAccId) && !sAuctionBotConfig->IsBotChar(auction->Bidder))
     {
-        MailDraft mail(AuctionHouseMgr::BuildItemAuctionMailSubject(AuctionMailType::Won, auction),
-            AuctionHouseMgr::BuildAuctionWonMailBody(auction->Owner, auction->BidAmount, auction->BuyoutOrUnitPrice));
-
         // set owner to bidder (to prevent delete item with sender char deleting)
         // owner in `data` will set at mail receive and item extracting
         for (Item* item : auction->Items)
@@ -1812,8 +1893,6 @@ void AuctionHouseObject::SendAuctionWon(AuctionPosting const* auction, Player* b
             stmt->setUInt64(0, auction->Bidder.GetCounter());
             stmt->setUInt64(1, item->GetGUID().GetCounter());
             trans->Append(stmt);
-
-            mail.AddItem(item);
         }
 
         if (bidder)
@@ -1826,7 +1905,20 @@ void AuctionHouseObject::SendAuctionWon(AuctionPosting const* auction, Player* b
             bidder->UpdateCriteria(CriteriaType::AuctionsWon, 1);
         }
 
-        mail.SendMailTo(trans, MailReceiver(bidder, auction->Bidder), this, MAIL_CHECK_MASK_COPIED | MAIL_CHECK_MASK_AUCTION_WON | MAIL_CHECK_MASK_AUCTION);
+        // A mail holds at most MAX_MAIL_ITEMS items. A stackable listing posted from more stacks than that and bought whole by its
+        // auction id put them all in one mail, past the client's limit. Send them in several mails, as an expired or cancelled
+        // listing does.
+        auto itemItr = auction->Items.begin();
+        while (itemItr != auction->Items.end())
+        {
+            MailDraft mail(AuctionHouseMgr::BuildItemAuctionMailSubject(AuctionMailType::Won, auction),
+                AuctionHouseMgr::BuildAuctionWonMailBody(auction->Owner, auction->BidAmount, auction->BuyoutOrUnitPrice));
+
+            for (std::size_t i = 0; i < MAX_MAIL_ITEMS && itemItr != auction->Items.end(); ++i, ++itemItr)
+                mail.AddItem(*itemItr);
+
+            mail.SendMailTo(trans, MailReceiver(bidder, auction->Bidder), this, MAIL_CHECK_MASK_COPIED | MAIL_CHECK_MASK_AUCTION_WON | MAIL_CHECK_MASK_AUCTION);
+        }
     }
     else
     {

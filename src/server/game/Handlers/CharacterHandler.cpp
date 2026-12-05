@@ -358,6 +358,15 @@ bool LoginQueryHolder::Initialize()
     stmt->setUInt64(0, lowGuid);
     res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_BANK_TAB_SETTINGS, stmt);
 
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER_DAY_CYCLE);
+    stmt->setUInt64(0, lowGuid);
+    res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_DAY_CYCLE, stmt);
+
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_ACCOUNT_CHARACTER_ACHIEVEMENTS);
+    stmt->setUInt32(0, GetAccountId());
+    stmt->setUInt32(1, GetAccountId());
+    res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_ACCOUNT_LEGACY_ACHIEVEMENTS, stmt);
+
     return res;
 }
 
@@ -443,6 +452,17 @@ void WorldSession::HandleCharEnum(CharacterDatabaseQueryHolder const& holder)
 
             if (!charEnum.IsDeletedCharacters)
             {
+                // a choice the character's other choices rule out (Feather Color with Feathers: None) is set to the allowed one and saved,
+                // so it does not cost the character a forced recustomize
+                if (NormalizeDependentChoices(Races(charInfo.RaceID), Classes(charInfo.ClassID), charInfo.Customizations))
+                {
+                    TC_LOG_INFO("entities.player.loading", "Player {} had customization choices its other choices rule out, set to the allowed ones",
+                        charInfo.Guid.ToString());
+                    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+                    Player::SaveCustomizations(trans, charInfo.Guid.GetCounter(), MakeChrCustomizationChoiceRange(charInfo.Customizations));
+                    CharacterDatabase.CommitTransaction(trans);
+                }
+
                 if (!ValidateAppearance(Races(charInfo.RaceID), Classes(charInfo.ClassID), Gender(charInfo.SexID), MakeChrCustomizationChoiceRange(charInfo.Customizations)))
                 {
                     TC_LOG_ERROR("entities.player.loading", "Player {} has wrong Appearance values (Hair/Skin/Color), forcing recustomize", charInfo.Guid.ToString());
@@ -762,11 +782,87 @@ bool WorldSession::MeetsChrCustomizationReq(ChrCustomizationReqEntry const* req,
     return true;
 }
 
+// Some choices are allowed only next to a choice of another option: a Skyborne's Feather Color needs Feathers, and with Feathers: None
+// the only Feather Color is a blank one (79307 male, 79306 female); a tattoo color needs its tattoo, earrings need long ears. The
+// client hides such an option once the other choice rules it out, but still sends the choice it held before (character create, race and
+// faction change, customize, barber), and characters made before that data was added keep theirs. The appearance check refused all of
+// them ("choice requirement not met"), so a Skyborne could only be made with feathers and one without could not log in. Such a choice
+// is set to the one of the same option that the other choices allow, the blank choice paired with them first, which is what the
+// client shows. A choice the race, class or anything else rules out is left for the appearance check to refuse.
+uint32 WorldSession::NormalizeDependentChoices(Races race, Classes playerClass, UF::ChrCustomizationChoice* customizations, std::size_t count) const
+{
+    Trinity::IteratorPair<UF::ChrCustomizationChoice const*> const selected(customizations, customizations + count);
+    auto meetsReq = [&](uint32 reqId, bool checkDependentChoices)
+    {
+        ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry(reqId);
+        return !req || MeetsChrCustomizationReq(req, race, playerClass, checkDependentChoices, selected);
+    };
+
+    uint32 changed = 0;
+    // a changed choice can be what another choice depends on, so go again until nothing changes (one pass per choice at most)
+    for (std::size_t pass = 0; pass <= count; ++pass)
+    {
+        bool changedThisPass = false;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            UF::ChrCustomizationChoice& playerChoice = customizations[i];
+            std::vector<ChrCustomizationChoiceEntry const*> const* choicesForOption = sDB2Manager.GetCustomiztionChoices(playerChoice.ChrCustomizationOptionID);
+            if (!choicesForOption)
+                continue;
+
+            auto choiceItr = std::ranges::find(*choicesForOption, playerChoice.ChrCustomizationChoiceID, &ChrCustomizationChoiceEntry::ID);
+            if (choiceItr == choicesForOption->end())
+                continue;
+
+            ChrCustomizationChoiceEntry const* choice = *choiceItr;
+            if (meetsReq(choice->ChrCustomizationReqID, true) || !meetsReq(choice->ChrCustomizationReqID, false))
+                continue;
+
+            ChrCustomizationChoiceEntry const* replacement = nullptr;
+            for (ChrCustomizationChoiceEntry const* candidate : *choicesForOption)
+            {
+                if (candidate->ID == choice->ID || !meetsReq(candidate->ChrCustomizationReqID, true))
+                    continue;
+
+                bool const paired = sDB2Manager.GetRequiredCustomizationChoices(candidate->ChrCustomizationReqID) != nullptr;
+                if (!replacement || (paired && !sDB2Manager.GetRequiredCustomizationChoices(replacement->ChrCustomizationReqID)))
+                    replacement = candidate;
+                if (paired)
+                    break;
+            }
+
+            if (!replacement)
+                continue;
+
+            TC_LOG_DEBUG("entities.player", "WorldSession::NormalizeDependentChoices: account {} race {} option {}: choice {} is ruled out by the other "
+                "choices, set to {}", GetAccountId(), uint32(race), playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID,
+                replacement->ID);
+            playerChoice.ChrCustomizationChoiceID = replacement->ID;
+            changedThisPass = true;
+            ++changed;
+        }
+
+        if (!changedThisPass)
+            break;
+    }
+
+    return changed;
+}
+
 bool WorldSession::ValidateAppearance(Races race, Classes playerClass, Gender gender, Trinity::IteratorPair<UF::ChrCustomizationChoice const*> customizations)
 {
+    // Each refusal names its reason (debug, entities.player.cheat): a refused create only says "invalid appearance attributes",
+    // which cannot tell a client sending choices of another build from options missing in the server's DB2 (Skyborne, 2026-11-15).
+    auto refuse = [&](char const* reason, uint32 optionId, uint32 choiceId)
+    {
+        TC_LOG_DEBUG("entities.player.cheat", "WorldSession::ValidateAppearance: account {} race {} class {} gender {}: option {} choice {}: {}",
+            GetAccountId(), uint32(race), uint32(playerClass), uint32(gender), optionId, choiceId, reason);
+        return false;
+    };
+
     std::vector<ChrCustomizationOptionEntry const*> const* options = sDB2Manager.GetCustomiztionOptions(race, gender);
     if (!options)
-        return false;
+        return refuse("no customization options for the race and gender", 0, 0);
 
     uint32 previousOption = 0;
 
@@ -774,7 +870,7 @@ bool WorldSession::ValidateAppearance(Races race, Classes playerClass, Gender ge
     {
         // check uniqueness of options
         if (playerChoice.ChrCustomizationOptionID == previousOption)
-            return false;
+            return refuse("option sent twice", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
 
         previousOption = playerChoice.ChrCustomizationOptionID;
 
@@ -784,17 +880,21 @@ bool WorldSession::ValidateAppearance(Races race, Classes playerClass, Gender ge
             return option->ID == playerChoice.ChrCustomizationOptionID;
         });
 
-        // option not found for race/gender combination
-        if (customizationOptionDataItr == options->end())
-            return false;
+        // Classic 1.60: a druid form appearance (barber shop) belongs to the form's own model, not to the race model
+        ChrCustomizationOptionEntry const* customizationOption = customizationOptionDataItr != options->end() ? *customizationOptionDataItr
+            : sDB2Manager.GetShapeshiftFormOption(race, gender, playerChoice.ChrCustomizationOptionID);
 
-        if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry((*customizationOptionDataItr)->ChrCustomizationReqID))
+        // option not found for race/gender combination
+        if (!customizationOption)
+            return refuse("option not found for the race and gender", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
+
+        if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry(customizationOption->ChrCustomizationReqID))
             if (!MeetsChrCustomizationReq(req, race, playerClass, false, customizations))
-                return false;
+                return refuse("option requirement not met", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
 
         std::vector<ChrCustomizationChoiceEntry const*> const* choicesForOption = sDB2Manager.GetCustomiztionChoices(playerChoice.ChrCustomizationOptionID);
         if (!choicesForOption)
-            return false;
+            return refuse("option has no choices", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
 
         auto customizationChoiceDataItr = std::find_if(choicesForOption->begin(), choicesForOption->end(), [&](ChrCustomizationChoiceEntry const* choice)
         {
@@ -803,11 +903,11 @@ bool WorldSession::ValidateAppearance(Races race, Classes playerClass, Gender ge
 
         // choice not found for option
         if (customizationChoiceDataItr == choicesForOption->end())
-            return false;
+            return refuse("choice not found for the option", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
 
         if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry((*customizationChoiceDataItr)->ChrCustomizationReqID))
             if (!MeetsChrCustomizationReq(req, race, playerClass, true, customizations))
-                return false;
+                return refuse("choice requirement not met", playerChoice.ChrCustomizationOptionID, playerChoice.ChrCustomizationChoiceID);
     }
 
     return true;
@@ -857,6 +957,9 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
         SendCharCreate(CHAR_CREATE_FAILED);
         return;
     }
+
+    // the client sends the choice an option held before another choice hid it (Skyborne Feather Color with Feathers: None)
+    NormalizeDependentChoices(Races(charCreate.CreateInfo->Race), Classes(charCreate.CreateInfo->Class), charCreate.CreateInfo->Customizations);
 
     // prevent character creating Expansion race without Expansion account
     RaceUnlockRequirement const* raceExpansionRequirement = sObjectMgr->GetRaceUnlockRequirement(charCreate.CreateInfo->Race);
@@ -1171,9 +1274,10 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
                 surname.clear();
             if (!surname.empty())
             {
-                std::string escapedSurname = surname;
-                CharacterDatabase.EscapeString(escapedSurname);
-                characterTransaction->Append(Trinity::StringFormat("UPDATE characters SET surname = '{}' WHERE guid = {}", escapedSurname, newChar->GetGUID().GetCounter()).c_str());
+                CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
+                surnameStmt->setString(0, surname);
+                surnameStmt->setUInt64(1, newChar->GetGUID().GetCounter());
+                characterTransaction->Append(surnameStmt);
             }
 
             LoginDatabasePreparedStatement* stmt = LoginDatabase.GetPreparedStatement(LOGIN_REP_REALM_CHARACTERS);
@@ -1215,36 +1319,65 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
 
 void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& charDelete)
 {
+    // Classic 1.60: a loaded character got no answer, and the client waited on "Deleting character" for good. On this server that
+    // is the player's own alt still in the world as a bot (summoned into the party, the player gone back to the character list;
+    // Discord report 2026-10-28): the bot is logged out and the delete finishes once it has left the world (WorldSession::Update).
+    // Anyone else's loaded character, or a second delete while one waits, is refused with an answer.
+    if (Player* loaded = ObjectAccessor::FindConnectedPlayer(charDelete.Guid))
+    {
+        WorldSession* botSession = loaded->GetSession();
+        if (!_pendingCharDelete.IsEmpty() || !botSession || !botSession->IsBot() || botSession->GetAccountId() != GetAccountId())
+        {
+            sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, GetAccountId());
+            SendCharDelete(CHAR_DELETE_FAILED);
+            return;
+        }
+
+        TC_LOG_INFO("entities.player.character", "Account: {} deletes character {}, still in the world as a bot: logging it out first",
+            GetAccountId(), charDelete.Guid.ToString());
+        botSession->KickPlayer("WorldSession::HandleCharDeleteOpcode the character is being deleted");
+        _pendingCharDelete = charDelete.Guid;
+        _pendingCharDeleteTimer = 30 * IN_MILLISECONDS;
+        return;
+    }
+
+    DeleteCharacter(charDelete.Guid);
+}
+
+void WorldSession::DeleteCharacter(ObjectGuid guid)
+{
     // Initiating
     uint32 initAccountId = GetAccountId();
 
     // can't delete loaded character
-    if (ObjectAccessor::FindPlayer(charDelete.Guid))
+    if (ObjectAccessor::FindConnectedPlayer(guid))
     {
-        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
         return;
     }
 
     // is guild leader
-    if (sGuildMgr->GetGuildByLeader(charDelete.Guid))
+    if (sGuildMgr->GetGuildByLeader(guid))
     {
-        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
         SendCharDelete(CHAR_DELETE_FAILED_GUILD_LEADER);
         return;
     }
 
     // is arena team captain
-    if (sArenaTeamMgr->GetArenaTeamByCaptain(charDelete.Guid))
+    if (sArenaTeamMgr->GetArenaTeamByCaptain(guid))
     {
-        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
         SendCharDelete(CHAR_DELETE_FAILED_ARENA_CAPTAIN);
         return;
     }
 
-    CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(charDelete.Guid);
+    CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(guid);
     if (!characterInfo)
     {
-        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
         return;
     }
 
@@ -1255,25 +1388,26 @@ void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& c
     // prevent deleting other players' characters using cheating tools
     if (accountId != initAccountId)
     {
-        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
         return;
     }
 
-    TC_LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, charDelete.Guid.ToString(), level);
+    TC_LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, guid.ToString(), level);
 
     // To prevent hook failure, place hook before removing reference from DB
-    sScriptMgr->OnPlayerDelete(charDelete.Guid, initAccountId); // To prevent race conditioning, but as it also makes sense, we hand the accountId over for successful delete.
+    sScriptMgr->OnPlayerDelete(guid, initAccountId); // To prevent race conditioning, but as it also makes sense, we hand the accountId over for successful delete.
     // Shouldn't interfere with character deletion though
 
     if (sLog->ShouldLog("entities.player.dump", LOG_LEVEL_INFO)) // optimize GetPlayerDump call
     {
         std::string dump;
-        if (PlayerDumpWriter().GetDump(charDelete.Guid.GetCounter(), dump))
-            sLog->OutCharDump(dump, accountId, charDelete.Guid.GetCounter(), name);
+        if (PlayerDumpWriter().GetDump(guid.GetCounter(), dump))
+            sLog->OutCharDump(dump, accountId, guid.GetCounter(), name);
     }
 
-    sCalendarMgr->RemoveAllPlayerEventsAndInvites(charDelete.Guid);
-    Player::DeleteFromDB(charDelete.Guid, accountId);
+    sCalendarMgr->RemoveAllPlayerEventsAndInvites(guid);
+    Player::DeleteFromDB(guid, accountId);
 
     SendCharDelete(CHAR_DELETE_SUCCESS);
 }
@@ -1297,6 +1431,32 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPackets::Character::PlayerLogin&
         KickPlayer("WorldSession::HandlePlayerLoginOpcode Trying to login with a character of another account");
         return;
     }
+
+    // Classic 1.60: the character can still be in the world as this account's bot (the player's own alt summoned into the party,
+    // the player gone back to the character list; Discord report 2026-11-08). Loading it a second time put two players with the
+    // same guid in the world and the client closed with a fatal error. The bot is logged out first and the login goes on once it
+    // has left the world (WorldSession::Update), like a delete of that character (HandleCharDeleteOpcode).
+    if (Player* loaded = ObjectAccessor::FindConnectedPlayer(playerLogin.Guid))
+    {
+        WorldSession* botSession = loaded->GetSession();
+        if (!botSession || botSession == this || !botSession->IsBot() || botSession->GetAccountId() != GetAccountId())
+        {
+            TC_LOG_ERROR("network", "Account ({}) can't login with character ({}): it is already in the world.", GetAccountId(),
+                playerLogin.Guid.ToString());
+            AbortLogin(WorldPackets::Character::LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+
+        TC_LOG_INFO("entities.player.character", "Account: {} logs in to character {}, still in the world as a bot: logging it out first",
+            GetAccountId(), playerLogin.Guid.ToString());
+        botSession->KickPlayer("WorldSession::HandlePlayerLoginOpcode the player logs in to this character");
+        _pendingLoginAfterBot = true;
+        _pendingLoginAfterBotTimer = 30 * IN_MILLISECONDS;
+        return;
+    }
+
+    // Classic 1.60: the official realm sends the glue feature status again as the login starts (70959 login sniffs, 18 and 19 Nov 2026)
+    SendFeatureSystemStatusGlueScreen();
 
     SendConnectToInstance(WorldPackets::Auth::ConnectToSerial::WorldAttempt1);
 }
@@ -1392,6 +1552,11 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
 
     pCurrChar->SetVirtualPlayerRealm(GetVirtualRealmAddress());
 
+    // Classic 1.60: the in-world feature status (with the game rules) goes out before SMSG_LOGIN_VERIFY_WORLD, as on the official
+    // realm (70959 login sniffs, 18 and 19 Nov 2026). The client's micro menu reads the rules once, when the game UI loads; with the
+    // status sent after LOGIN_VERIFY_WORLD some players got the Housing and Adventure Guide buttons anyway (bot repo issue #18).
+    SendFeatureSystemStatus();
+
     SendAccountDataTimes(ObjectGuid::Empty, GLOBAL_CACHE_MASK);
     SendTutorialsData();
 
@@ -1408,8 +1573,6 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
     // load player specific part before send times
     LoadAccountData(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_ACCOUNT_DATA), PER_CHARACTER_CACHE_MASK);
     SendAccountDataTimes(playerGuid, ALL_ACCOUNT_DATA_CACHE_MASK);
-
-    SendFeatureSystemStatus();
 
     // MOTD: sent once the client's loading screen is gone (HandleLoadScreenOpcode); sent here, during the login, the client dropped it
     _motdPending = true;
@@ -1525,6 +1688,9 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
 
     // Classic 1.60: characters that were already level 25+ get the Legacy unlock on login
     pCurrChar->UpdateClassicLegacyUnlock();
+
+    // Classic 1.60: the honor rank that rank gear checks, from the PvP rank renown level (not saved, rebuilt on login)
+    pCurrChar->UpdateClassicPvPRank();
 
     // Classic 1.60: titles of the profession certifications bought on this account (300 skill shows them)
     pCurrChar->UpdateClassicProfessionTitles();
@@ -2075,9 +2241,10 @@ void WorldSession::HandleCharRenameCallBack(std::shared_ptr<WorldPackets::Charac
     // Classic 1.60: the rename dialog also sets the surname (up to 48 characters, like character creation)
     if (utf8length(renameInfo->NewSurname) > 48)
         renameInfo->NewSurname.clear();
-    std::string escapedSurname = renameInfo->NewSurname;
-    CharacterDatabase.EscapeString(escapedSurname);
-    trans->Append(Trinity::StringFormat("UPDATE characters SET surname = '{}' WHERE guid = {}", escapedSurname, lowGuid).c_str());
+    CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
+    surnameStmt->setString(0, renameInfo->NewSurname);
+    surnameStmt->setUInt64(1, lowGuid);
+    trans->Append(surnameStmt);
 
     CharacterDatabase.CommitTransaction(trans);
 
@@ -2092,6 +2259,23 @@ void WorldSession::HandleCharRenameCallBack(std::shared_ptr<WorldPackets::Charac
 
 void WorldSession::HandleSetPlayerDeclinedNames(WorldPackets::Character::SetPlayerDeclinedNames& packet)
 {
+    // Classic 1.60: the ruRU client waits for this answer before it finishes creating the character (it hung on "updating character"
+    // while the packet failed to read and got no answer). Declensions are optional: nothing is saved until the layout is known.
+    if (!packet.Parsed)
+    {
+        TC_LOG_INFO("entities.player.character", "SetPlayerDeclinedNames of {} not read, packet start: {}", packet.Player.ToString(), packet.RawHex);
+        SendSetPlayerDeclinedNamesResult(DECLINED_NAMES_RESULT_SUCCESS, packet.Player);
+        return;
+    }
+
+    // A realm without declined names (DeclinedNames = 0 and not a Russian RealmZone) never saves or shows them, so there is nothing
+    // to check: an error answer here left the ruRU client stuck in the declension dialog with no way to finish the character.
+    if (!sWorld->getBoolConfig(CONFIG_DECLINED_NAMES_USED))
+    {
+        SendSetPlayerDeclinedNamesResult(DECLINED_NAMES_RESULT_SUCCESS, packet.Player);
+        return;
+    }
+
     // not accept declined names for unsupported languages
     std::string name;
     if (!sCharacterCache->GetCharacterNameByGuid(packet.Player, name))
@@ -2167,6 +2351,7 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
             return;
     }
 
+    NormalizeDependentChoices(Races(_player->GetRace()), Classes(_player->GetClass()), packet.Customizations);
     if (!ValidateAppearance(Races(_player->GetRace()), Classes(_player->GetClass()), Gender(packet.NewSex), customizations))
         return;
 
@@ -2251,7 +2436,11 @@ void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<WorldPackets::Cha
     Gender plrGender = Gender(fields[3].GetUInt8());
     uint16 atLoginFlags = fields[4].GetUInt16();
 
-    if (!ValidateAppearance(plrRace, plrClass, plrGender, MakeChrCustomizationChoiceRange(customizeInfo->Customizations)))
+    NormalizeDependentChoices(plrRace, plrClass, customizeInfo->Customizations);
+
+    // the customize screen offers the other gender too: the new customizations belong to the gender picked there, not the saved one
+    if (!Player::IsValidGender(customizeInfo->SexID)
+        || !ValidateAppearance(plrRace, plrClass, Gender(customizeInfo->SexID), MakeChrCustomizationChoiceRange(customizeInfo->Customizations)))
     {
         SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
         return;
@@ -2313,6 +2502,15 @@ void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<WorldPackets::Cha
     /// Customize
     Player::SaveCustomizations(trans, lowGuid, MakeChrCustomizationChoiceRange(customizeInfo->Customizations));
 
+    // the gender goes with the customizations, as at a race change: the cache took the picked gender, the database kept the old one
+    if (plrGender != customizeInfo->SexID)
+    {
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_GENDER);
+        stmt->setUInt8(0, customizeInfo->SexID);
+        stmt->setUInt64(1, lowGuid);
+        trans->Append(stmt);
+    }
+
     /// Name Change and update atLogin flags
     {
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_NAME_AT_LOGIN);
@@ -2330,9 +2528,10 @@ void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<WorldPackets::Cha
         // Classic 1.60: the surname is edited in the same screen (up to 48 characters, like character creation)
         if (utf8length(customizeInfo->CharSurname) > 48)
             customizeInfo->CharSurname.clear();
-        std::string escapedSurname = customizeInfo->CharSurname;
-        CharacterDatabase.EscapeString(escapedSurname);
-        trans->Append(Trinity::StringFormat("UPDATE characters SET surname = '{}' WHERE guid = {}", escapedSurname, lowGuid).c_str());
+        CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
+        surnameStmt->setString(0, customizeInfo->CharSurname);
+        surnameStmt->setUInt64(1, lowGuid);
+        trans->Append(surnameStmt);
     }
 
     CharacterDatabase.CommitTransaction(trans);
@@ -2642,6 +2841,18 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
         return;
     }
 
+    // The race change screen also lets the player pick the other gender. Its customizations belong to the new race and gender: before
+    // the gender was saved too, a switched gender kept the old one in the database with the new gender's customizations, and
+    // Player::LoadFromDB refused the character (wrong appearance), so every login attempt disconnected (Discord 2026-11-19).
+    NormalizeDependentChoices(Races(factionChangeInfo->RaceID), Classes(playerClass), factionChangeInfo->Customizations);
+    if (!Player::IsValidGender(factionChangeInfo->SexID)
+        || !ValidateAppearance(Races(factionChangeInfo->RaceID), Classes(playerClass), Gender(factionChangeInfo->SexID),
+            MakeChrCustomizationChoiceRange(factionChangeInfo->Customizations)))
+    {
+        SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
+        return;
+    }
+
     // All checks are fine, deal with race change now
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
 
@@ -2670,20 +2881,22 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
         // Classic 1.60: the surname is edited in the same screen (up to 48 characters, like character creation)
         if (utf8length(factionChangeInfo->Surname) > 48)
             factionChangeInfo->Surname.clear();
-        std::string escapedSurname = factionChangeInfo->Surname;
-        CharacterDatabase.EscapeString(escapedSurname);
-        trans->Append(Trinity::StringFormat("UPDATE characters SET surname = '{}' WHERE guid = {}", escapedSurname, lowGuid).c_str());
+        CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
+        surnameStmt->setString(0, factionChangeInfo->Surname);
+        surnameStmt->setUInt64(1, lowGuid);
+        trans->Append(surnameStmt);
     }
 
     // Customize
     Player::SaveCustomizations(trans, lowGuid, MakeChrCustomizationChoiceRange(factionChangeInfo->Customizations));
 
-    // Race Change
+    // Race Change (the same screen can switch the gender: it is saved with the race, the customizations above are for the new one)
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_RACE);
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_RACE_AND_GENDER);
         stmt->setUInt8(0, factionChangeInfo->RaceID);
-        stmt->setUInt16(1, PLAYER_EXTRA_HAS_RACE_CHANGED);
-        stmt->setUInt64(2, lowGuid);
+        stmt->setUInt8(1, factionChangeInfo->SexID);
+        stmt->setUInt16(2, PLAYER_EXTRA_HAS_RACE_CHANGED);
+        stmt->setUInt64(3, lowGuid);
 
         trans->Append(stmt);
     }
@@ -3102,9 +3315,11 @@ void WorldSession::HandleRandomizeCharNameOpcode(WorldPackets::Character::Genera
         return;
     }
 
+    // Classic 1.60: the client's character-create UI only fills its surname box when it generates the name itself, which
+    // it does (name and surname from NameGen for the selected race and sex) when the server reports no name. A server name
+    // would leave the surname empty.
     WorldPackets::Character::GenerateRandomCharacterNameResult result;
-    result.Success = true;
-    result.Name = sDB2Manager.GetNameGenEntry(packet.Race, packet.Sex);
+    result.Success = false;
 
     SendPacket(result.Write());
 }
@@ -3310,7 +3525,7 @@ void WorldSession::SendCharRename(ResponseCodes result, WorldPackets::Character:
     WorldPackets::Character::CharacterRenameResult packet;
     packet.Result = result;
     packet.Name = renameInfo->NewName;
-    packet.Surname = renameInfo->NewSurname;
+    packet.Surname = CharacterCache::AreSurnamesEnabled() ? renameInfo->NewSurname : std::string();
     if (result == RESPONSE_SUCCESS)
         packet.Guid = renameInfo->Guid;
 
@@ -3343,7 +3558,7 @@ void WorldSession::SendCharFactionChange(ResponseCodes result, WorldPackets::Cha
     {
         packet.Display.emplace();
         packet.Display->Name = factionChangeInfo->Name;
-        packet.Display->Surname = factionChangeInfo->Surname;
+        packet.Display->Surname = CharacterCache::AreSurnamesEnabled() ? factionChangeInfo->Surname : std::string();
         packet.Display->SexID = factionChangeInfo->SexID;
         packet.Display->Customizations = &factionChangeInfo->Customizations;
         packet.Display->RaceID = factionChangeInfo->RaceID;

@@ -83,6 +83,9 @@ struct IdleRule
     // Set by finalize() from the rule name.
     bool quest_seek = false;
     bool     fight_exempt = false;   // a world errand that may still run in combat or with a live target (the grind engage itself)
+    // The self bot features (SelfControl::Feature bits) the rule needs: skipped while the bot's player has one of them off.
+    // Set by finalize() from the rule name (SelfControl::IdleRuleSelfFeatures).
+    uint32   self_need = 0;
 };
 
 class IdleRuleRegistry

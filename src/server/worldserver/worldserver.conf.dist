@@ -70,6 +70,16 @@
 RealmID = 1
 
 #
+#    Realm.AlsoAcceptBuilds
+#        Description: Comma-separated client builds that every realm also lists for and lets in, besides its own
+#                     realmlist.gamebuild. The in-game realm list and realm switch read it here, the login in
+#                     bnetserver.conf: keep the two lists the same. Each build also needs a row in auth.build_info.
+#        Example:     "70862,70888" (a realm on 70707 that 70862 and 70888 clients may also join)
+#        Default:     "" - (only the realm's own build)
+
+Realm.AlsoAcceptBuilds = ""
+
+#
 #    DataDir
 #        Description: Data directory setting.
 #        Important:   DataDir needs to be quoted, as the string might contain space characters.
@@ -483,6 +493,16 @@ Pathfinding.RoadCostMounted = 0.35
 
 Pathfinding.SlopeCoefficient = 0.0
 
+#
+#    Pathfinding.PetLiquidCost
+#        Description: Path cost of a yard of water, magma or slime for a player's pet or guardian, against 1.0 for a yard
+#                     of flat ground. Above 1.0 the pet walks round water unless swimming saves a lot of distance, instead
+#                     of swimming across whenever it is a little shorter. Other creatures and players are not affected.
+#                     Values below 1.0 count as 1.0 (stock: water costs the same as ground).
+#        Default:     2.5
+
+Pathfinding.PetLiquidCost = 2.5
+
 ###################################################################################################
 # Handcrafted road segments
 #
@@ -619,6 +639,37 @@ AddonChannel = 1
 #        Default:     1
 
 MapUpdate.Threads = 1
+
+#
+#    Bots.SkipClientPackets
+#        Description: Do not build object update packets (create, values, out of range, destroy) for bot
+#                     sessions. A bot has no client, so these packets were built and then thrown away; on a
+#                     busy bot realm that is a large part of every map update. What the server knows about
+#                     visibility is kept as before. No effect on a realm without bots.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled, build them as before; for comparing timings)
+
+Bots.SkipClientPackets = 1
+
+#
+#    Bots.SkipClientVisibility
+#        Description: A bot keeps no list of what its (missing) client has in view, so the visibility checks
+#                     for every object near a bot are not run when it moves. That list only ever decides which
+#                     packets a player gets. What others see of the bot and creature aggro are unchanged.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled, check as before; for comparing timings)
+
+Bots.SkipClientVisibility = 1
+
+#
+#    WorldTickStats.Log
+#        Description: Once a minute, write a [world_tick] line to the server log: how long a game step took
+#                     (average, p50, p95, p99, max), the map and session parts of it and the heaviest maps.
+#                     Used to measure a build before and after a change on the same scenario.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+WorldTickStats.Log = 0
 
 #
 #    CleanCharacterDB
@@ -1196,6 +1247,23 @@ Instance.IgnoreAttunement = 0
 Instance.IgnoreRaid = 0
 
 #
+#    Instance.MaxPlayers.Dungeon
+#    Instance.MaxPlayers.Raid
+#        Description: How many players (GMs not counted) a party dungeon (and scenario) or a raid lets in.
+#                     The value only raises the map's own size, it never lowers it: a 5-player dungeon set
+#                     to 40 takes 40, a 40-player raid set to 20 still takes 40. Playerbots count as players.
+#                     A group of more than 5 is a raid group; a raid group may enter a party dungeon (it is
+#                     still a party dungeon: its difficulty, loot, achievements and scripts stay those of
+#                     the 5-player map). Quest credit in a raid group needs Quests.IgnoreRaid = 1.
+#                     Takes effect on ".reload config", for players entering from then on.
+#        Default:     0  - (The map's own player count, original behaviour)
+#                     5  - (Party dungeons as before)
+#                     40 - (Up to a full 40-player raid group, the most a group holds)
+
+Instance.MaxPlayers.Dungeon = 0
+Instance.MaxPlayers.Raid = 0
+
+#
 #    Instance.BindOnEntry
 #        Description: Save a raid lockout (instance id, boss states) for every real player the moment
 #                     they enter a raid with a reset schedule, instead of waiting for the first boss
@@ -1250,6 +1318,25 @@ Instance.MoltenCoreHoundsLinked = 0
 #                     1 - (Enabled, optional shortcut for private servers)
 
 Instance.MoltenCoreSkipRunes = 0
+
+#
+#    Instance.MoltenCoreRagnarosReady
+#        Description: Ragnaros is up in his lair and can be attacked at once, without Majordomo's talk and
+#                     summon. Left out of the config, it follows Instance.MoltenCoreSkipRunes.
+#        Default:     0 - (Disabled, the 1.12 way: Majordomo summons Ragnaros)
+#                     1 - (Enabled, optional shortcut for private servers)
+
+Instance.MoltenCoreRagnarosReady = 0
+
+#
+#    Instance.NefarianCapAdds
+#        Description: Blackwing Lair, Nefarian phase 1: Lord Victor Nefarius stops calling drakonids once
+#                     42 have come (the TrinityCore way). The spawn timing stays as in 1.12 (two every
+#                     6-7 seconds, two Chromatic every 35 seconds); Nefarian still lands at 40 kills.
+#        Default:     0 - (Disabled, the 1.12 way: drakonids keep coming until 42 are killed)
+#                     1 - (Enabled, at most 42 drakonids in phase 1)
+
+Instance.NefarianCapAdds = 0
 
 #
 #    Instance.CombatResurrectionLimit
@@ -1321,6 +1408,14 @@ Quests.LowLevelHideDiff = 5
 #                     -1 - (Disabled, Show all available quest marks)
 
 Quests.HighLevelHideDiff = 2
+
+#
+#    Quests.LogSize
+#        Description: How many quests a character can have in the quest log at once.
+#        Default:     40 - (WoW Forever: 40 quests, double the 20 of vanilla; the most the server can hold)
+#                     35 - (retail)
+
+Quests.LogSize = 40
 
 #
 #    Quests.IgnoreRaid
@@ -1427,7 +1522,7 @@ MaxPrimaryTradeSkill = 2
 #
 #    MinPetitionSigns
 #        Description: Number of required signatures on charters to create a guild.
-#        Range:       0-4
+#        Range:       0-9 (the official realm needs 9)
 #        Default:     4
 
 MinPetitionSigns = 4
@@ -1950,6 +2045,9 @@ WorldBossLevelDiff = 3
 #    Corpse.Decay.Trivial
 #    Corpse.Decay.MinusMob
 #        Description: Time (in seconds) until creature corpse will decay if not looted or skinned.
+#                     Only how long the body lies: the respawn timer runs from the death (creature spawntimesecs and
+#                     Classic.Respawn.Level*Pct), whether the corpse is still there or not. Creatures of a spawn group
+#                     in compatibility mode (transport spawns, the Legacy Group) are the exception: they respawn after the decay time as well.
 #        Default:     300  - (5 Minutes,   Corpse.Decay.Normal)
 #                     300  - (5 Minutes,   Corpse.Decay.Elite)
 #                     300  - (5 Minutes,   Corpse.Decay.RareElite)
@@ -1973,6 +2071,17 @@ Corpse.Decay.MinusMob  = 150
 #         Default:    0.5
 
 Rate.Corpse.Decay.Looted = 0.5
+
+#
+#    Rate.PetHappiness.Decay
+#        Description: Multiplier for the happiness hunter pets lose over time (vanilla:
+#                     670 points every 7.5 seconds, 1.5x that in combat).
+#        Range:       0-2
+#         Default:    1.0 - Classic 1.60 (blizzlike)
+#                     0.5 - WoW Forever tuning (half the vanilla decay)
+#                     0   - no happiness decay
+
+Rate.PetHappiness.Decay = 1.0
 
 #
 #    Rate.Creature.Damage.Normal
@@ -2172,11 +2281,12 @@ Respawn.RestartQuietTime = 3
 #    Respawn.DynamicMode
 #        Description: Select which mode (if any) should be used to adjust respawn of creatures.
 #                     This will only affect creatures that have dynamic spawn rate scaling enabled in
-#                     the spawn group table (by default, gathering nodes and quest targets with respawn time <30min
-#                     1 - Use number of players in zone
-#        Default:     0 - No dynamic respawn function
+#                     the spawn group table (by default, gathering nodes and quest targets with respawn time <30min,
+#                     and on Forever the open-world combat creatures of spawn groups 901035 and 901036)
+#        Default:     1 - Use number of players in zone
+#                     0 - No dynamic respawn function
 
-Respawn.DynamicMode = 0
+Respawn.DynamicMode = 1
 
 #
 #    Respawn.DynamicEscortNPC
@@ -2666,6 +2776,26 @@ Rate.XP.Quest   = 1
 Rate.XP.Explore = 1
 
 #
+#    Rate.Talent
+#        Description: Classic 1.60: talent points per level. Talent points are the class talent currency (one point at
+#                     each level from 10 to 60); its level rows and its cap are multiplied by this and sent to the
+#                     client as hotfixes so its talent window shows the same number. Points are handed out level by
+#                     level (1.5 = 1, 2, 1, 2...). Lowering it below what a character spent asks for a talent reset.
+#        Default:     1 - (blizzlike, nothing changed or sent)
+
+Rate.Talent = 1
+
+#
+#    Rate.XP.DungeonKill
+#        Description: Experience for killing creatures in 5 player dungeons (raids not included), as a share of the
+#                     Classic Era value (Rate.XP.Kill and the vanilla elite bonus apply on top).
+#        Default:     0.6 - (WoW Forever live: 60% of Classic Era since the November 8 2026 hotfix, Blizzard November 10)
+#                     0.4 - (WoW Forever before the November 8 2026 hotfix)
+#                     1   - (Classic Era / vanilla)
+
+Rate.XP.DungeonKill = 0.6
+
+#
 #    Rate.XP.BattlegroundKill
 #        Description: Experience rate for honorable kills in battlegrounds,
 #                     it works when Battleground.GiveXPForKills = 1
@@ -2675,12 +2805,19 @@ Rate.XP.BattlegroundKill = 1
 
 #
 #    Rate.Quest.Money.Reward
-#    Rate.Quest.Money.Max.Level.Reward
 #        Description: Multiplier for money quest rewards. Can not be below 0.
 #        Default:     1
 
 Rate.Quest.Money.Reward = 1
-Rate.Quest.Money.Max.Level.Reward = 1
+
+#
+#    Rate.Quest.Money.Max.Level.Reward
+#        Description: Multiplier for the gold a quest pays at the level cap in place of its experience. The quest's own
+#                     gold reward is paid either way.
+#        Default:     0 - (WoW Forever live: no gold for quest experience at level 60)
+#                     1 - (Classic Era / vanilla)
+
+Rate.Quest.Money.Max.Level.Reward = 0
 
 #
 #    Rate.RepairCost
@@ -2714,7 +2851,10 @@ Rate.Damage.Fall = 1
 #    Rate.Auction.Deposit
 #    Rate.Auction.Cut
 #        Description: Auction rates (auction time, deposit get at auction start,
-#                     auction cut from price at auction end).
+#                     auction cut from price at auction end). All three multiply the
+#                     normal value: 0.5 = half, 2 = double. Deposit and cut can be 0
+#                     (free). Time can't be 0 (the auction would end at once); the
+#                     lowest is 0.01.
 #        Default:     1 - (Rate.Auction.Time)
 #                     1 - (Rate.Auction.Deposit)
 #                     1 - (Rate.Auction.Cut)
@@ -2722,6 +2862,15 @@ Rate.Damage.Fall = 1
 Rate.Auction.Time    = 1
 Rate.Auction.Deposit = 1
 Rate.Auction.Cut     = 1
+
+#
+#    Rate.Mining.Amount
+#        Description: How many times a mining vein can be mined before it is gone,
+#                     as a multiplier (2 = twice as many times, 0.5 = half, never
+#                     fewer than once).
+#        Default:     1
+
+Rate.Mining.Amount = 1
 
 #
 #    Rate.Honor
@@ -2760,10 +2909,18 @@ Rate.Reputation.RecruitAFriendBonus = 0.1
 
 #
 #    Rate.MoveSpeed
-#        Description: Movement speed rate.
+#        Description: Movement speed rate of players, their pets and the bots (bots are players).
+#                     Rate.MoveSpeed.Player is the same setting under another name; it wins when both are set.
 #        Default:     1
 
 Rate.MoveSpeed = 1
+
+#
+#    Rate.MoveSpeed.Creature
+#        Description: Movement speed rate of NPCs and mobs.
+#        Default:     1
+
+Rate.MoveSpeed.Creature = 1
 
 #
 #    Rate.InstanceResetTime
@@ -3024,6 +3181,17 @@ Battleground.PremadeGroupWaitForMatch = 1800000
 #                     1 - (Enabled)
 
 Battleground.GiveXPForKills = 0
+
+#
+#    Battleground.AlteracValley.ReinforcementDefeat
+#        Description: Classic Alterac Valley: show both teams' reinforcements (600 each at the start;
+#                     -1 per player death, -75 per tower burned, -100 for the captain, +1 per owned
+#                     mine every 45 s) and end the match when a team reaches 0. Off: vanilla rules,
+#                     the counter stays hidden and only a general kill ends the match.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+Battleground.AlteracValley.ReinforcementDefeat = 1
 
 #
 #    Battleground.Random.ResetHour
@@ -3364,6 +3532,34 @@ Network.SkipBuildAuthKeyCheck = 0
 Network.EnterEncryptedModeDelay = 1500
 
 #
+#    Network.EnterEncryptedModeRegionGroup
+#        Description: Region group sent in SMSG_ENTER_ENCRYPTED_MODE. The 1.60 client checks the packet's signature with the
+#                     public key of this group, and the Forever launcher writes the server's key into group 8 (its
+#                     RegionGroup setting). With another value the client cannot check the signature and leaves the realm
+#                     with reason 24 (WOW51900319).
+#        Default:     8
+
+Network.EnterEncryptedModeRegionGroup = 8
+
+#
+#    Network.ConnectionsPerIp
+#        Description: Open game connections allowed from one address. A player uses two (realm and instance). Connections
+#                     from this PC (127.0.0.1) are never limited. Raise it when many players share one internet address
+#                     (LAN party, one household).
+#        Default:     16
+#                     0 - (No limit)
+
+Network.ConnectionsPerIp = 16
+
+#
+#    Network.AuthTimeout
+#        Description: Seconds a new game connection has to log in before it is closed.
+#        Default:     60
+#                     0 - (No limit)
+
+Network.AuthTimeout = 60
+
+#
 ###################################################################################################
 
 ###################################################################################################
@@ -3426,6 +3622,44 @@ SOAP.IP = "127.0.0.1"
 #        Default:     7878
 
 SOAP.Port = 7878
+
+#
+#    StatusServer.Token
+#        Description: Secret for the read-only status endpoint (GET http://<BindIP>:<Port>/status).
+#                     It answers JSON with up/stalled state, uptime, online counts and world lag,
+#                     for a launcher's realm status or "server is down" alerts. It cannot run
+#                     commands or change anything.
+#                     Empty turns the endpoint off. Use at least 16 random characters.
+#                     Send it as "Authorization: Bearer <token>", "X-Status-Token: <token>"
+#                     or "?token=<token>" (the header is better: query strings can end up in logs).
+#                     HTTP 200 while players can play, 503 while starting, stalled or stopping,
+#                     401 without the right token.
+#        Default:     "" - (Disabled)
+
+StatusServer.Token = ""
+
+#
+#    StatusServer.BindIP
+#        Description: Bind the status endpoint to IP/hostname. Plain HTTP: keep it on 127.0.0.1
+#                     unless a firewall or HTTPS proxy sits in front of it.
+#        Default:     "127.0.0.1" - (Bind to localhost)
+
+StatusServer.BindIP = "127.0.0.1"
+
+#
+#    StatusServer.Port
+#        Description: TCP port of the status endpoint. Give every realm on one PC its own port.
+#        Default:     8087
+
+StatusServer.Port = 8087
+
+#
+#    StatusServer.StallSeconds
+#        Description: Report "stalled" (HTTP 503) when the world loop has not finished an update
+#                     for this many seconds, even though the process still answers.
+#        Default:     10
+
+StatusServer.StallSeconds = 10
 
 #
 ###################################################################################################
@@ -3728,10 +3962,29 @@ GameObject.CheckInvalidPosition = 0
 #
 #     Loot.EnableAELoot
 #        Description: Enables AE loot which will allow looting all creatures within a 30 yards radius at once
-#        Default:     1  - (AE loot enabled)
-#                     0  - (AE loot disabled)
+#        Default:     0  - (AE loot disabled, one corpse per loot window as on live)
+#                     1  - (AE loot enabled)
 
-Loot.EnableAELoot = 1
+Loot.EnableAELoot = 0
+
+#
+#     Loot.JunkToGold
+#        Description: Looted grey (poor quality) items are paid out at their vendor price instead of going into the bags,
+#                     with a chat line. Their appearance is still collected, as looting them would have. Quest items,
+#                     greys without a sell price and bots are left alone; at the gold cap the item is looted normally.
+#                     Read at every loot (reload config applies it).
+#        Default:     0  - (Disabled, greys go into the bags)
+#                     1  - (Enabled)
+
+Loot.JunkToGold = 0
+
+#
+#     Loot.JunkToGold.Message
+#        Description: With Loot.JunkToGold, a chat line names each grey item sold and its price.
+#        Default:     1  - (Enabled)
+#                     0  - (Disabled)
+
+Loot.JunkToGold.Message = 1
 
 #
 #     Loot.SharedEncounterLoot
@@ -3802,6 +4055,74 @@ AuctionHouseBot.Vanilla.Only = 0
 
 AuctionHouseBot.Vanilla.MaxReqLevel = 60
 AuctionHouseBot.Vanilla.MaxItemLevel = 100
+
+#    AuctionHouseBot.Vanilla.ValueCurve
+#       Description: Price bot listings (and the buyer's fair price) by item level squared x quality x class,
+#                    never below the vendor price. For client data whose loot-only goods carry a token vendor price.
+#       Default:     0 - (Disabled, vendor price)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Vanilla.ValueCurve = 0
+
+#
+#    AuctionHouseBot.Vanilla.ValueCurve.Gray
+#    AuctionHouseBot.Vanilla.ValueCurve.White
+#    AuctionHouseBot.Vanilla.ValueCurve.Green
+#    AuctionHouseBot.Vanilla.ValueCurve.Blue
+#    AuctionHouseBot.Vanilla.ValueCurve.Epic
+#       Description: Copper per item level squared for each quality, used by AuctionHouseBot.Vanilla.ValueCurve = 1.
+#                    Example: an item level 66 epic with Epic = 150 is worth 66 x 66 x 150 copper (about 65 gold).
+#       Default:     1, 2, 15, 50, 150
+#
+#    AuctionHouseBot.Vanilla.ValueCurve.Scale
+#       Description: Multiplies the whole curve (1 = as set above, 2 = double prices, 0.5 = half; 0.1 to 10).
+#                    Never below the vendor price.
+#       Default:     1
+
+AuctionHouseBot.Vanilla.ValueCurve.Gray = 1
+AuctionHouseBot.Vanilla.ValueCurve.White = 2
+AuctionHouseBot.Vanilla.ValueCurve.Green = 15
+AuctionHouseBot.Vanilla.ValueCurve.Blue = 50
+AuctionHouseBot.Vanilla.ValueCurve.Epic = 150
+AuctionHouseBot.Vanilla.ValueCurve.Scale = 1
+
+#
+#    AuctionHouseBot.Vanilla.ValueCurve.FullValueItemLevel
+#       Description: Below this item level the curve price is multiplied by (item level / this), so low-level goods
+#                    are cheaper than item level squared alone makes them. Example with 60: an item level 20 green
+#                    with Green = 20 is worth 20 x 20 x 20 x 20 / 60 copper (about 27 silver). Never below the vendor price.
+#       Default:     0 - (Disabled)
+
+AuctionHouseBot.Vanilla.ValueCurve.FullValueItemLevel = 0
+
+#
+#    AuctionHouseBot.Vanilla.MarketPrices
+#       Description: Price bot listings (and the buyer's fair price) by the per-unit market price in the world table
+#                    auctionhousebot_market_price where an item has one, priced to the copper and never below what a
+#                    vendor pays for the item. Items without a row keep AuctionHouseBot.Vanilla.ValueCurve or the
+#                    vendor price. Read when the bot starts.
+#       Default:     0 - (Disabled)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Vanilla.MarketPrices = 0
+
+#
+#    AuctionHouseBot.Vanilla.MarketPrices.Scale
+#       Description: Multiplies the market prices (1 = as stored, 1.2 = 20% more, 0.1 to 10). Never below what a vendor pays.
+#       Default:     1
+
+AuctionHouseBot.Vanilla.MarketPrices.Scale = 1
+
+#
+#    AuctionHouseBot.Vanilla.MarketPrices.Only
+#       Description: List only items that have a market price in auctionhousebot_market_price. When the prices come from
+#                    live trading, an item without one never traded there: out of era, raid-only, event or never traded.
+#                    Off while no prices are loaded (AuctionHouseBot.Vanilla.MarketPrices = 0 or an empty table), so it
+#                    can not empty the auction house. Read when the bot starts.
+#       Default:     0 - (Disabled, every item the other filters allow)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Vanilla.MarketPrices.Only = 0
 
 #
 #    AuctionHouseBot.Alliance.Items.Amount.Ratio
@@ -3882,6 +4203,21 @@ AuctionHouseBot.Items.Loot = 1
 #                    1 - (Enabled)
 
 AuctionHouseBot.Items.Misc = 0
+
+#    AuctionHouseBot.Items.Crafted
+#       Description: Include items made by a profession recipe even when no loot or vendor list has them
+#                    (only matters with AuctionHouseBot.Items.Misc = 0)
+#       Default:     0 - (Disabled)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Items.Crafted = 0
+
+#    AuctionHouseBot.Items.Crafted.MinStock
+#       Description: With AuctionHouseBot.Items.Crafted, keep every crafted item listed at least this many times. The
+#                    random fill only adds items when listings run out, so without it a crafted item can stay away for days.
+#       Default:     0 - (Disabled)
+
+AuctionHouseBot.Items.Crafted.MinStock = 0
 
 #
 #    AuctionHouseBot.Bind.*
@@ -4071,6 +4407,14 @@ AuctionHouseBot.Class.Quest = 1
 AuctionHouseBot.Class.Key = 1
 AuctionHouseBot.Class.Misc = 5
 AuctionHouseBot.Class.Glyph = 3
+
+#    AuctionHouseBot.Class.WeightByPoolSize
+#       Description: Also weight each class's share of a quality by how many different items it has, so a
+#                    class with a handful of items (green bags, arrows) is not listed dozens of times each.
+#       Default:     0 - (Disabled, share by AuctionHouseBot.Class.* only)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Class.WeightByPoolSize = 0
 
 #
 ###################################################################################################
@@ -4265,12 +4609,45 @@ AuctionHouseBot.Buyer.ChanceMultiplier.Yellow = 100
 AuctionHouseBot.Buyer.Recheck.Interval = 20
 
 #
-#    AuctionHouseBot.Buyer.Stacks
-#       Description: Also buy stackable listings (herbs, ore, cloth...), always the whole listing.
-#       Default:     0 - (Disabled, only single items are bought)
-#                    1 - (Enabled)
+#    AuctionHouseBot.Buyer.Commodities
+#       Description: Also buy stackable listings (herbs, ore, cloth, potions...), always the whole listing.
+#                    AuctionHouseBot.Buyer.Stacks is the older name for the same switch and is only read
+#                    when AuctionHouseBot.Buyer.Commodities is not set.
+#       Default:     1 - (Enabled)
+#                    0 - (Disabled, only single items are bought)
 
-AuctionHouseBot.Buyer.Stacks = 0
+AuctionHouseBot.Buyer.Commodities = 1
+
+#
+#    AuctionHouseBot.Buyer.DropFloorPerLevel
+#       Description: Lowest fair price, in copper per item level, the buyer uses for white or better
+#                    consumables, recipes and miscellaneous items (scrolls, potions, drops). Their vendor
+#                    price is a few copper, so without a floor a player's listing was never bought.
+#                    Gray items and trade goods are not changed.
+#       Default:     100 - (1 silver per item level: a level 10 scroll is worth 10 silver)
+#                    0   - (Off)
+
+AuctionHouseBot.Buyer.DropFloorPerLevel = 100
+
+#
+#    AuctionHouseBot.Buyer.ExcludeUnlimitedVendorItems
+#       Description: The buyer never buys items that a vendor in the world sells for gold with unlimited
+#                    stock (arrows, thread, reagents...). The buyer pays at least the vendor price, so
+#                    players could buy them from the vendor and sell them to the buyer for profit.
+#                    Items a vendor sells in limited stock, or for tokens, can still be bought.
+#                    Only the buyer is affected, not the seller.
+#       Default:     1 - (Enabled)
+#                    0 - (Disabled)
+
+AuctionHouseBot.Buyer.ExcludeUnlimitedVendorItems = 1
+
+#
+#    AuctionHouseBot.Buyer.ExcludeItemIDs
+#       Description: Item ids the buyer never buys, separated by commas, e.g. "2512,2515,2321".
+#                    Only the buyer is affected, not the seller.
+#       Default:     "" - (None)
+
+AuctionHouseBot.Buyer.ExcludeItemIDs = ""
 
 #
 #    AuctionHouseBot.Buyer.MaxPriceMultiplier
@@ -4465,6 +4842,8 @@ Logger.scripts.hotswap=3,Console Server
 Logger.sql.sql=5,Console DBErrors
 Logger.sql.updates=3,Console Server
 Logger.mmaps=3,Server
+Logger.entities.player.talents=4,Console Server
+#Logger.scripts.classic.firewalker=3,Console Server
 
 #Logger.addon=3,Console Server
 #Logger.ahbot=3,Console Server
@@ -4722,6 +5101,72 @@ Load.Locales = 1
 ###################################################################################################
 # DEATH RECAP (deathcam)
 #
+#    Classic.Hardcore
+#        Description: Classic 1.60 Hardcore ruleset realm: death is permanent (no spirit healer, corpse run or resurrection
+#                     brings a character back; only staff with .revive), and the client shows its Hardcore interface.
+#                     Read at server start.
+#        Default:     0 - (Normal realm)
+#                     1 - (Hardcore realm)
+
+Classic.Hardcore = 0
+
+#    Classic.PetGearScaling
+#        Description: Hunter pets and warlock demons inherit owner stats via the client's hidden
+#                     scaling auras (spells 415429/416189 "Pet Scaling" and 415431 "Avoidance",
+#                     flagged OwnerPowerScaling). Pets stop receiving stat-increasing player buffs;
+#                     heals and proc/offensive buffs still apply. Coefficients below are the
+#                     share of the owner's stat the pet inherits — values marked "verified" come
+#                     from official patch notes / client data, the rest are best-guess defaults
+#                     until measured on official.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+#
+#        Classic.PetGearScaling.StaminaHealth  = 2.0   health gained per owner stamina point (verified)
+#        Classic.PetGearScaling.ArmorPct       = 0.30  share of owner armor (verified)
+#        Classic.PetGearScaling.AttackPowerPct = 0.10  share of max(owner melee, ranged) AP (verified)
+#        Classic.PetGearScaling.CritPct        = 1.0   share of higher melee/ranged crit (verified)
+#        Classic.PetGearScaling.HitPct         = 1.0   share of owner hit chance (verified)
+#        Classic.PetGearScaling.ExpertisePct   = 1.0   share of owner expertise (unverified)
+#        Classic.PetGearScaling.ResistancePct  = 0.40  share of owner resistances (40% is the
+#                                                    consistent cross-era figure — Petopia, warlock
+#                                                    minion tables, Cataclysm guides)
+#        Classic.PetGearScaling.DamageDonePct  = 0.125 hunter: share of max(melee, ranged) AP as pet spell
+#                                                    damage (TBC/WotLK lineage; owner spellpower itself
+#                                                    confirmed not to transfer)
+#        Classic.PetGearScaling.HastePct       = 1.0   share of owner melee/spell haste (unverified)
+#        Classic.PetGearScaling.DodgePct       = 1.0   share of owner dodge (unverified)
+#
+#        Demon-only slots (warlock pet scaling aura):
+#        Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57  share of strongest spell school -> demon AP (unverified)
+#        Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15  share of strongest spell school -> demon damage (unverified)
+#        Classic.PetGearScaling.DemonIntPct             = 0.30  share of owner intellect -> demon mana
+#                                                              (warlock minion table / Cataclysm guides)
+#        Classic.PetGearScaling.DemonManaRegenPct       = 1.0   share of owner mana regen — mirrors the
+#                                                              owner's LIVE rate (dips during the
+#                                                              five-second rule); pass-through guess
+#        Classic.PetGearScaling.DemonHealingDonePct     = 0.0   share of owner healing power (no evidence
+#                                                              this slot is used in any era)
+#
+#        Avoidance (-50% AoE damage taken) is carried by spell 415431 itself and needs no coefficient.
+
+Classic.PetGearScaling = 1
+
+Classic.PetGearScaling.StaminaHealth          = 2.0
+Classic.PetGearScaling.ArmorPct               = 0.30
+Classic.PetGearScaling.AttackPowerPct         = 0.10
+Classic.PetGearScaling.CritPct                = 1.0
+Classic.PetGearScaling.HitPct                 = 1.0
+Classic.PetGearScaling.ExpertisePct           = 1.0
+Classic.PetGearScaling.ResistancePct          = 0.40
+Classic.PetGearScaling.DamageDonePct          = 0.125
+Classic.PetGearScaling.HastePct               = 1.0
+Classic.PetGearScaling.DodgePct               = 1.0
+Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57
+Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15
+Classic.PetGearScaling.DemonIntPct             = 0.30
+Classic.PetGearScaling.DemonManaRegenPct       = 1.0
+Classic.PetGearScaling.DemonHealingDonePct     = 0.0
+
 #    Recap.Enable
 #        Description: Record the last seconds around players and let anyone watch a death again
 #                     (".recap <number>", or click [Recap] with the ForeverRecap addon).
@@ -4773,6 +5218,14 @@ Recap.Announce = 3
 
 Classic.GuildFinder = 0
 
+#    Classic.AdventureGuide
+#        Description: Adventure Guide (Shift-J): boss abilities and loot of dungeons and raids. The official realm
+#                     has it closed (game rule 42, EncounterJournalDisabled).
+#        Default:     0 - (Closed, as on the official realm)
+#                     1 - (Open)
+
+Classic.AdventureGuide = 0
+
 #    Classic.OpcodeGroupShift
 #        Description: Client 1.60.1.70291 numbers the message groups one higher than 70245 (and changed some packet and
 #                     update field layouts). -1 picks it from the realm's game build (realmlist.gamebuild >= 70291).
@@ -4796,6 +5249,77 @@ Classic.MainGroupInsertIndex = 152
 #        Default:     315
 
 Classic.ClientMainGroupInsertIndex = 315
+
+#    Classic.Build70755.FirstBuild
+#        Description: Clients of this build or newer (the build they logged in with, per connection) get the 70755 message
+#                     numbers below; older clients (70707 and before) keep theirs, so both can play on the same realm.
+#                     0 turns the 70755 numbers off.
+#        Default:     70755
+
+Classic.Build70755.FirstBuild = 70755
+
+#    Classic.Build70755.ClientNewMessages
+#        Description: Comma list of client message numbers (70755 numbering, hex like 0x440015 or decimal) that are new in 70755.
+#                     Client messages after a listed one (same group) are one lower in 70707 numbering. Tune with a restart.
+#        Default:     "0x440071,0x440072"
+
+Classic.Build70755.ClientNewMessages = "0x440071,0x440072"
+
+#    Classic.Build70755.ServerNewMessages
+#        Description: Comma list of server message numbers (70755 numbering) that are new in 70755. Server messages from a listed
+#                     number on (same group) are sent one higher. Tune with a restart.
+#        Default:     "0x470125"
+
+Classic.Build70755.ServerNewMessages = "0x470125"
+
+#    Classic.Build70790.FirstBuild
+#        Description: Clients of this build or newer get the 70790 message numbers below on top of the 70755 ones.
+#                     0 turns the 70790 numbers off (70790 clients then use the 70755 numbers).
+#        Default:     70790
+
+Classic.Build70790.FirstBuild = 70790
+
+#    Classic.Build70790.ClientNewMessages
+#        Description: Comma list of client message numbers (70790 numbering) that are new in 70790. Client messages after a
+#                     listed one (same group) are one lower in 70755 numbering. Empty = none moved. Tune with a restart.
+#        Default:     ""
+
+Classic.Build70790.ClientNewMessages = ""
+
+#    Classic.Build70790.ServerRemovedMessages
+#        Description: Comma list of server message numbers (70755 numbering) that 70790 does not have. Server messages after a
+#                     listed one (same group) are sent one lower. 0x470125 = the 70755 new message: official 70790 sniffs show
+#                     only one new main-group message against 70532, placed lower (see ServerNewMessages). Tune with a restart.
+#        Default:     "0x470125"
+
+Classic.Build70790.ServerRemovedMessages = "0x470125"
+
+#    Classic.Build70790.ServerNewMessages
+#        Description: Comma list of server message numbers (70790 numbering) that are new in 70790. Server messages from a
+#                     listed number on (same group) are sent one higher. Official sniffs: INSTANCE_INFO (0x4700DE) unchanged,
+#                     ACHIEVEMENT_EARNED (0x4700ED) moved, so the new one is in 0x4700DF..0x4700ED. Tested on a 70790 client:
+#                     0x4700ED is right (the mail result at 0x4700E4 arrives). Tune with a restart.
+#        Default:     "0x4700ED"
+
+Classic.Build70790.ServerNewMessages = "0x4700ED"
+
+#    Classic.Build70790.BlockedServerMessages
+#        Description: Comma list of server messages (core numbers, hex or decimal) that are not sent to 70790 or newer clients
+#                     because that client reads them as a different message (a stopgap while a number is unknown). Empty =
+#                     send everything. Tune with a restart.
+#        Default:     ""
+
+Classic.Build70790.BlockedServerMessages = ""
+
+#    Classic.CharacterSurnames
+#        Description: Classic 1.60 surnames ("Name Surname"). 0 = every character has a single name: the surname typed
+#                     at creation, rename or customize is kept in the characters table but never shown (character
+#                     select, name plates, party, guild, who, friends, mail). Mail, whispers and invites typed as
+#                     "Name Surname" still find the character by its name. Needs a restart.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+Classic.CharacterSurnames = 1
 
 #    Classic.OfficialFeatureFlags
 #        Description: Send the client feature flags exactly as the official server does (sniffs 70205/70235).
@@ -4821,6 +5345,137 @@ Classic.MountIndoorsRules = 1
 #                     0 - (Disabled, only accounts with an authenticator)
 
 Classic.SecuredBagSlotsForAll = 1
+
+#    Classic.ForeverCreatureHealth
+#        Description: Vanilla creatures take their base health from the curve fit to sniffed official Forever creatures
+#                     (creature_classic_classlevelstats.health_forever) instead of the VMaNGOS curve. One curve for all
+#                     classes: against VMaNGOS at level 60, warrior-class mobs have 43% more health and mage-class 104% more.
+#        Default:     0 - (Disabled, VMaNGOS curve)
+#                     1 - (Enabled, Forever curve)
+
+Classic.ForeverCreatureHealth = 0
+
+#    Classic.ForeverKillXp
+#        Description: Mobs below the player's level give kill XP from the mob's own base (5 * mob level + 45) instead of the
+#                     player's base, as reported from official Forever sniffs by the Azeroth project (not verified by us).
+#                     Lower mobs then give less (player 10, mob 8: 61 instead of 68). Equal and higher mobs are unchanged.
+#        Default:     0 - (Disabled, vanilla VMaNGOS formula)
+#                     1 - (Enabled, Forever sniff formula)
+
+Classic.ForeverKillXp = 0
+
+#    Classic.DungeonCarryXpBlock
+#        Description: No kill experience for anyone in a party in a 5 player dungeon while its highest level member in reward
+#                     range is more than 12 levels above the enemy (WoW Forever hotfixes of November 13 and 14 2026: no
+#                     dungeon carries for experience). Open world and raid kills are not affected.
+#        Default:     1 - (Enabled, WoW Forever live)
+#                     0 - (Disabled, vanilla)
+
+Classic.DungeonCarryXpBlock = 1
+
+#    Classic.CreatureSpellLevelScaling
+#        Description: Vanilla creature spells flagged "scales with creature level" (Fireball 20793, Lightning Bolt 9532,
+#                     Shadow Bolt 9613...) carry the numbers of their spell level. As in vanilla, a creature's level scales
+#                     them by the creature melee damage of its level against the spell level (a level 3 Scarlet Initiate's
+#                     Fireball: 7-9 instead of 74-98).
+#        Default:     2 - (Vanilla both ways: creatures above the spell level also hit for more, up to 3.7x at level 63)
+#                     1 - (Only creatures below the spell level hit for less)
+#                     0 - (Disabled, every caster uses the spell-level numbers)
+
+Classic.CreatureSpellLevelScaling = 2
+
+#    Classic.Respawn.Level1to10Pct
+#    Classic.Respawn.Level11to20Pct
+#    Classic.Respawn.Level21to30Pct
+#    Classic.Respawn.Level31to60Pct
+#        Description: WoW Forever: starting zones respawn fastest and respawns slow down as zones go up in level. The
+#                     creature's level picks this percent of its normal respawn time (open world only; dungeons, raids,
+#                     summons, bosses and rares keep their own timers; never shorter than 30 seconds).
+#                     100 = normal time, 50 = twice as fast. All four at 100 = off.
+#        Default:     50 / 70 / 85 / 100
+
+Classic.Respawn.Level1to10Pct = 50
+Classic.Respawn.Level11to20Pct = 70
+Classic.Respawn.Level21to30Pct = 85
+Classic.Respawn.Level31to60Pct = 100
+
+#    Classic.CreatureHealth.RaiseFromLevel
+#    Classic.CreatureHealth.RaiseAt60Pct
+#    Classic.CreatureHealth.Raids
+#        Description: WoW Forever gave higher level creatures more health. Vanilla creatures above RaiseFromLevel get more
+#                     health, rising in a straight line to RaiseAt60Pct percent more at level 60 (defaults: +5% at 30,
+#                     +10% at 40, +20% at 60). Raids only when Classic.CreatureHealth.Raids = 1. RaiseAt60Pct = 0 = off.
+#        Default:     20 / 20 / 0
+
+Classic.CreatureHealth.RaiseFromLevel = 20
+Classic.CreatureHealth.RaiseAt60Pct = 20
+Classic.CreatureHealth.Raids = 0
+
+#    Classic.EnemyDamage.OutdoorPct
+#    Classic.EnemyDamage.HighDungeonPct
+#        Description: Blizzard's hotfix of 1 December 2026, which goes along with 15 health per point of stamina: enemies in the
+#                     open world do OutdoorPct percent more damage to players and their pets, and enemies in the level 50+
+#                     dungeons (Blackrock Spire, Blackrock Depths, Scholomance, Stratholme, Dire Maul, Blackmaw Hold, Shaper's
+#                     Terrace) HighDungeonPct percent more. Raids and lower dungeons are unchanged. 0 = off.
+#        Default:     20 / 10
+
+Classic.EnemyDamage.OutdoorPct = 20
+Classic.EnemyDamage.HighDungeonPct = 10
+
+#    Forever.VanillaAoE
+#        Description: Puts the two AoE spells WoW Forever reworked back to vanilla 1.12.
+#                     Consecration: every enemy in it takes the vanilla damage each second (rank 1: 64 over 8 sec, rank 5:
+#                     384) with about 33% spell power, instead of Forever's small hit plus an extra hit.
+#                     Improved Blizzard: the Chill slows by 30 / 50 / 65% (rank 1 / 2 / 3) instead of 15 / 25 / 40%.
+#                     Players' tooltips show the vanilla numbers too (sent at login). Needs a restart.
+#        Default:     0 - (Disabled, the WoW Forever spells)
+#                     1 - (Enabled, vanilla)
+
+Forever.VanillaAoE = 0
+
+#    Classic.AutoEquipNewBags
+#        Description: A new bag goes straight onto an empty bag slot. WoW Forever stopped this: new bags go into the
+#                     backpack and the player puts them on by hand. Bots always put new bags on.
+#        Default:     0 - (Disabled, WoW Forever: equip bags by hand)
+#                     1 - (Enabled, old behaviour)
+
+Classic.AutoEquipNewBags = 0
+
+#    Classic.StackResourceTracking
+#        Description: Find Herbs, Find Minerals and Find Treasure stay on together, and alongside one creature tracking
+#                     (Track Beasts, Sense Undead...), instead of one tracker at a time. Needs a restart.
+#        Default:     0 - (Disabled, WoW Forever: one tracker at a time; the dwarf racial Find Treasure stacks on top)
+#                     1 - (Enabled, every resource tracking stacks)
+
+Classic.StackResourceTracking = 0
+
+#    Classic.FirstTagOwnsMob
+#        Description: Classic mob tagging. The first player or bot to hit a mob owns it, together with their group: only
+#                     they get its loot, experience and quest credit, and the mob shows grey to everyone else. Others can
+#                     still hit it but get nothing (a player who joins the owner's group later shares the tag).
+#                     When off, up to five players or groups that hit a mob all share it (WoW Forever).
+#        Default:     0 - (Disabled, shared tagging)
+#                     1 - (Enabled, the first tag owns the mob)
+
+Classic.FirstTagOwnsMob = 0
+
+#    Classic.ScourgeInvasion
+#        Description: The Scourge Invasion world event (the Naxxramas opening): necropolises attack six zones in turn,
+#                     players kill minions and cultists to bring them down, battles won unlock the Argent Dawn
+#                     rewards at 50 / 100 / 150, and Pallid Horrors attack Stormwind and Undercity. GMs can also
+#                     switch it with .scourge on / off (saved, wins over this setting until .scourge default).
+#                     .reload config reads it again.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+Classic.ScourgeInvasion = 0
+
+#    Classic.ScourgeInvasion.ShardDamageRate
+#        Description: How much the minion, cultist and Shadow of Doom deaths hurt the Necrotic Shards. Above 1 the
+#                     camps fall faster (small servers), below 1 slower.
+#        Default:     1.0
+
+Classic.ScourgeInvasion.ShardDamageRate = 1.0
 
 #    Classic.Shop.Enabled
 #        Description: In-game Store: shop points, products from world.shop_* (.shop reload), the Gold Market, character
@@ -4851,6 +5506,17 @@ Classic.Shop.BoostGold = 250
 
 Classic.Shop.VasTest = 0
 
+#    Classic.PvPRank.PointsBattlegroundWin
+#    Classic.PvPRank.PointsBattlegroundLoss
+#        Description: PvP rank points (reputation of the "PvP Rank Points" track, faction 2800) given to every player of the
+#                     winning / losing side when a battleground ends. Rank 1 needs 750 points, rank 14 needs 24750 in all.
+#                     Rate.Reputation.Gain also applies. 0 gives none.
+#        Default:     250 - (Win)
+#                     100 - (Loss)
+
+Classic.PvPRank.PointsBattlegroundWin = 250
+Classic.PvPRank.PointsBattlegroundLoss = 100
+
 #
 #    Discord.Channel.Enable
 #        Description: In-game chat channel of the Discord bot (contrib/discord_bot): players join it at login (unless they left
@@ -4867,3 +5533,18 @@ Discord.Channel.Enable = 0
 #        Default:     "Discord"
 
 Discord.Channel.Name = "Discord"
+
+#
+#    Forever.DayCycle.Speed
+#        Description: How fast the sky runs from day to night for the whole realm. The time of day shown is worked out from
+#                     the realm's clock, so every player sees the same sky, also after a restart. Only the sky changes:
+#                     events, resets, respawns and scripts keep the realm's own time. Players can also keep their own
+#                     character at noon or midnight with .time day / .time night (.time auto goes back to this).
+#                     Read at server start (a restart is needed after a change).
+#        Default:     1  - (The realm's own clock: a day takes 24 hours)
+#                     2  - (Twice as fast: a day takes 12 hours)
+#                     3  - (Three times as fast: a day takes 8 hours)
+#                     ...
+#                     24 - (A day takes an hour)
+
+Forever.DayCycle.Speed = 1

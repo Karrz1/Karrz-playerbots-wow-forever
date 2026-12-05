@@ -204,7 +204,11 @@ public:
     // each RunGearBackfill pass teaches it its new ranks, class-quest abilities and talents, and mends its gear. Runs
     // for every companion, whatever its gear. Cheap; no-op for any other bot.
     void CompanionUpkeep(BotId id, Player* p);
-    // A hunter companion's starter pet, granted once per bot (OwnerRegistry::StarterPetGranted).
+    // Hired bots only: a Group Finder loan bot out of its owner's group is deleted (HireHooks::SetLoaned).
+    bool ReleaseLoan(BotId id, Player* p, uint32 now_ms);
+    void ReleaseOfflineLoans(uint32 now_ms);
+    // A hunter companion's starter pet, granted once per bot (OwnerRegistry::StarterPetGranted). When it cannot be given yet (the bot is
+    // still on its way to the owner, in combat, mounted...) the bot waits in pending_pet_grants_ and is tried again every second.
     void GrantCompanionStarterPet(BotId id, Player* p);
     // Hunter companions whose pet grant answered "not now": bot -> first refused at (getMSTime). DrainPetGrants tries them again.
     std::unordered_map<uint64, uint32> pending_pet_grants_;
@@ -499,16 +503,13 @@ private:
 
     // Offline bot characters that could be logged back in, used for the
     // "prefer login of existing bot" path. The rows come back from the async
-    // query in last_seen_at order and are NOT faction-filtered (the query
-    // never was); FilterOfflineCandidates applies the faction and the cap the
-    // way the old synchronous call did.
+    // query as two halves, up to 2*cap of each side in last_seen_at order;
+    // FilterOfflineCandidates takes the side's rows and its cap.
     struct OfflineCandidate { uint64 char_guid; uint8 level; bool alliance; };
 
     // Issues the offline-candidate SELECT for one bucket. `cap` is the largest
-    // number of logins either faction could use this cycle; the row limit is
-    // 2*cap exactly as before, and FilterOfflineCandidates re-applies the
-    // smaller per-side cap as a prefix so the selection is identical to the
-    // per-side query it replaces.
+    // number of logins either faction could use this cycle; each side gets up
+    // to 2*cap rows (issue #386: one window over both sides starved one).
     void QueueOfflineCandidateFetch(size_t fill_index, uint8 lo, uint8 hi, uint32 cap);
 
     // Starts the async cold load of one bot's pipeline row into

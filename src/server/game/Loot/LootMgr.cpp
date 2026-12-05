@@ -58,6 +58,26 @@ LootStore LootTemplates_Reference("reference_loot_template",         "reference 
 LootStore LootTemplates_Skinning("skinning_loot_template",           "creature skinning id",            true);
 LootStore LootTemplates_Spell("spell_loot_template",                 "spell id (random item creating)", false);
 
+// An item in a loot template that the player needs for an active quest, or an item that starts a quest the player can still take.
+// The second keeps a quest chest that also holds the item starting its quest (Excavation Tools 665282: starter 278049 for anyone,
+// objective item 278398 for the quest) open to players who do not have the quest yet; before, only players already on the quest
+// could open it, so nobody could ever get the item that starts it. Loot::AllowedForPlayer gives the starter item on the same terms.
+static bool IsQuestDropForPlayer(uint32 itemId, Player const* player)
+{
+    if (player->HasQuestForItem(itemId))
+        return true;
+
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+    if (!proto || !proto->GetStartQuest() || proto->HasFlag(ITEM_FLAGS_CU_IGNORE_QUEST_STATUS))
+        return false;
+
+    if (player->GetQuestStatus(proto->GetStartQuest()) != QUEST_STATUS_NONE)
+        return false;
+
+    Quest const* quest = sObjectMgr->GetQuestTemplate(proto->GetStartQuest());
+    return quest && player->CanTakeQuest(quest, false) && !player->HasItemCount(itemId, 1, true);
+}
+
 // Selects invalid loot items to be removed from group possible entries (before rolling)
 struct LootGroupInvalidSelector
 {
@@ -531,7 +551,7 @@ bool LootTemplate::LootGroup::HasQuestDropForPlayer(Player const* player) const
         switch (item->type)
         {
             case LootStoreItem::Type::Item:
-                return player->HasQuestForItem(item->itemid);
+                return IsQuestDropForPlayer(item->itemid, player);
             case LootStoreItem::Type::Currency:
                 return player->HasQuestForCurrency(item->itemid);
             default:
@@ -958,8 +978,8 @@ bool LootTemplate::HasQuestDropForPlayer(Player const* player, uint8 groupId) co
         switch (item->type)
         {
             case LootStoreItem::Type::Item:
-                if (player->HasQuestForItem(item->itemid))
-                    return true;                            // active quest drop found
+                if (IsQuestDropForPlayer(item->itemid, player))
+                    return true;                            // active quest drop, or the item that starts a quest the player can take
                 break;
             case LootStoreItem::Type::Reference:
             {
@@ -1133,6 +1153,10 @@ void LoadLootTemplates_Creature()
     // 1 means loot for player corpse
     lootIdSet.erase(PLAYER_CORPSE_LOOT_ENTRY);
 
+    // Classic 1.60: Alterac Valley player corpse loot per victim race
+    for (uint32 race = 1; race <= std::numeric_limits<uint8>::max(); ++race)
+        lootIdSet.erase(CLASSIC_AV_CORPSE_LOOT_ENTRY + race);
+
     // output error for any still listed (not referenced from appropriate table) ids
     LootTemplates_Creature.ReportUnusedIds(lootIdSet);
 
@@ -1171,6 +1195,11 @@ void LoadLootTemplates_Disenchant()
         else
             lootIdSetUsed.insert(lootid);
     }
+
+    // Classic 1.60: an ITEM_FLAG2_DISENCHANT_TO_LOOT_TABLE item may have an entry of its own, keyed by its item id (Item::GetDisenchantLootId)
+    for (auto const& [itemId, itemTemplate] : sObjectMgr->GetItemTemplateStore())
+        if (itemTemplate.HasFlag(ITEM_FLAG2_DISENCHANT_TO_LOOT_TABLE) && lootIdSet.contains(itemId))
+            lootIdSetUsed.insert(itemId);
 
     for (uint32 lootId : lootIdSetUsed)
         lootIdSet.erase(lootId);
@@ -1436,6 +1465,15 @@ void LoadLootTemplates_Spell()
     // remove real entries and check existence loot
     sSpellMgr->ForEachSpellInfo([&](SpellInfo const* spellInfo)
     {
+        // SPELL_EFFECT_LOOT spells and the Classic 1.60 Stock Crate spells take their loot from here too; most SPELL_EFFECT_LOOT
+        // spells of the client have no rows (nothing to report), the ones that do are in use
+        if (spellInfo->HasEffect(SPELL_EFFECT_LOOT) || sSpellMgr->IsClassicCrateSpell(spellInfo->Id))
+        {
+            if (lootIdSet.contains(spellInfo->Id))
+                lootIdSetUsed.insert(spellInfo->Id);
+            return;
+        }
+
         // possible cases
         if (!spellInfo->IsLootCrafting())
             return;

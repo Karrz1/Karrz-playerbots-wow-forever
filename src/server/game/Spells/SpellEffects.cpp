@@ -72,6 +72,7 @@
 #include "SharedDefines.h"
 #include "SkillExtraItems.h"
 #include "SocialMgr.h"
+#include "ClassicRounding.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
@@ -87,6 +88,7 @@
 #include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <atomic>
 
 NonDefaultConstructible<SpellEffectHandlerFn> SpellEffectHandlers[TOTAL_SPELL_EFFECTS] =
 {
@@ -265,7 +267,7 @@ NonDefaultConstructible<SpellEffectHandlerFn> SpellEffectHandlers[TOTAL_SPELL_EF
     &Spell::EffectResurrectWithAura,                        //172 SPELL_EFFECT_RESURRECT_WITH_AURA
     &Spell::EffectUnlockGuildVaultTab,                      //173 SPELL_EFFECT_UNLOCK_GUILD_VAULT_TAB
     &Spell::EffectApplyAura,                                //174 SPELL_EFFECT_APPLY_AURA_ON_PET
-    &Spell::EffectNULL,                                     //175 SPELL_EFFECT_175
+    &Spell::EffectJumpDest,                                 //175 SPELL_EFFECT_JUMP_DEST_3
     &Spell::EffectSanctuary,                                //176 SPELL_EFFECT_SANCTUARY_2
     &Spell::EffectNULL,                                     //177 SPELL_EFFECT_DESPAWN_PERSISTENT_AREA_AURA
     &Spell::EffectUnused,                                   //178 SPELL_EFFECT_178 unused
@@ -279,7 +281,7 @@ NonDefaultConstructible<SpellEffectHandlerFn> SpellEffectHandlers[TOTAL_SPELL_EF
     &Spell::EffectNULL,                                     //186 SPELL_EFFECT_186
     &Spell::EffectNULL,                                     //187 SPELL_EFFECT_RANDOMIZE_ARCHAEOLOGY_DIGSITES
     &Spell::EffectNULL,                                     //188 SPELL_EFFECT_SUMMON_STABLED_PET_AS_GUARDIAN
-    &Spell::EffectNULL,                                     //189 SPELL_EFFECT_LOOT
+    &Spell::EffectLoot,                                     //189 SPELL_EFFECT_LOOT
     &Spell::EffectNULL,                                     //190 SPELL_EFFECT_CHANGE_PARTY_MEMBERS
     &Spell::EffectNULL,                                     //191 SPELL_EFFECT_TELEPORT_TO_DIGSITE
     &Spell::EffectUncageBattlePet,                          //192 SPELL_EFFECT_UNCAGE_BATTLEPET
@@ -385,7 +387,7 @@ NonDefaultConstructible<SpellEffectHandlerFn> SpellEffectHandlers[TOTAL_SPELL_EF
     &Spell::EffectModifyCooldownsByCategory,                //292 SPELL_EFFECT_MODIFY_COOLDOWNS_BY_CATEGORY
     &Spell::EffectModifySpellCharges,                       //293 SPELL_EFFECT_MODIFY_CHARGES
     &Spell::EffectNULL,                                     //294 SPELL_EFFECT_CRAFT_LOOT
-    &Spell::EffectNULL,                                     //295 SPELL_EFFECT_SALVAGE_ITEM
+    &Spell::EffectSalvageItem,                              //295 SPELL_EFFECT_SALVAGE_ITEM
     &Spell::EffectNULL,                                     //296 SPELL_EFFECT_CRAFT_SALVAGE_ITEM
     &Spell::EffectNULL,                                     //297 SPELL_EFFECT_RECRAFT_ITEM
     &Spell::EffectNULL,                                     //298 SPELL_EFFECT_CANCEL_ALL_PRIVATE_CONVERSATIONS
@@ -526,7 +528,12 @@ void Spell::EffectEnvironmentalDMG()
     uint32 damage = GetEffectValueAsInt();
     // CalcAbsorbResist already in Player::EnvironmentalDamage
     if (unitTarget->GetTypeId() == TYPEID_PLAYER)
+    {
+        // Player::EnvironmentalDamage deals the damage as the player on itself with no spell, so the damage hooks only see a
+        // self-inflicted hit. Name the spell and its caster to the scripts first; the next damage hook on this player is this hit.
+        sScriptMgr->OnDamageSpell(GetUnitCasterForEffectHandlers(), unitTarget, damage, m_spellInfo);
         unitTarget->ToPlayer()->EnvironmentalDamage(DAMAGE_FIRE, damage);
+    }
     else
     {
         Unit* unitCaster = GetUnitCasterForEffectHandlers();
@@ -566,7 +573,9 @@ void Spell::EffectSchoolDMG()
         if (unitCaster && apply_direct_bonus)
         {
             int32 bonus = unitCaster->SpellDamageBonusDone(unitTarget, m_spellInfo, damage, SPELL_DIRECT_DAMAGE, *effectInfo, 1, this);
-            damage = bonus + int32(bonus * variance);
+            // Classic 1.60: "Deals $s2 times as much damage to Plants" (spell_versus_bonus, ClassicVersusBonus.h)
+            float const versus = sSpellMgr->GetClassicVersusFactor(m_spellInfo->Id, ClassicVersusBonus::Kind::Damage, unitTarget);
+            damage = ClassicRounding::RoundByFraction(bonus * (1.0 + variance) * versus, rand_norm());
             damage = unitTarget->SpellDamageBonusTaken(unitCaster, m_spellInfo, damage, SPELL_DIRECT_DAMAGE);
         }
 
@@ -1163,7 +1172,7 @@ void Spell::EffectPowerDrain()
     if (unitCaster)
     {
         int32 bonus = unitCaster->SpellDamageBonusDone(unitTarget, m_spellInfo, drainAmount, SPELL_DIRECT_DAMAGE, *effectInfo, 1, this);
-        drainAmount = bonus + int32(bonus * variance);
+        drainAmount = ClassicRounding::RoundByFraction(bonus * (1.0 + variance), rand_norm());
         drainAmount = unitTarget->SpellDamageBonusTaken(unitCaster, m_spellInfo, drainAmount, SPELL_DIRECT_DAMAGE);
     }
 
@@ -1281,7 +1290,7 @@ void Spell::EffectHeal()
     else
     {
         int32 bonus = unitCaster->SpellHealingBonusDone(unitTarget, m_spellInfo, addhealth, HEAL, *effectInfo, 1, this);
-        addhealth = bonus + int32(bonus * variance);
+        addhealth = ClassicRounding::RoundByFraction(bonus * (1.0 + variance), rand_norm());
     }
 
     addhealth = unitTarget->SpellHealingBonusTaken(unitCaster, m_spellInfo, addhealth, HEAL);
@@ -1324,7 +1333,7 @@ void Spell::EffectHealMechanical()
     if (unitCaster)
         heal = unitCaster->SpellHealingBonusDone(unitTarget, m_spellInfo, heal, HEAL, *effectInfo, 1, this);
 
-    heal += int32(heal * variance);
+    heal = ClassicRounding::RoundByFraction(heal * (1.0 + variance), rand_norm());
     if (unitCaster)
         heal = unitTarget->SpellHealingBonusTaken(unitCaster, m_spellInfo, heal, HEAL);
 
@@ -1345,7 +1354,7 @@ void Spell::EffectHealthLeech()
     if (unitCaster)
         bonus = unitCaster->SpellDamageBonusDone(unitTarget, m_spellInfo, damage, SPELL_DIRECT_DAMAGE, *effectInfo, 1, this);
 
-    damage = bonus + int32(bonus * variance);
+    damage = ClassicRounding::RoundByFraction(bonus * (1.0 + variance), rand_norm());
 
     if (unitCaster)
         damage = unitTarget->SpellDamageBonusTaken(unitCaster, m_spellInfo, damage, SPELL_DIRECT_DAMAGE);
@@ -1395,6 +1404,21 @@ void Spell::DoCreateItem(uint32 itemId, ItemContext context /*= ItemContext::NON
         SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(m_spellInfo->Id);
         bool cooking = std::any_of(bounds.first, bounds.second, [](auto const& pair) { return pair.second->SkillLine == SKILL_COOKING; });
         if (cooking && roll_chance(extraChance))
+            num_to_add = std::min<uint32>(num_to_add * 2, pProto->GetMaxStackSize());
+    }
+
+    // Classic 1.60 Legacy perk Meticulous 1225465: "Grants a $s1% chance to gain extra results from First Aid recipes and from Alchemy
+    // Elixir, Potion, Draught, and Flask recipes." (draughts are potions in the item data)
+    if (int32 extraChance = player->GetClassicLegacyPerkAmount(1225465, EFFECT_0))
+    {
+        bool const alchemyConsumable = pProto->GetClass() == ITEM_CLASS_CONSUMABLE && (pProto->GetSubClass() == ITEM_SUBCLASS_POTION
+            || pProto->GetSubClass() == ITEM_SUBCLASS_ELIXIR || pProto->GetSubClass() == ITEM_SUBCLASS_FLASK);
+        SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(m_spellInfo->Id);
+        bool const meticulous = std::any_of(bounds.first, bounds.second, [alchemyConsumable](auto const& pair)
+        {
+            return pair.second->SkillLine == 129 /* First Aid */ || (pair.second->SkillLine == SKILL_ALCHEMY && alchemyConsumable);
+        });
+        if (meticulous && roll_chance(extraChance))
             num_to_add = std::min<uint32>(num_to_add * 2, pProto->GetMaxStackSize());
     }
 
@@ -1598,6 +1622,34 @@ void Spell::EffectEnergize()
         return;
 
     Powers power = Powers(effectInfo->MiscValue);
+
+    // Diagnostic with the SetPower log in Unit.cpp: which energize spell, called from which aura, gives a warrior a combo point.
+    if (power == POWER_COMBO_POINTS && unitCaster->GetClass() == CLASS_WARRIOR && unitCaster->IsPlayer())
+    {
+        static std::atomic<uint32> loggedWarriorComboEnergize{ 0 };
+        if (loggedWarriorComboEnergize.fetch_add(1) < 60)
+            TC_LOG_ERROR("scripts.classic", "Warrior combo energize: spell {}, by aura {}, max combo points {}", m_spellInfo->Id,
+                m_triggeredByAuraSpell ? m_triggeredByAuraSpell->Id : 0, unitTarget->GetMaxPower(power));
+
+        // What those two spells are, read from the spell store the server cast them from (the hotfix and world tables hold neither id).
+        static std::atomic<uint32> dumpedWarriorComboSpells{ 0 };
+        if (dumpedWarriorComboSpells.fetch_add(1) < 2)
+        {
+            for (SpellInfo const* info : { m_spellInfo, m_triggeredByAuraSpell })
+            {
+                if (!info)
+                    continue;
+                TC_LOG_ERROR("scripts.classic", "Warrior combo spell {} \"{}\": proc chance {}, attributes {:#x}",
+                    info->Id, info->SpellName && (*info->SpellName)[DEFAULT_LOCALE] ? (*info->SpellName)[DEFAULT_LOCALE] : "?",
+                    info->ProcChance, info->Attributes);
+                for (SpellEffectInfo const& eff : info->GetEffects())
+                    if (eff.Effect)
+                        TC_LOG_ERROR("scripts.classic", "Warrior combo spell {} effect {}: effect {}, aura {}, misc {}, base points {}, trigger spell {}",
+                            info->Id, uint32(eff.EffectIndex), uint32(eff.Effect), uint32(eff.ApplyAuraName), eff.MiscValue, eff.BasePoints, eff.TriggerSpell);
+            }
+        }
+    }
+
     if (unitTarget->GetMaxPower(power) == 0)
         return;
 
@@ -1640,6 +1692,15 @@ void Spell::EffectEnergize()
     }
 
     unitCaster->EnergizeBySpell(unitTarget, m_spellInfo, energizeAmount, power);
+
+    // Classic 1.60: a warrior's combo point is the Overpower window. It comes from 1282733 "Overpower" (after a dodge, or the Bloodthrill talent),
+    // whose own aura lasts 5 s; the point is cleared when that time is up (Unit::UpdateReactives). The window used to start only on a dodge and
+    // last 4 s, so the button went dark a second early, and a Bloodthrill point never went away.
+    if (power == POWER_COMBO_POINTS && unitTarget == unitCaster && unitCaster->GetClass() == CLASS_WARRIOR && unitCaster->IsPlayer())
+    {
+        int32 const window = m_spellInfo->GetDuration();
+        unitCaster->StartReactiveTimer(REACTIVE_OVERPOWER, window > 0 ? uint32(window) : 5000u);
+    }
 }
 
 void Spell::EffectEnergizePct()
@@ -2313,6 +2374,15 @@ void Spell::EffectPickPocket()
         const uint32 a = urand(0, creature->GetLevel() / 2);
         const uint32 b = urand(0, player->GetLevel() / 2);
         creature->m_loot->gold = uint32(10 * (a + b) * sWorld->getRate(RATE_DROP_MONEY));
+
+        // Empty pockets (no item rolled and no money: often at low level, where both money rolls can be 0 and the Tirisfal Scarlets'
+        // item chances add up to about 28%): an empty loot opens no window on the client, so the rogue saw nothing happen and the next
+        // try said "already pickpocketed" (Discord 11-16). Say there is no loot instead; the pockets stay picked until the refill.
+        if (creature->m_loot->isLooted())
+        {
+            player->SendLootError(creature->m_loot->GetGUID(), creature->GetGUID(), LOOT_ERROR_NO_LOOT);
+            return;
+        }
     }
     else if (creature->m_loot)
     {
@@ -2631,6 +2701,15 @@ void Spell::EffectEnchantItemTmp()
     if (!duration && effectValue > 0)
         duration = uint32(effectValue);
 
+    // Classic 1.60 rogue poisons: "$m2 charges" (or $m3) is the last dummy effect after this one whose value is not the duration; a charge
+    // is used by each application (Player::CastItemCombatSpell). vMaNGOS keeps the same charges in spell_enchant_charges.
+    uint32 charges = 0;
+    if (m_spellInfo->SpellFamilyName == SPELLFAMILY_ROGUE)
+        for (SpellEffectInfo const& spellEffectInfo : m_spellInfo->GetEffects())
+            if (spellEffectInfo.EffectIndex > effectInfo->EffectIndex && spellEffectInfo.IsEffect(SPELL_EFFECT_DUMMY))
+                if (int32 const value = int32(spellEffectInfo.CalcValue(m_caster)); value > 0 && uint32(value) != duration)
+                    charges = uint32(value);
+
     // item can be in trade slot and have owner diff. from caster
     Player* item_owner = itemTarget->GetOwner();
     if (!item_owner)
@@ -2647,7 +2726,7 @@ void Spell::EffectEnchantItemTmp()
     // remove old enchanting before applying new if equipped
     item_owner->ApplyEnchantment(itemTarget, TEMP_ENCHANTMENT_SLOT, false);
 
-    itemTarget->SetEnchantment(TEMP_ENCHANTMENT_SLOT, enchant_id, duration * 1000, 0, m_caster->GetGUID());
+    itemTarget->SetEnchantment(TEMP_ENCHANTMENT_SLOT, enchant_id, duration * 1000, charges, m_caster->GetGUID());
 
     // add new enchanting if equipped
     item_owner->ApplyEnchantment(itemTarget, TEMP_ENCHANTMENT_SLOT, true);
@@ -3154,6 +3233,16 @@ void Spell::EffectScriptEffect()
                     if (unitTarget->HasAura(22683))
                         return;
 
+                    // A player wearing the cloak without its aura is burnt here: say so, with what the aura's absence comes with
+                    // (BWL Nefarian, dev realm 2026-11-13: cloaked raiders died of the burn).
+                    if (Player* playerTarget = unitTarget->ToPlayer())
+                    {
+                        Item const* back = playerTarget->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_BACK);
+                        if (back && back->GetEntry() == 15138)
+                            TC_LOG_ERROR("spells", "Shadow Flame {}: {} wears the Onyxia Scale Cloak {} (broken {}, {} item effects) without its aura 22683: burnt",
+                                m_spellInfo->Id, playerTarget->GetName(), back->GetGUID().ToString(), back->IsBroken(), back->GetEffects().size());
+                    }
+
                     // Shadow Flame
                     m_caster->CastSpell(unitTarget, 22682, this);
                     return;
@@ -3548,6 +3637,12 @@ void Spell::EffectDisEnchant()
 
     if (Player* caster = m_caster->ToPlayer())
     {
+        // An earlier cast's loot is still on the item (CheckCast refuses this; a second cast started in the same tick can still get
+        // here). Replacing it releases the old loot, and that release destroys the item: the item, and the new loot the item
+        // owns, were freed under this effect, and the player's loot view kept a pointer to the freed loot.
+        if (itemTarget->m_loot)
+            return;
+
         if (!m_CastItem)
             caster->UpdateCraftSkill(m_spellInfo);
 
@@ -4033,6 +4128,9 @@ void Spell::EffectCharge()
             Position pos = unitTarget->GetFirstCollisionPosition(unitTarget->GetCombatReach(), unitTarget->GetRelativeAngle(m_caster));
 
             m_preGeneratedPath = std::make_unique<PathGenerator>(unitCaster);
+            m_preGeneratedPath->SetSlopeCoefficient(0.0f);  // shortest way, as in Spell::CheckCast for charges
+            m_preGeneratedPath->SetDisableRoadBonus(true);
+            m_preGeneratedPath->SetIgnoreLiquidRouteCheck(true);  // straight at the target, a bot's liquid avoidance aside
             m_preGeneratedPath->CalculatePath(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), false);
         }
 
@@ -4393,7 +4491,7 @@ void Spell::EffectResurrectPet()
     {
         // In case the pet was at stay, we don't want it running back
         ci->SaveStayPosition();
-        ci->SetIsAtStay(ci->HasCommandState(COMMAND_STAY));
+        ci->SetIsAtStay(ci->HasStayCommand());
 
         ci->SetIsFollowing(false);
         ci->SetIsCommandAttack(false);
@@ -4661,6 +4759,10 @@ void Spell::EffectProspecting()
     if (itemTarget->GetCount() < 5)
         return;
 
+    // see EffectDisEnchant: never replace the loot of an earlier cast that can still be open
+    if (itemTarget->m_loot)
+        return;
+
     if (sWorld->getBoolConfig(CONFIG_SKILL_PROSPECTING))
     {
         uint32 SkillValue = player->GetPureSkillValue(SKILL_JEWELCRAFTING);
@@ -4671,6 +4773,112 @@ void Spell::EffectProspecting()
     itemTarget->m_loot.reset(new Loot(player->GetMap(), itemTarget->GetGUID(), LOOT_PROSPECTING, nullptr));
     itemTarget->m_loot->FillLoot(itemTarget->GetEntry(), LootTemplates_Prospecting, player, true);
     player->SendLoot(*itemTarget->m_loot);
+}
+
+// Classic 1.60: the mage's Decipher spells salvage an untranslated scroll. The client only offers items of the spell's ItemSalvage
+// list (MiscValue[0]); the server gives the scroll's item loot and takes one scroll. Results that do not fit in the bags are mailed.
+void Spell::EffectSalvageItem()
+{
+    if (effectHandleMode != SPELL_EFFECT_HANDLE_HIT_TARGET)
+        return;
+
+    Player* player = m_caster->ToPlayer();
+    if (!player || !itemTarget || itemTarget->GetOwnerGUID() != player->GetGUID())
+        return;
+
+    // Classic 1.60 (Forever): a labeled Waylaid Crate's Stock Crate spell salvages the bundle the player picked into a Sealed crate
+    if (sSpellMgr->IsClassicCrateSpell(m_spellInfo->Id))
+    {
+        StockClassicCrate();
+        return;
+    }
+
+    uint32 itemId = itemTarget->GetEntry();
+    if (!LootTemplates_Item.HaveLootFor(itemId))
+        return;
+
+    Loot loot(player->GetMap(), itemTarget->GetGUID(), LOOT_ITEM, nullptr);
+    loot.FillLoot(itemId, LootTemplates_Item, player, true);
+
+    uint32 count = 1;
+    player->DestroyItemCount(itemTarget, count, true);
+    itemTarget = nullptr;
+    m_targets.SetItemTarget(nullptr);
+
+    // skill-ups of the deciphering skill (SkillLineAbility trivial ranks of the spell; the rows name no SkillupSkillLineID, so the
+    // spell's own skill line, Comprehension 3012, is the one that goes up)
+    player->UpdateCraftSkill(m_spellInfo, true);
+
+    if (!loot.AutoStore(player, NULL_BAG, NULL_SLOT, true))
+    {
+        for (uint32 i = 0; i < loot.items.size(); ++i)
+            if (LootItem* salvageLoot = loot.LootItemInSlot(i, player))
+                if (salvageLoot->type == LootItemType::Item && !salvageLoot->is_looted)
+                    player->SendItemRetrievalMail(salvageLoot->itemid, salvageLoot->count, salvageLoot->context);
+    }
+}
+
+// SPELL_EFFECT_LOOT: the caster gets the spell's loot (MiscValue[0] is the client's loot id; the rows live in spell_loot_template
+// under the spell id, like every other loot-creating spell). Classic 1.60 (Forever): Read Label on a Waylaid Crate, Open Letter on
+// a sealed Craftsman's Writ. Spell::CheckCast refuses the cast when the spell has no loot, so the item is never used up for nothing.
+void Spell::EffectLoot()
+{
+    if (effectHandleMode != SPELL_EFFECT_HANDLE_HIT)
+        return;
+
+    Player* player = m_caster->ToPlayer();
+    if (!player)
+        return;
+
+    // the client has some 40 such spells (area-trigger coins, Hybridize Seeds ...); only those with rows give anything
+    if (!LootTemplates_Spell.HaveLootFor(m_spellInfo->Id))
+    {
+        TC_LOG_DEBUG("spells", "Spell {} (SPELL_EFFECT_LOOT, loot id {}) has no rows in `spell_loot_template`.", m_spellInfo->Id, effectInfo->MiscValue);
+        return;
+    }
+
+    StoreClassicSpellLoot(player, m_spellInfo->Id);
+}
+
+// Classic 1.60 (Forever) Stock Crate: the picked bundle (classic_crate_bundle: the item and how many) leaves the bags and the spell's
+// loot (the Sealed crate) comes in. Spell::CheckCast has checked the bundle and the count, so the labeled crate is only used up here.
+void Spell::StockClassicCrate()
+{
+    Player* player = m_caster->ToPlayer();
+    if (!player || !itemTarget)
+        return;
+
+    SpellMgr::ClassicCrateBundle const* bundle = sSpellMgr->GetClassicCrateBundle(m_spellInfo->Id, itemTarget->GetEntry());
+    if (!bundle || !player->HasItemCount(bundle->ItemId, bundle->Count))
+        return;
+
+    // the target stack can be among the destroyed ones
+    itemTarget = nullptr;
+    m_targets.SetItemTarget(nullptr);
+    player->DestroyItemCount(bundle->ItemId, bundle->Count, true);
+
+    StoreClassicSpellLoot(player, m_spellInfo->Id);
+}
+
+// The spell's loot into the bags; what does not fit comes by mail, so nothing is lost with full bags.
+void Spell::StoreClassicSpellLoot(Player* player, uint32 lootId)
+{
+    if (!LootTemplates_Spell.HaveLootFor(lootId))
+    {
+        TC_LOG_ERROR("spells", "Spell {} creates loot but `spell_loot_template` has no rows for it.", lootId);
+        return;
+    }
+
+    ItemContext const context = m_spellInfo->HasAttribute(SPELL_ATTR0_IS_TRADESKILL) ? ItemContext::Trade_Skill : ItemContext::NONE;
+    Loot loot(player->GetMap(), ObjectGuid::Empty, LOOT_NONE, nullptr);
+    loot.FillLoot(lootId, LootTemplates_Spell, player, true, false, LOOT_MODE_DEFAULT, context);
+    if (!loot.AutoStore(player, NULL_BAG, NULL_SLOT, true))
+    {
+        for (uint32 i = 0; i < loot.items.size(); ++i)
+            if (LootItem* lootItem = loot.LootItemInSlot(i, player))
+                if (lootItem->type == LootItemType::Item && !lootItem->is_looted)
+                    player->SendItemRetrievalMail(lootItem->itemid, lootItem->count, lootItem->context);
+    }
 }
 
 void Spell::EffectMilling()
@@ -4686,6 +4894,10 @@ void Spell::EffectMilling()
         return;
 
     if (itemTarget->GetCount() < 5)
+        return;
+
+    // see EffectDisEnchant: never replace the loot of an earlier cast that can still be open
+    if (itemTarget->m_loot)
         return;
 
     if (sWorld->getBoolConfig(CONFIG_SKILL_MILLING))

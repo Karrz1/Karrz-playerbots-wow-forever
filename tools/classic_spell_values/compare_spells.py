@@ -1,6 +1,6 @@
 # Compares what this server holds for every legacy spell (SpellAudit.tsv from `.playerbot spellaudit`) with the VMaNGOS 1.12 spell_template row
 # (the extract made by extract-vmangos.ps1, or the whole dump through --extract) and writes a Markdown coverage report.
-#   python3 -I compare_spells.py --audit SpellAudit.tsv [--extract data/vmangos_extract.sql.gz] [--dbc <1.12 client dbc folder>]
+#   python3 -I compare_spells.py --audit SpellAudit.tsv [--extract data/vmangos_extract.sql.gz] [--dbc /mnt/project-files/research/vanilla-dbc]
 #                                [--mismatch Server.log] [--out spell-coverage.md]
 # The cast time, duration, range and radius of the vanilla row are indexes into SpellCastTimes / SpellDuration / SpellRange / SpellRadius.dbc (--dbc).
 import argparse, collections, os, re, struct, sys
@@ -61,7 +61,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--audit', required=True)
     ap.add_argument('--extract', default=os.path.join(HERE, 'data', 'vmangos_extract.sql.gz'))
-    ap.add_argument('--dbc', default='')
+    ap.add_argument('--dbc', default='/mnt/project-files/research/vanilla-dbc')
     ap.add_argument('--mismatch')
     ap.add_argument('--out', default='spell-coverage.md')
     a = ap.parse_args()

@@ -17,6 +17,7 @@
 
 #include "Creature.h"
 #include "BattlegroundMgr.h"
+#include "BotGroupRules.h"
 #include "CellImpl.h"
 #include "CharmInfo.h"
 #include "CombatPackets.h"
@@ -45,6 +46,7 @@
 #include "Player.h"
 #include "PoolMgr.h"
 #include "QueryPackets.h"
+#include "ScriptMgr.h"
 #include "ScriptedGossip.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -52,6 +54,7 @@
 #include "TemporarySummon.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldSession.h"
 #include "ZoneScript.h"
 #include <G3D/g3dmath.h>
 #include <sstream>
@@ -358,6 +361,8 @@ void Creature::AddToWorld()
 
         if (GetZoneScript())
             GetZoneScript()->OnCreatureCreate(this);
+
+        sScriptMgr->OnCreatureAddWorld(this);
     }
 }
 
@@ -376,6 +381,10 @@ void Creature::RemoveFromWorld()
         if (m_spawnId)
             Trinity::Containers::MultimapErasePair(GetMap()->GetCreatureBySpawnIdStore(), m_spawnId, this);
         GetMap()->GetObjectsStore().Remove<Creature>(this);
+
+        // Last, after Unit::RemoveFromWorld cleared IsInWorld(). Do not despawn, delete or remove this creature
+        // from the hook. Never keep the pointer for later: defer by GUID and look it up again next update.
+        sScriptMgr->OnCreatureRemoveWorld(this);
     }
 }
 
@@ -438,7 +447,7 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool destroyForNearbyPlayers)
         setDeathState(DEAD);
         RemoveAllAuras();
         m_loot = nullptr;
-        uint32 respawnDelay = m_respawnDelay;
+        uint32 respawnDelay = GetClassicRespawnDelay();
         if (CreatureAI* ai = AI())
             ai->CorpseRemoved(respawnDelay);
 
@@ -478,7 +487,7 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool destroyForNearbyPlayers)
         // will be ignored if the correct place added a respawn timer
         if (setSpawnTime)
         {
-            uint32 respawnDelay = m_respawnDelay;
+            uint32 respawnDelay = GetClassicRespawnDelay();
             m_respawnTime = std::max<time_t>(GameTime::GetGameTime() + respawnDelay, m_respawnTime);
 
             SaveRespawnTime();
@@ -772,6 +781,11 @@ void Creature::Update(uint32 diff)
             m_vehicleKit->Reset();
         m_triggerJustAppeared = false;
         AI()->JustAppeared();
+
+        // JustAppeared can despawn the creature (a summon that unsummons itself), then it is out of the world already.
+        // A corpse (a dead pet at login) does not appear: the hook is for living creatures only.
+        if (IsInWorld() && IsAlive())
+            sScriptMgr->OnCreatureAppear(this);
     }
 
     UpdateMovementCapabilities();
@@ -1324,6 +1338,8 @@ void Creature::InitializeReactState()
     else if (IsCivilian())
         SetReactState(REACT_DEFENSIVE);
     */
+    else if (_staticFlags.HasFlag(CREATURE_STATIC_FLAG_2_SPAWN_DEFENSIVE))
+        SetReactState(REACT_DEFENSIVE); // Everlake: live roaming elites (Harvest Golem V000-A) fight only when attacked
     else
         SetReactState(REACT_AGGRESSIVE);
 }
@@ -1392,7 +1408,11 @@ void Creature::SetTappedBy(Unit const* unit, bool withGroup)
         return;
     }
 
-    if (m_tapList.size() >= CREATURE_TAPPERS_SOFT_CAP)
+    // Classic.FirstTagOwnsMob (off by default; idea from the Everlake core, written as our own code): the first player or bot to hit the
+    // mob owns it with their group. A later hitter gets a share only when its group already holds the tag (it joined the owner's group
+    // after the tag); anyone else gets nothing. The owners are never limited by the soft cap, which is for shared tagging.
+    bool const firstTagOwns = sWorld->getBoolConfig(CONFIG_CLASSIC_FIRST_TAG_OWNS_MOB);
+    if (!firstTagOwns && m_tapList.size() >= CREATURE_TAPPERS_SOFT_CAP)
         return;
 
     if (unit->GetTypeId() != TYPEID_PLAYER && !unit->IsVehicle())
@@ -1402,14 +1422,38 @@ void Creature::SetTappedBy(Unit const* unit, bool withGroup)
     if (!player)                                             // normal creature, no player involved
         return;
 
-    m_tapList.insert(player->GetGUID());
-    if (withGroup)
+    if (firstTagOwns && !m_tapList.empty())
+    {
+        if (m_tapList.contains(player->GetGUID()))
+            return;
+        bool ownersGroup = false;
         if (Group const* group = player->GetGroup())
             for (GroupReference const& itr : group->GetMembers())
-                if (GetMap()->IsRaid() || group->SameSubGroup(player, itr.GetSource()))
-                    m_tapList.insert(itr.GetSource()->GetGUID());
+                if (m_tapList.contains(itr.GetSource()->GetGUID()))
+                {
+                    ownersGroup = true;
+                    break;
+                }
+        if (!ownersGroup)
+            return;
+    }
 
-    if (m_tapList.size() >= CREATURE_TAPPERS_SOFT_CAP)
+    m_tapList.insert(player->GetGUID());
+    if (withGroup)
+    {
+        if (Group const* group = player->GetGroup())
+        {
+            // with bots in the group its players share every tap, whatever subgroup tagged first (BotGroupRules::SharesTap)
+            bool const groupHasBot = group->HasBotMember();
+            for (GroupReference const& itr : group->GetMembers())
+                if (BotGroupRules::SharesTap(GetMap()->IsRaid(), group->SameSubGroup(player, itr.GetSource()), groupHasBot,
+                    itr.GetSource()->GetSession()->IsBot()))
+                    m_tapList.insert(itr.GetSource()->GetGUID());
+        }
+    }
+
+    // grey for everyone outside the tap list (ViewerDependentValues): at once when the first tag owns the mob, at the cap when shared
+    if (firstTagOwns || m_tapList.size() >= CREATURE_TAPPERS_SOFT_CAP)
         SetDynamicFlag(UNIT_DYNFLAG_TAPPED);
 }
 
@@ -1648,7 +1692,21 @@ void Creature::UpdateLevelDependantStats()
         ClassicCreatureClassLevelStats const* classicBase = classicStats ? sObjectMgr->GetCreatureClassicClassLevelStats(level, cInfo->unit_class) : nullptr;
         if (classicBase)
         {
-            uint32 health = std::max(1u, uint32(std::round(GetHealthMod(classification) * classicBase->Health * classicStats->HealthMultiplier)));
+            // Classic.ForeverCreatureHealth: the curve fit to sniffed official Forever creatures instead of the VMaNGOS one
+            uint32 const baseHealth = sWorld->getBoolConfig(CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH) && classicBase->HealthForever
+                ? classicBase->HealthForever : classicBase->Health;
+            // Classic.CreatureHealth.*: Forever gave higher level creatures more health (Blizzard notes of 2 November 2026, no numbers):
+            // nothing at RaiseFromLevel and below, then a straight rise to RaiseAt60Pct more at level 60. Raids only with .Raids = 1.
+            float highLevelMod = 1.0f;
+            uint32 const raiseFrom = sWorld->getIntConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_FROM_LEVEL);
+            uint32 const raiseAt60 = sWorld->getIntConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT);
+            if (raiseAt60 && level > raiseFrom && raiseFrom < 60)
+            {
+                Map const* map = FindMap();
+                if (!map || !map->IsRaid() || sWorld->getBoolConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAIDS))
+                    highLevelMod += float(raiseAt60) / 100.0f * float(std::min<uint32>(level, 60) - raiseFrom) / float(60 - raiseFrom);
+            }
+            uint32 health = std::max(1u, uint32(std::round(GetHealthMod(classification) * baseHealth * classicStats->HealthMultiplier * highLevelMod)));
             SetCreateHealth(health);
             SetMaxHealth(health);
             SetHealth(health);
@@ -2282,7 +2340,7 @@ void Creature::setDeathState(DeathState s)
     {
         m_corpseRemoveTime = GameTime::GetGameTime() + m_corpseDelay;
 
-        uint32 respawnDelay = m_respawnDelay;
+        uint32 respawnDelay = GetClassicRespawnDelay();
         if (uint32 scalingMode = sWorld->getIntConfig(CONFIG_RESPAWN_DYNAMICMODE))
             GetMap()->ApplyDynamicModeRespawnScaling(this, m_spawnId, respawnDelay, scalingMode);
 
@@ -2447,7 +2505,14 @@ void Creature::Respawn(bool force)
     else
     {
         if (m_spawnId)
+        {
+            // An explicit respawn (script, GM command) brings the spawn back now. Map::CheckRespawn holds a respawn while the
+            // spawn's corpse still lies on the map (one body per spawn), so this corpse goes first; otherwise a scripted event
+            // reset waited for the corpse to decay (up to 5 minutes for an elite) before its creature came back.
+            if (getDeathState() == CORPSE && !IsSummon() && !IsDestroyedObject())
+                RemoveCorpse(false, true);
             GetMap()->Respawn(SPAWN_TYPE_CREATURE, m_spawnId);
+        }
     }
 
     TC_LOG_DEBUG("entities.unit", "Respawning creature {} ({})",
@@ -2496,7 +2561,7 @@ void Creature::ForcedDespawn(uint32 timeMSToDespawn, Seconds forceRespawnTimer)
             SaveRespawnTime(forceRespawnTimer.count());
         else
         {
-            uint32 respawnDelay = m_respawnDelay;
+            uint32 respawnDelay = GetClassicRespawnDelay();
             if (uint32 scalingMode = sWorld->getIntConfig(CONFIG_RESPAWN_DYNAMICMODE))
                 GetMap()->ApplyDynamicModeRespawnScaling(this, m_spawnId, respawnDelay, scalingMode);
             m_respawnTime = GameTime::GetGameTime() + respawnDelay;
@@ -2566,6 +2631,41 @@ bool Creature::IsImmunedToSpellEffect(SpellInfo const* spellInfo, SpellEffectInf
         return true;
 
     return Unit::IsImmunedToSpellEffect(spellInfo, spellEffectInfo, caster, requireImmunityPurgesEffectAttribute);
+}
+
+// Classic 1.60 (WoW Forever, Blizzard notes of 2 November 2026): starting zones respawn fastest, and respawns slow down as the
+// zones go up in level. No numbers were given, so the creature's level picks a percent of its normal respawn time
+// (Classic.Respawn.Level1to10Pct and the next ones; 100 = unchanged). Only open world spawns: dungeons, raids, battlegrounds,
+// summons, bosses and rares keep their own timers. Never shorter than 30 seconds.
+uint32 Creature::GetClassicRespawnDelay() const
+{
+    uint32 const delay = m_respawnDelay;
+    if (!delay || !m_spawnId || IsSummon() || IsPet() || IsDungeonBoss() || isWorldBoss())
+        return delay;
+
+    Map const* map = FindMap();
+    if (!map || map->Instanceable())
+        return delay;
+
+    if (HasClassification(CreatureClassifications::Rare) || HasClassification(CreatureClassifications::RareElite))
+        return delay;
+
+    uint8 const level = GetLevel();
+    uint32 pct;
+    if (level <= 10)
+        pct = sWorld->getIntConfig(CONFIG_CLASSIC_RESPAWN_LEVEL_1_10_PCT);
+    else if (level <= 20)
+        pct = sWorld->getIntConfig(CONFIG_CLASSIC_RESPAWN_LEVEL_11_20_PCT);
+    else if (level <= 30)
+        pct = sWorld->getIntConfig(CONFIG_CLASSIC_RESPAWN_LEVEL_21_30_PCT);
+    else
+        pct = sWorld->getIntConfig(CONFIG_CLASSIC_RESPAWN_LEVEL_31_60_PCT);
+
+    if (pct == 100)
+        return delay;
+
+    uint32 const scaled = uint32((uint64(delay) * pct + 50) / 100);
+    return std::max(scaled, std::min(delay, 30u));
 }
 
 bool Creature::IsElite() const
@@ -3155,7 +3255,7 @@ void Creature::AllLootRemovedFromCorpse()
     else
         m_corpseRemoveTime = now + uint32(m_corpseDelay * decayRate);
 
-    m_respawnTime = std::max<time_t>(m_corpseRemoveTime + m_respawnDelay, m_respawnTime);
+    m_respawnTime = std::max<time_t>(m_corpseRemoveTime + GetClassicRespawnDelay(), m_respawnTime);
 }
 
 void Creature::SetInteractionAllowedWhileHostile(bool interactionAllowed)
@@ -3194,8 +3294,12 @@ bool Creature::HasScalableLevels() const
 
 void Creature::ApplyLevelScaling()
 {
-    // Classic 1.60.1.70009: vanilla creatures have a fixed level range instead of ContentTuning scaling
-    if (std::pair<uint8, uint8> const* classicLevel = sObjectMgr->GetCreatureClassicLevel(GetEntry()))
+    // Classic 1.60.1.70009: vanilla creatures have a fixed level range instead of ContentTuning scaling; a spawn that Forever placed
+    // elsewhere at another level has its own range
+    std::pair<uint8, uint8> const* classicLevel = sObjectMgr->GetCreatureClassicSpawnLevel(GetSpawnId());
+    if (!classicLevel)
+        classicLevel = sObjectMgr->GetCreatureClassicLevel(GetEntry());
+    if (classicLevel)
     {
         uint8 level = uint8(urand(classicLevel->first, classicLevel->second));
         SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::ScalingLevelMin), level);
@@ -3924,6 +4028,9 @@ void Creature::AtEngage(Unit* target)
 
     if (CreatureAI* ai = AI())
         ai->JustEngagedWith(target);
+
+    sScriptMgr->OnCreatureEngage(this, target);
+
     if (CreatureGroup* formation = GetFormation())
         formation->MemberEngagingTarget(this, target);
 
@@ -3945,6 +4052,11 @@ void Creature::AtDisengage()
         UpdateSpeed(MOVE_SWIM);
         UpdateSpeed(MOVE_FLIGHT);
     }
+
+    // a creature that dies leaves combat too (OnCreatureJustDied tells that), and a dismissed pet leaves combat after
+    // it left the world (OnCreatureRemoveWorld told that)
+    if (IsAlive() && IsInWorld())
+        sScriptMgr->OnCreatureLeaveCombat(this);
 }
 
 void Creature::ForcePartyMembersIntoCombat()

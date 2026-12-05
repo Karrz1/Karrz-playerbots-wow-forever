@@ -7,6 +7,7 @@
 #include "StringConvert.h"
 #include "Util.h"
 #include <algorithm>
+#include <cctype>
 
 namespace Playerbot {
 
@@ -215,6 +216,8 @@ void ConfigReader::apply_from_loaded_config()
         c.GetIntDefault("PlayerbotV2.Threat.OpeningWaitBossMs", 6000, true));
     threat_opening_wait_trash_ms_ = static_cast<uint32>(
         c.GetIntDefault("PlayerbotV2.Threat.OpeningWaitTrashMs", 2000, true));
+    threat_party_pull_delay_ms_ = static_cast<uint32>(
+        std::clamp<int32>(c.GetIntDefault("PlayerbotV2.Threat.PartyPullDelayMs", 2000, true), 0, 4000));
 
     bhv_owner_follow_hold_    = c.GetBoolDefault("Playerbot.Behavior.OwnerFollowHold", true, true);
     bhv_fallback_             = c.GetBoolDefault("Playerbot.Behavior.Fallback", true, true);
@@ -354,8 +357,8 @@ void ConfigReader::apply_from_loaded_config()
         "205312:34:24:32,205568:90:29:38,205824:47:29:38,206080:189:30:38,206336:129:37:46,206592:70:41:51,"
         "206848:209:44:54,207104:349:46:55,207360:109:50:60,207616:230:52:60,207872:229:55:60,208128:429:54:60,"
         "208384:429:56:60,208640:429:56:60,208896:329:58:60,211712:189:36:44,211968:189:38:46,212224:189:33:41,"
-        "214272:229:59:60:10,228864:2998:26:33,229120:2999:15:22,229632:3065:13:20,506368:3001:58:60,506624:2974:55:60,"
-        "506880:2994:48:55,508160:2970:35:42,508416:3039:40:47";
+        "214272:229:59:60:10,228864:2998:26:33,229120:2999:15:22,229376:2959:28:35,229632:3065:13:20,506368:3001:58:60,"
+        "506624:2974:55:60,506880:2994:48:55,508160:2970:35:42,508416:3039:40:47";
     lfg_bot_groups_activities_ = V2::ParseListedActivities(c.GetStringDefault("Playerbot.Lfg.BotGroups.Activities", kDefaultListedActivities, true));
     lfg_finder_enable_        = c.GetBoolDefault("Playerbot.Lfg.Finder.Enable", true, true);
     // empty = the doors named in DungeonFinderPlan.h
@@ -424,6 +427,11 @@ void ConfigReader::apply_from_loaded_config()
         g.use_chat_model   = c.GetBoolDefault("Playerbot.World.Gathering.UseChatModel", true, true);
         g.model_per_minute = uint32(std::clamp<int64_t>(c.GetIntDefault("Playerbot.World.Gathering.ChatModelPerMinute", 4, true), 1, 60));
         g.city_chats       = uint32(std::clamp<int64_t>(c.GetIntDefault("Playerbot.World.Gathering.CityChats", 3, true), 0, 6));
+        {
+            std::string style = c.GetStringDefault("Playerbot.World.Gathering.TalkStyle", "players", true);
+            std::transform(style.begin(), style.end(), style.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+            g.rp_talk = style == "rp";
+        }
     }
     bhv_quest_accept_         = c.GetBoolDefault("Playerbot.Behavior.QuestAccept", true, true);
     bhv_quest_share_          = c.GetBoolDefault("Playerbot.Behavior.QuestShare", true, true);

@@ -20,6 +20,7 @@
 #include "CharmInfo.h"
 #include "Chat.h"
 #include "Common.h"
+#include "Config.h"
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
 #include "Group.h"
@@ -32,17 +33,22 @@
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "QueryHolder.h"
+#include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "SpellPackets.h"
+#include "Transport.h"
 #include "Unit.h"
+#include "ClassicPetAttackSpeed.h"
 #include "Util.h"
 #include "World.h"
 #include "WorldSession.h"
+#include <algorithm>
 #include <sstream>
+#include <unordered_set>
 
 #define PET_XP_FACTOR 0.05f
 
@@ -80,6 +86,8 @@ void Pet::AddToWorld()
         AIM_Initialize();
         if (ZoneScript* zoneScript = GetZoneScript() ? GetZoneScript() : GetInstanceScript())
             zoneScript->OnCreatureCreate(this);
+
+        sScriptMgr->OnCreatureAddWorld(this);
     }
 
     // Prevent stuck pets when zoning. Pets default to "follow" when added to world
@@ -102,6 +110,10 @@ void Pet::RemoveFromWorld()
         ///- Don't call the function for Creature, normal mobs + totems go in a different storage
         Unit::RemoveFromWorld();
         GetMap()->GetObjectsStore().Remove<Pet>(this);
+
+        // Last, after Unit::RemoveFromWorld cleared IsInWorld(). Do not despawn, delete or remove this pet from the
+        // hook. Never keep the pointer for later: defer by GUID and look it up again next update.
+        sScriptMgr->OnCreatureRemoveWorld(this);
     }
 }
 
@@ -140,9 +152,18 @@ std::pair<PetStable::PetInfo const*, PetSaveMode> Pet::GetLoadPetInfo(PetStable 
     else if (petEntry)
     {
         // known petEntry entry (unique for summoned pet, but non unique for hunter pet (only from current or not stabled pets)
+        // A character can hold more than one unslotted pet of the same entry (an older warlock demon left behind when a load
+        // failed once). Take the one saved last, so the demon that learned its grimoire spells comes back after a restart
+        // instead of the older copy the database happens to return first.
+        PetStable::PetInfo const* newest = nullptr;
         for (PetStable::PetInfo const& pet : stable.UnslottedPets)
             if (pet.CreatureId == petEntry)
-                return { &pet, PET_SAVE_NOT_IN_SLOT };
+                if (!newest || pet.LastSaveTime > newest->LastSaveTime
+                    || (pet.LastSaveTime == newest->LastSaveTime && pet.PetNumber > newest->PetNumber))
+                    newest = &pet;
+
+        if (newest)
+            return { newest, PET_SAVE_NOT_IN_SLOT };
     }
     else
     {
@@ -330,27 +351,28 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
     SetReactState(petInfo->ReactState);
     SetCanModifyStats(true);
 
-    if (getPetType() == SUMMON_PET && !current)              //all (?) summon pets come with full health when called, but not when they are current
-        SetFullPower(POWER_MANA);
-    else
+    uint32 savedhealth = petInfo->Health;
+    uint32 savedmana = petInfo->Mana;
+
+    // Classic 1.60: hunter pets have no mana; their curmana column keeps the happiness (pets saved before: content).
+    // A dead pet gets it too: loaded without it (its corpse had gone, a relog, a mount or a teleport), Revive Pet brought
+    // it back at 0 happiness, it lost loyalty every tick and a new pet ran away for good soon after (player report, 5 Nov).
+    if (HasHappiness())
     {
-        uint32 savedhealth = petInfo->Health;
-        uint32 savedmana = petInfo->Mana;
-        if (!savedhealth && getPetType() == HUNTER_PET)
-            setDeathState(JUST_DIED);
-        else
-        {
-            SetHealth(savedhealth);
-            // Classic 1.60: hunter pets have no mana; their curmana column keeps the happiness (pets saved before: content)
-            if (HasHappiness())
-            {
-                SetMaxPower(POWER_HAPPINESS, HAPPINESS_MAX);
-                SetPower(POWER_HAPPINESS, savedmana ? std::min<int32>(savedmana, HAPPINESS_MAX) : HAPPINESS_MAX / 2);
-            }
-            else
-                SetPower(POWER_MANA, savedmana);
-        }
+        SetMaxPower(POWER_HAPPINESS, HAPPINESS_MAX);
+        SetPower(POWER_HAPPINESS, savedmana ? std::min<int32>(savedmana, HAPPINESS_MAX) : HAPPINESS_MAX / 2);
     }
+
+    if (!savedhealth && getPetType() == HUNTER_PET)
+        setDeathState(JUST_DIED);
+
+    // Current health and mana are deliberately NOT restored here: SetHealth/SetPower clamp to their
+    // maxima, and the maxima only reach their final owner-scaled values through the auras applied
+    // while dressing in the load callback. Restoring here clamped both to the unscaled base maxima
+    // and silently discarded the rest — the pet entered the world looking injured, then visibly
+    // regenerated the difference on every login or teleport. Restoration happens at the end of
+    // the load callback instead (all (?) summon pets come with full health when called, but not
+    // when they are current).
 
     // set current pet as current
     // 0-4=current
@@ -388,21 +410,50 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
     if (!isTemporarySummon)
         m_charmInfo->LoadPetActionBar(petInfo->ActionBar);
 
-    map->AddToMap(ToCreature());
+    // The pet is deliberately NOT added to the world here. It enters the world only at the end of the
+    // async load below, once auras, spells and passives are all applied: a pet the players can see is
+    // always fully dressed, and a load cancelled in flight leaves nothing but a never-visible object
+    // for the callback to dispose of.
 
     //set last used pet number (for use in BG's)
     if (owner->GetTypeId() == TYPEID_PLAYER && isControlled() && !isTemporarySummoned() && (getPetType() == SUMMON_PET || getPetType() == HUNTER_PET))
         owner->ToPlayer()->SetLastPetNumber(petInfo->PetNumber);
 
     owner->GetSession()->AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::make_shared<PetLoadQueryHolder>(ownerid, petInfo->PetNumber)))
-        .AfterComplete([this, owner, session = owner->GetSession(), isTemporarySummon, current, lastSaveTime = petInfo->LastSaveTime, specializationId = petInfo->SpecializationId](SQLQueryHolderBase const& holder)
+        .AfterComplete([this, owner, session = owner->GetSession(), map, isTemporarySummon, current, savedhealth, savedmana, lastSaveTime = petInfo->LastSaveTime, specializationId = petInfo->SpecializationId, petNumber = petInfo->PetNumber](SQLQueryHolderBase const& holder)
     {
-        if (session->GetPlayer() != owner || owner->GetPet() != this)
-            return;
+        // The pet is not in the world yet; this pending load owns the object until it is either completed
+        // (AddToMap below) or disposed of here. Cancellation or invalidation therefore can never strand a
+        // visible half-loaded pet — there is only ever a never-visible object to delete.
+        // owner->GetPet() is NOT a usable validity check here: a not-in-world pet is not resolvable
+        // through the owner's object lookup (and it is empty while the owner is out of the world anyway).
+        bool ownerValid = session->GetPlayer() == owner;
+        // A newer load supersedes this one: SetMinion runs synchronously when a load starts, while this
+        // callback always runs after the db reply, so by then the guid already points at the newer pet.
+        // A superseded load must never enter the world — the owner can only ever have one visible pet,
+        // and a second one strands the first as an unlinked zombie that trips the Pet::Update assertion
+        // (live server crash, 26 Nov — bot hunter chain-teleports overlapping two resummon loads).
+        bool superseded = ownerValid && owner->GetPetGUID() != GetGUID();
+        if (!ownerValid || m_removed || owner->GetMap() != map || superseded)
+        {
+            if (ownerValid)
+            {
+                char const* reason = superseded ? "superseded by a newer load" : m_removed ? "removed mid-load" : "owner changed map";
+                TC_LOG_DEBUG("entities.pet", "Pet load cancelled ({}): pet number {} owner {}", reason, petNumber, owner->GetName());
+            }
+            else
+                TC_LOG_DEBUG("entities.pet", "Pet load cancelled: owner session changed, pet number {} — object disposed", petNumber);
 
-        // passing previous checks ensure that 'this' is still valid
-        if (m_removed)
+            // The owner's pet guid was assigned synchronously when the load began, before the pet
+            // entered the world. Release it so the parked-pet retry can resummon — a dangling guid
+            // would block ResummonPetTemporaryUnSummonedIfAny until relog or manual summon. This is
+            // a no-op if a newer pet already claimed the slot or RemovePet already cleared it.
+            if (ownerValid)
+                owner->SetMinion(this, false);
+
+            delete this;
             return;
+        }
 
         uint32 timediff = uint32(GameTime::GetGameTime() - lastSaveTime);
         _LoadAuras(holder.GetPreparedResult(PetLoadQueryHolder::AURAS), holder.GetPreparedResult(PetLoadQueryHolder::AURA_EFFECTS), timediff);
@@ -414,11 +465,60 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
             GetSpellHistory()->LoadFromDB<Pet>(holder.GetPreparedResult(PetLoadQueryHolder::COOLDOWNS), holder.GetPreparedResult(PetLoadQueryHolder::CHARGES));
             LearnPetPassives();
             InitLevelupSpellsForLevel();
+            // Classic 1.60: a beast tamed before it kept its wild abilities has none (auto attack only); give them now
+            if (getPetType() == HUNTER_PET && !KnowsActiveSpell())
+                LearnTameSpells();
             if (GetMap()->IsBattleArena())
                 RemoveArenaAuras();
 
             CastPetAuras(current);
         }
+
+        // forever-petscaling diagnostics: the dressing above is the sole source of the scaling auras
+        // (they are passive and never round-trip through the database), so verify them right after applying.
+        if (!isTemporarySummon && sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING))
+        {
+            uint32 expectedScalingSpell = 0;
+            if (getPetType() == HUNTER_PET)
+                expectedScalingSpell = SPELL_FOREVER_HUNTER_PET_SCALING;
+            else if (getPetType() == SUMMON_PET && owner->GetClass() == CLASS_WARLOCK)
+                expectedScalingSpell = SPELL_FOREVER_WARLOCK_PET_SCALING;
+
+            if (expectedScalingSpell && !HasAura(expectedScalingSpell))
+            {
+                TC_LOG_ERROR("entities.pet", "pet_scaling: pet {} dressed but scaling aura {} missing (number {} entry {} type {})",
+                    GetGUID().ToString(), expectedScalingSpell, petNumber, GetEntry(), uint32(getPetType()));
+            }
+        }
+
+        // Current health and mana are restored only now that dressing is complete: SetHealth/SetPower
+        // clamp to their maxima, which have reached their final owner-scaled values through the auras
+        // applied above. Restoring earlier (at load start) clamped both to the unscaled base maxima and
+        // silently discarded the rest — the pet entered the world looking injured, then visibly
+        // regenerated the difference on every login or teleport.
+        if (getPetType() == SUMMON_PET && !current)
+            SetFullPower(POWER_MANA);
+        else if (savedhealth || getPetType() != HUNTER_PET)
+        {
+            SetHealth(savedhealth);
+            if (!HasHappiness())
+                SetPower(POWER_MANA, savedmana);
+        }
+
+        // Focus is never persisted (the save slots carry health and mana/happiness only), so a
+        // focus-using pet would arrive empty and visibly climb on every login or teleport. It is
+        // a fast out-of-combat regen resource: the pet arrives combat-ready instead.
+        if (GetPowerType() == POWER_FOCUS)
+            SetFullPower(POWER_FOCUS);
+
+        // Dressing is complete: only now does the pet enter the world, fully loaded. Players never
+        // see a pet without its auras, spells and passives.
+        // Classic 1.60: a pet that appears next to its owner on a ship rides the ship, like any summon made there (Map::SummonCreature).
+        // Before the map add, so the create packet carries the transport.
+        if (TransportBase* transport = owner->GetTransport())
+            transport->AddPassenger(this, transport->GetPositionOffsetTo(GetPosition()));
+
+        map->AddToMap(ToCreature());
 
         TC_LOG_DEBUG("entities.pet", "New Pet has {}", GetGUID().ToString());
 
@@ -469,6 +569,13 @@ void Pet::SavePetToDB(PetSaveMode mode)
     if (!GetEntry())
         return;
 
+    // A mid-load save would capture the not-yet-dressed pet: its auras, spells and passives are only
+    // applied once the async load completes, and they never round-trip through the database. The rows
+    // already in the database are by definition the newest complete state, so saving now can only lose
+    // data. Abandons still proceed: deleting is independent of the pet's loaded state.
+    if (m_loading && mode != PET_SAVE_AS_DELETED)
+        return;
+
     // save only fully controlled creature
     if (!isControlled())
         return;
@@ -498,12 +605,19 @@ void Pet::SavePetToDB(PetSaveMode mode)
     // save auras before possibly removing them
     _SaveAuras(trans);
 
+    // A warlock demon (any summoned pet) is the current pet through an unslotted index, never an active slot. Saved as the
+    // current pet it stays out with its owner, like a hunter pet in its active slot, so it keeps its auras. Every save of
+    // the warlock (autosave, level up, a GM command) took all of them off: Soul Link 25228 went with them, so the link broke
+    // while the demon was still out (player report), and the demon lost its passives until it was summoned again. A pet put
+    // away still loses them when it leaves the map.
+    bool const staysOutAsCurrent = mode == PET_SAVE_AS_CURRENT && owner->GetPetStable()->GetCurrentUnslottedPetIndex();
+
     if (mode == PET_SAVE_AS_CURRENT)
         if (Optional<uint32> activeSlot = owner->GetPetStable()->GetCurrentActivePetIndex())
             mode = PetSaveMode(*activeSlot);
 
     // stable and not in slot saves
-    if (mode < PET_SAVE_FIRST_ACTIVE_SLOT || mode >= PET_SAVE_LAST_ACTIVE_SLOT)
+    if (!staysOutAsCurrent && (mode < PET_SAVE_FIRST_ACTIVE_SLOT || mode >= PET_SAVE_LAST_ACTIVE_SLOT))
         RemoveAllAuras();
 
     _SaveSpells(trans);
@@ -633,6 +747,14 @@ void Pet::setDeathState(DeathState s)                       // overwrite virtual
 
             //SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_STUNNED);
         }
+
+        // Classic 1.60: a pet that dies outside PvP loses one whole happiness level
+        // (VMaNGOS Pet::SetDeathState). Battlegrounds and arenas are exempt, and because loyalty only
+        // reacts to the happiness *level* on its 12 s tick, an exempt death costs no loyalty either.
+        // `IsInWorld()` keeps the penalty off the load path: LoadFromDB revives a pet that was saved
+        // dead by going through JUST_DIED -> CORPSE, which is not a death that just happened.
+        if (HasHappiness() && IsInWorld() && !GetMap()->IsBattlegroundOrArena())
+            ModifyPower(POWER_HAPPINESS, -HAPPINESS_MAX / 3);
     }
     else if (getDeathState() == ALIVE)
     {
@@ -664,9 +786,19 @@ void Pet::Update(uint32 diff)
         {
             // unsummon pet that lost owner
             Player* owner = GetOwner();
-            if ((!IsWithinDistInMap(owner, GetMap()->GetVisibilityRange()) && !isPossessed()) || (isControlled() && !owner->GetPetGUID()))
+            bool const outOfSight = !IsWithinDistInMap(owner, GetMap()->GetVisibilityRange()) && !isPossessed();
+            if (outOfSight && isControlled() && owner->GetPetGUID() == GetGUID() && CatchUpWithOwner())
+                break;
+            // The owner went where the pet could not follow (a boat or zeppelin, a taxi, a teleport): the pet was dismissed for good and
+            // a warlock found the Imp gone after the trip (player report, 3 Nov). Put it away like a mount-up does; it comes back once the
+            // owner stands on the ground again.
+            if (outOfSight && isControlled() && owner->GetPetGUID() == GetGUID() && ParkForOwnerTravel())
+                return;
+            if (outOfSight || (isControlled() && !owner->GetPetGUID()))
             //if (!owner || (!IsWithinDistInMap(owner, GetMap()->GetVisibilityDistance()) && (owner->GetCharmGUID() && (owner->GetCharmGUID() != GetGUID()))) || (isControlled() && !owner->GetPetGUID()))
             {
+                TC_LOG_INFO("entities.pet", "Pet {} ({}) of {} dismissed: {}", GetName(), GetEntry(), owner->GetName(),
+                    outOfSight ? "out of its owner's sight" : "owner has no pet");
                 Remove(PET_SAVE_NOT_IN_SLOT, true);
                 return;
             }
@@ -675,8 +807,12 @@ void Pet::Update(uint32 diff)
             {
                 if (owner->GetPetGUID() != GetGUID())
                 {
-                    TC_LOG_ERROR("entities.pet", "Pet {} is not pet of owner {}, removed", GetEntry(), GetOwner()->GetName());
-                    ASSERT(getPetType() != HUNTER_PET, "Unexpected unlinked pet found for owner %s", owner->GetSession()->GetPlayerInfo().c_str());
+                    // An owner points at one pet at a time; this one is not it. Remove() below puts it away cleanly, so log it rather
+                    // than take the whole server down for a hunter pet (Karrz1/ForeverCore crashed here on 26 Nov after a change to
+                    // how pets load; our load path does not do that, but any other way to strand a pet should not crash either).
+                    TC_LOG_ERROR("entities.pet", "Pet {} ({}) of {} is not its owner's pet ({}), removed; {}", GetEntry(),
+                        getPetType() == HUNTER_PET ? "hunter pet" : "summon", GetOwner()->GetName(), owner->GetPetGUID().ToString(),
+                        owner->GetSession()->GetPlayerInfo());
                     Remove(PET_SAVE_NOT_IN_SLOT);
                     return;
                 }
@@ -696,12 +832,15 @@ void Pet::Update(uint32 diff)
             // Classic 1.60: hunter pets slowly lose happiness, 1.5 times as fast in combat (VMaNGOS Pet::LooseHappiness)
             if (HasHappiness())
             {
-                if (m_happinessTimer > diff)
+                if (Player const* owner = GetOwner(); owner && owner->GetSession() && owner->GetSession()->IsBot())
+                    SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                else if (m_happinessTimer > diff)
                     m_happinessTimer -= diff;
                 else
                 {
                     m_happinessTimer = HAPPINESS_LOSS_INTERVAL;
-                    ModifyPower(POWER_HAPPINESS, -(IsInCombat() ? HAPPINESS_LOSS * 3 / 2 : HAPPINESS_LOSS));
+                    int32 loss = int32(HAPPINESS_LOSS * (IsInCombat() ? 1.5f : 1.0f) * sWorld->getRate(RATE_PET_HAPPINESS_DECAY));
+                    ModifyPower(POWER_HAPPINESS, -loss);
                 }
             }
 
@@ -763,6 +902,45 @@ void Pet::Update(uint32 diff)
             break;
     }
     Creature::Update(diff);
+}
+
+bool Pet::CatchUpWithOwner()
+{
+    Player* owner = GetOwner();
+    if (!owner || !owner->IsInWorld() || !owner->IsAlive() || !IsInWorld() || !IsAlive() || m_removed || isPossessed())
+        return false;
+    if (owner->GetMap() != GetMap() || !InSamePhase(owner) || owner->GetTransport() != GetTransport())
+        return false;
+    if (owner->IsInFlight() || owner->IsBeingTeleported() || owner->IsPetNeedBeTemporaryUnsummoned())
+        return false;
+    if (GetCharmInfo() && GetCharmInfo()->HasStayCommand())
+        return false;                                       // told to stay there: dismissed as before
+
+    // A fight it was left at stays behind, or the pet would run straight back to it and drop out of sight again.
+    CombatStop(true);
+    StopMoving();
+    float x, y, z;
+    owner->GetClosePoint(x, y, z, GetCombatReach(), PET_FOLLOW_DIST, GetFollowAngle());
+    NearTeleportTo(x, y, z, owner->GetOrientation());
+    TC_LOG_INFO("entities.pet", "Pet {} ({}) of {} fell out of sight, set down next to its owner at ({:.0f},{:.0f},{:.0f})",
+        GetName(), GetEntry(), owner->GetName(), x, y, z);
+    return true;
+}
+
+bool Pet::ParkForOwnerTravel()
+{
+    Player* owner = GetOwner();
+    if (!owner || !owner->IsInWorld() || !owner->IsAlive() || !IsInWorld() || !IsAlive() || m_removed || isPossessed() || isTemporarySummoned())
+        return false;
+    if (GetCharmInfo() && GetCharmInfo()->HasStayCommand())
+        return false;                                       // told to stay there: dismissed as before
+    if (owner->GetMap() != GetMap())
+        return false;
+
+    TC_LOG_INFO("entities.pet", "Pet {} ({}) of {} could not follow its owner (transport, flight or teleport), put away until the owner is back on the ground",
+        GetName(), GetEntry(), owner->GetName());
+    owner->ParkPetForTravel();
+    return true;
 }
 
 void Pet::Remove(PetSaveMode mode, bool returnreagent)
@@ -856,14 +1034,19 @@ bool Pet::CreateBaseAtCreature(Creature* creature)
 
     SetDisplayId(creature->GetDisplayId());
 
-    if (CreatureFamilyEntry const* cFamily = sCreatureFamilyStore.LookupEntry(cinfo->family))
+    WorldSession const* osess = GetOwner() ? GetOwner()->GetSession() : nullptr;
+
+    // A tamed rare beast (Broken Tooth, Lupos, ...) keeps its own name, every other beast takes its family's name; the hunter may
+    // rename either (live since 8.1.5, and so in WoW Forever)
+    bool const keepsOwnName = cinfo->Classification == CreatureClassifications::Rare || cinfo->Classification == CreatureClassifications::RareElite;
+    CreatureFamilyEntry const* cFamily = keepsOwnName ? nullptr : sCreatureFamilyStore.LookupEntry(cinfo->family);
+    if (cFamily)
     {
-        WorldSession const* osess = GetOwner() ? GetOwner()->GetSession() : nullptr;
         LocaleConstant loc = osess ? osess->GetSessionDbcLocale() : DEFAULT_LOCALE;
         SetName(cFamily->Name[loc]);
     }
     else
-        SetName(creature->GetNameForLocaleIdx(sObjectMgr->GetDBCLocaleIndex()));
+        SetName(creature->GetNameForLocaleIdx(osess ? osess->GetSessionDbLocaleIndex() : sObjectMgr->GetDBCLocaleIndex()));
 
     return true;
 }
@@ -960,6 +1143,8 @@ bool Pet::ModifyLoyalty(int32 addvalue)
             // vanilla: a Rebellious pet that keeps losing loyalty runs away for good
             m_loyaltyPoints = 0;
             Player* owner = GetOwner();
+            TC_LOG_INFO("entities.pet", "Pet {} ({}) of {} ran away: Rebellious and unhappy (happiness {})", GetName(), GetEntry(),
+                owner->GetName(), GetPower(POWER_HAPPINESS));
             ChatHandler(owner->GetSession()).SendSysMessage("Your pet has run away");
             Remove(PET_SAVE_AS_DELETED);
             return false;
@@ -976,9 +1161,12 @@ bool Pet::ModifyLoyalty(int32 addvalue)
     {
         m_loyaltyLevel = loyaltyLevel;
         UpdateTrainingPoints();
-        if (Player* owner = GetOwner())
-            owner->UpdateStablePetLoyalty(m_charmInfo->GetPetNumber(), m_loyaltyLevel, m_loyaltyPoints);
     }
+
+    // the client reads loyalty only from the stable pet values: sent on level changes alone, the points it shows never moved
+    // between loyalty levels ("pets do not gain loyalty experience")
+    if (Player* owner = GetOwner())
+        owner->UpdateStablePetLoyalty(m_charmInfo->GetPetNumber(), m_loyaltyLevel, m_loyaltyPoints);
     return true;
 }
 
@@ -1048,6 +1236,178 @@ void Pet::UpdateTrainingPoints()
     auto unitData = m_values.ModifyValue(&Unit::m_unitData);
     SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicTrainingPointsUsed), uint16(std::min<uint32>(GetTrainingPointsUsed(), 0xFFFF)));
     SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicTrainingPointsTotal), uint16(std::min<uint32>(GetTrainingPointsTotal(), 0xFFFF)));
+}
+
+uint32 Pet::GetTrainerTaughtPetSpell(uint32 trainerSpellId)
+{
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(trainerSpellId, DIFFICULTY_NONE);
+    if (!spellInfo)
+        return 0;
+
+    for (SpellEffectInfo const& effect : spellInfo->GetEffects())
+        if (effect.IsEffect(SPELL_EFFECT_LEARN_SPELL) && effect.TriggerSpell && effect.TargetA.GetTarget() == TARGET_UNIT_PET)
+            return effect.TriggerSpell;
+    return 0;
+}
+
+bool Pet::IsTrainerTaughtPetSpell(uint32 petSpellId)
+{
+    static std::unordered_set<uint32> const taught = []
+    {
+        std::unordered_set<uint32> result;
+        sSpellMgr->ForEachSpellInfo([&](SpellInfo const* spellInfo)
+        {
+            if (uint32 petSpell = GetTrainerTaughtPetSpell(spellInfo->Id))
+                result.insert(petSpell);
+        });
+        return result;
+    }();
+    return taught.contains(petSpellId);
+}
+
+// "I wish to untrain my pet." on the pet trainer menus: GossipOptionID 96000000 + MenuID (sql/custom/world 2026_10_28_20)
+bool Pet::IsPetUntrainGossipOption(int32 gossipOptionId)
+{
+    return gossipOptionId >= 96000000 && gossipOptionId < 97000000;
+}
+
+bool Pet::KnowsSpellOrHigherRank(uint32 spellId) const
+{
+    if (HasSpell(spellId))
+        return true;
+
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE);
+    if (!spellInfo || !spellInfo->IsRanked())
+        return false;
+
+    for (auto const& [knownId, petSpell] : m_spells)
+    {
+        if (petSpell.state == PETSPELL_REMOVED)
+            continue;
+        if (SpellInfo const* known = sSpellMgr->GetSpellInfo(knownId, DIFFICULTY_NONE))
+            if (known->IsDifferentRankOf(spellInfo) && known->IsHighRankOf(spellInfo))
+                return true;
+    }
+    return false;
+}
+
+uint32 Pet::UntrainTrainerSpells()
+{
+    std::vector<uint32> spells;
+    for (auto const& [spellId, petSpell] : m_spells)
+        if (petSpell.state != PETSPELL_REMOVED && IsTrainerTaughtPetSpell(spellId))
+            spells.push_back(spellId);
+
+    if (spells.empty())
+        return 0;
+
+    unlearnSpells(spells, false, true);
+    InitLevelupSpellsForLevel();                            // gives back the family spells its level grants (Growl) if a trained rank replaced them
+    if (Player* owner = GetOwner())
+        owner->PetSpellInitialize();
+    return uint32(spells.size());
+}
+
+std::vector<uint32> const* Pet::GetTameSpells(uint32 creatureEntry)
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const spells = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> result;
+        if (QueryResult query = WorldDatabase.Query("SELECT CreatureEntry, SpellId FROM classic_pet_tame_spell ORDER BY CreatureEntry, SpellId"))
+        {
+            do
+            {
+                Field* fields = query->Fetch();
+                uint32 spellId = fields[1].GetUInt32();
+                if (!sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE))
+                {
+                    TC_LOG_ERROR("sql.sql", "Table `classic_pet_tame_spell` has unknown spell {} for creature {}, skipped.", spellId, fields[0].GetUInt32());
+                    continue;
+                }
+                result[fields[0].GetUInt32()].push_back(spellId);
+            } while (query->NextRow());
+        }
+        TC_LOG_INFO("server.loading", ">> Loaded the abilities of {} Classic tameable beasts", result.size());
+        return result;
+    }();
+
+    auto itr = spells.find(creatureEntry);
+    return itr != spells.end() ? &itr->second : nullptr;
+}
+
+uint32 Pet::GetBeastTrainingTeachSpell(uint32 petSpellId)
+{
+    // the hunter's Beast Training ranks (skill line 261, e.g. 17254 Bite Rank 1) each have a Learn Spell effect on the pet
+    static constexpr uint32 SKILL_LINE_BEAST_TRAINING = 261;
+    static std::unordered_map<uint32, uint32> const teachSpells = []
+    {
+        std::unordered_map<uint32, uint32> result;
+        sSpellMgr->ForEachSpellInfo([&](SpellInfo const* spellInfo)
+        {
+            if (spellInfo->Difficulty != DIFFICULTY_NONE)
+                return;
+            if (uint32 petSpell = GetTrainerTaughtPetSpell(spellInfo->Id))
+                if (IsPartOfSkillLine(SKILL_LINE_BEAST_TRAINING, spellInfo->Id))
+                    result.emplace(petSpell, spellInfo->Id);
+        });
+        return result;
+    }();
+
+    auto itr = teachSpells.find(petSpellId);
+    return itr != teachSpells.end() ? itr->second : 0;
+}
+
+void Pet::LearnTameSpells()
+{
+    if (getPetType() != HUNTER_PET)
+        return;
+
+    std::vector<uint32> const* spells = GetTameSpells(GetEntry());
+    if (!spells)
+        return;
+
+    for (uint32 spellId : *spells)
+        if (!KnowsSpellOrHigherRank(spellId))
+            learnSpell(spellId);                            // replaces a lower rank of it
+}
+
+bool Pet::KnowsActiveSpell() const
+{
+    for (auto const& [spellId, petSpell] : m_spells)
+    {
+        if (petSpell.state == PETSPELL_REMOVED)
+            continue;
+        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE))
+            if (!spellInfo->IsPassive())
+                return true;
+    }
+    return false;
+}
+
+void Pet::CheckLearning(uint32 spellId)
+{
+    if (getPetType() != HUNTER_PET)
+        return;
+
+    Player* owner = GetOwner();
+    if (!owner)
+        return;
+
+    // only what the beast knew in the wild teaches its hunter; ranks the hunter taught it are known already
+    std::vector<uint32> const* tameSpells = GetTameSpells(GetEntry());
+    if (!tameSpells || std::find(tameSpells->begin(), tameSpells->end(), spellId) == tameSpells->end())
+        return;
+
+    uint32 teachSpell = GetBeastTrainingTeachSpell(spellId);
+    if (!teachSpell || owner->HasSpell(teachSpell))
+        return;
+
+    if (!roll_chance(10))
+        return;
+
+    owner->LearnSpell(teachSpell, false);
+    TC_LOG_DEBUG("entities.pet", "Pet::CheckLearning: {} learned Beast Training spell {} from its pet {} (entry {}) using spell {}",
+        owner->GetName(), teachSpell, GetGUID().ToString(), GetEntry(), spellId);
 }
 
 bool Pet::CreateBaseAtTamed(CreatureTemplate const* cinfo, Map* map)
@@ -1121,9 +1481,10 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
 
     SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, float(petlevel * 50));
 
-    // Classic 1.60 (vanilla): pets keep their creature's attack speed (a tamed beast keeps the speed it had in the wild);
-    // retail forced 2.0 sec
-    uint32 const attackTime = cinfo->BaseAttackTime ? cinfo->BaseAttackTime : BASE_ATTACK_TIME;
+    // Classic 1.60: a hunter pet swings at 2.0 sec and keeps the speed it had in the wild through its Faster / Slower Attack passive
+    // (ClassicPetAttackSpeed.h, learned in LearnPetPassives); other pets keep their creature's attack speed
+    uint32 const attackTime = petType == HUNTER_PET ? ClassicPetAttackSpeed::BaseAttackTimeMs
+                            : cinfo->BaseAttackTime ? cinfo->BaseAttackTime : BASE_ATTACK_TIME;
     SetBaseAttackTime(BASE_ATTACK, attackTime);
     SetBaseAttackTime(OFF_ATTACK, attackTime);
     SetBaseAttackTime(RANGED_ATTACK, cinfo->RangeAttackTime ? cinfo->RangeAttackTime : BASE_ATTACK_TIME);
@@ -1300,6 +1661,24 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                     SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel + (petlevel / 4)));
                     break;
                 }
+                case PET_HUNTER_HAWK: // Classic 1.60 (WoW Forever) Summon Hawk
+                {
+                    // Live combat logs (wowsims/forever, MIT, docs/evidence EV-0073): the hawk's own roll is 0.153 of the creature damage per
+                    // second for its level over a 2.5 sec swing, 22% either side of it, with Unleashed Fury 5/5 and Focused Fire 2/2 in it
+                    // (taken out here, they go on top for the hunter who has them); the attack power part comes on top in
+                    // Guardian::UpdateDamagePhysical. It swings every 2.5 sec with its hunter's ranged haste (quiver, Quick Shots) as summoned.
+                    // It has no armor of its own (EV-0074): Guardian::UpdateArmor gives it 30% of its hunter's.
+                    float const roll = GetBaseDamageForLevel(petlevel) * 0.153f * 2.5f / HUNTER_HAWK_LOG_TALENT_MULTIPLIER;
+                    SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, 0.0f);
+                    SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, roll * 0.78f);
+                    SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, roll * 1.22f);
+                    uint32 swingTime = 2500;
+                    if (Player const* hunter = GetOwner()->ToPlayer())
+                        if (uint32 const rangedBase = hunter->GetBaseAttackTime(RANGED_ATTACK))
+                            swingTime = uint32(2500.0f * float(hunter->m_unitData->RangedAttackRoundBaseTime) / float(rangedBase));
+                    SetBaseAttackTime(BASE_ATTACK, swingTime);
+                    break;
+                }
                 case 28017: // Bloodworms
                 {
                     SetCreateHealth(4 * petlevel);
@@ -1328,6 +1707,23 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         }
     }
 
+    // Classic 1.60 (vanilla): a creature's own pet or guardian has the stats of a vanilla creature of its level, class level stats times its own
+    // multipliers (VMaNGOS Pet::InitStatsForLevel), not the client's damage per second up to 1.5 times over; health, mana and armor of a
+    // pet_levelstats row win. Its health is the create health alone (no flat health left from the level it was created at).
+    if (!IsPet() && !GetOwner()->IsCharmedOwnedByPlayerOrPlayer() && sObjectMgr->GetCreatureClassicStats(cinfo->Entry)
+        && sObjectMgr->GetCreatureClassicClassLevelStats(petlevel, cinfo->unit_class))
+    {
+        UpdateLevelDependantStats();
+        SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, 0.0f);
+        if (pInfo)
+        {
+            SetCreateHealth(std::max(1u, uint32(pInfo->health * GetHealthMod(cinfo->Classification))));
+            SetCreateMana(pInfo->mana);
+            if (pInfo->armor > 0)
+                SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, float(pInfo->armor));
+        }
+    }
+
     UpdateAllStats();
 
     SetFullHealth();
@@ -1337,7 +1733,7 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
 
 bool Pet::HaveInDiet(ItemTemplate const* item) const
 {
-    if (!item->FoodType)
+    if (!item->FoodType || item->FoodType > 32)   // one bit of CreatureFamily.PetFoodMask per type
         return false;
 
     CreatureTemplate const* cInfo = GetCreatureTemplate();
@@ -1349,7 +1745,7 @@ bool Pet::HaveInDiet(ItemTemplate const* item) const
         return false;
 
     uint32 diet = cFamily->PetFoodMask;
-    uint32 FoodMask = 1 << (item->FoodType-1);
+    uint32 FoodMask = 1u << (item->FoodType - 1);
     return (diet & FoodMask) != 0;
 }
 
@@ -1686,7 +2082,17 @@ bool Pet::addSpell(uint32 spellId, ActiveStates active /*= ACT_DECIDE*/, PetSpel
     m_spells[spellId] = newspell;
 
     if (spellInfo->IsPassive() && (!spellInfo->CasterAuraState || HasAuraState(AuraStateType(spellInfo->CasterAuraState))))
-        CastSpell(this, spellId, true);
+    {
+        // Classic 1.60: the hunter pet passives Faster / Slower Attack (ClassicPetAttackSpeed.h) name "the caster's pet"
+        // (TARGET_UNIT_PET) as their target. Cast by the pet that target is the pet's own pet, which it has none of, so the cast
+        // found no target and the pet kept its 2.0 sec swing (GitHub #42). Learned by the pet, the pet is the one they are for.
+        bool const targetsCasterPet = std::any_of(spellInfo->GetEffects().begin(), spellInfo->GetEffects().end(),
+            [](SpellEffectInfo const& effect) { return effect.IsAura() && effect.TargetA.GetTarget() == TARGET_UNIT_PET; });
+        if (targetsCasterPet)
+            AddAura(spellId, this);
+        else
+            CastSpell(this, spellId, true);
+    }
     else
         m_charmInfo->AddSpellToActionBar(spellInfo);
 
@@ -1708,6 +2114,7 @@ bool Pet::learnSpell(uint32 spell_id)
         packet.Spells.push_back(spell_id);
         GetOwner()->SendDirectMessage(packet.Write());
         GetOwner()->PetSpellInitialize();
+        UpdateTrainingPoints();
     }
     return true;
 }
@@ -1779,6 +2186,7 @@ bool Pet::unlearnSpell(uint32 spell_id, bool learn_prev, bool clear_ab)
             WorldPackets::Pet::PetUnlearnedSpells packet;
             packet.Spells.push_back(spell_id);
             GetOwner()->SendDirectMessage(packet.Write());
+            UpdateTrainingPoints();
         }
         return true;
     }
@@ -1798,9 +2206,13 @@ void Pet::unlearnSpells(std::vector<uint32> const& spellIds, bool learn_prev, bo
     }
 
     if (!m_loading)
+    {
         if (Player* o = GetOwner())
             if (WorldSession* sess = o->GetSession())
                 sess->SendPacket(packet.Write());
+
+        UpdateTrainingPoints();
+    }
 }
 
 bool Pet::removeSpell(uint32 spell_id, bool learn_prev, bool clear_ab)
@@ -1978,6 +2390,35 @@ void Pet::LearnPetPassives()
         for (uint32 spellId : petStore->second)
             addSpell(spellId, ACT_DECIDE, PETSPELL_NEW, PETSPELL_FAMILY);
     }
+
+    // Classic 1.60: the passive that gives a hunter pet (2.0 sec swing) the attack speed its beast has in the wild
+    if (getPetType() == HUNTER_PET)
+        if (ClassicPetAttackSpeed::Step const* step = ClassicPetAttackSpeed::ForWildAttackTime(cInfo->BaseAttackTime))
+            addSpell(step->spellId, ACT_DECIDE, PETSPELL_NEW, PETSPELL_FAMILY);
+
+    // WoW Forever: permanent pets scale off their owner's gear through a hidden owner-power-scaling aura
+    // (see Pet::ScalingSpells in Pet.h). Official gates it behind warlock demons and every hunter pet family;
+    // guardians and temporary summons keep their own scaling and get neither aura.
+    if (sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING))
+    {
+        if (getPetType() == HUNTER_PET)
+            addSpell(SPELL_FOREVER_HUNTER_PET_SCALING, ACT_DECIDE, PETSPELL_NEW, PETSPELL_FAMILY);
+        else if (getPetType() == SUMMON_PET && GetOwner() && GetOwner()->GetClass() == CLASS_WARLOCK)
+            addSpell(SPELL_FOREVER_WARLOCK_PET_SCALING, ACT_DECIDE, PETSPELL_NEW, PETSPELL_FAMILY);
+        else
+            return;
+
+        // 415431 is hidden but not passive (Attr0 0x40190 lacks SPELL_ATTR0_PASSIVE), so
+        // addSpell would only file it on the action bar — cast it to get the aura applied
+        CastSpell(this, SPELL_FOREVER_PET_AVOIDANCE, true);
+    }
+}
+
+void Pet::RecalculateOwnerScalingAuras()
+{
+    for (uint32 spellId : { SPELL_FOREVER_HUNTER_PET_SCALING, SPELL_FOREVER_WARLOCK_PET_SCALING })
+        if (Aura* aura = GetAura(spellId))
+            aura->RecalculateAmountOfEffects();
 }
 
 void Pet::CastPetAuras(bool current)

@@ -40,7 +40,7 @@ old layout: 0x805f7c is the name string allocation, 0x458344c the voice string "
 
 - The mapping of main-group messages in the 0x1C0..0x268 region (a Classic-only message sits somewhere there in 70245) and for many
   messages beyond the sniffed anchors: the arithmetic table is right wherever a check exists, everything else needs the case table
-  (the extracted case list of the client main-group handler) compared with our writers one by one.
+  (`/mnt/project-files/audit/70291-client/main-group-cases.txt`) compared with our writers one by one.
 - 398 of 911 constructors were not decrypted in the dump (those messages never arrived during play). A longer session that touches
   battlegrounds, inspect, trade, auction house, mail, quests widens it (`Dump-WowBMemory.ps1 -Seconds`).
 - The meaning of the two new PARTY_UPDATE values, the other groups' tables (chat 0x4C.., battleground/pvp 0x4C..), the client-bound

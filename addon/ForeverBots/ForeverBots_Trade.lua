@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later
 local _, ns = ...
 local net = ns.Net
 net.ANSWERS.BOT_TRADE_RESP = true

@@ -18,6 +18,7 @@
 #include "Group.h"
 #include "Battleground.h"
 #include "BattlegroundMgr.h"
+#include "BotGroupRules.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
@@ -38,6 +39,7 @@
 #include "PartyPackets.h"
 #include "Pet.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 #include "UpdateData.h"
 #include "World.h"
 #include "WorldSession.h"
@@ -336,12 +338,43 @@ void Group::ConvertToGroup()
         return; // What message error should we send?
 
     m_groupFlags = GroupFlags(m_groupFlags & ~GROUP_FLAG_RAID);
+    m_raidChosenByLeader = false;
 
     if (m_subGroupsCounts)
     {
         delete[] m_subGroupsCounts;
         m_subGroupsCounts = nullptr;
     }
+
+    // A party has one sub group. A member the raid had put in another one (the 6th member goes to group 2 and stays there when
+    // the raid is back to 5) did not count as in the party with the others after the change: party auras, totems and party
+    // spells check the sub group. Everyone goes back to the first sub group, as AddMember does for a party.
+    CharacterDatabaseTransaction subGroupTrans = (!isBGGroup() && !isBFGroup()) ? CharacterDatabase.BeginTransaction() : nullptr;
+    for (MemberSlot& slot : m_memberSlots)
+    {
+        if (!slot.group)
+            continue;
+
+        slot.group = 0;
+
+        if (subGroupTrans)
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_GROUP_MEMBER_SUBGROUP);
+            stmt->setUInt8(0, 0);
+            stmt->setUInt64(1, slot.guid.GetCounter());
+            subGroupTrans->Append(stmt);
+        }
+
+        if (Player* player = ObjectAccessor::FindConnectedPlayer(slot.guid))
+        {
+            if (player->GetGroup() == this)
+                player->GetGroupRef().setSubGroup(0);
+            else
+                player->GetOriginalGroupRef().setSubGroup(0);
+        }
+    }
+    if (subGroupTrans)
+        CharacterDatabase.CommitTransaction(subGroupTrans);
 
     if (!isBGGroup() && !isBFGroup())
     {
@@ -464,7 +497,10 @@ bool Group::AddMember(Player* player)
 
     SubGroupCounterIncrease(subGroup);
 
-    player->SetGroupInvite(nullptr);
+    // A player can be put in a group (a battleground's raid) with an invite of another group pending. That group keeps a list of the
+    // players it invited, which must not hold a player it would no longer be told is gone (a dangling pointer after logout).
+    if (Group* invitingGroup = player->GetGroupInvite())
+        invitingGroup->RemoveInvite(player);
     if (player->GetGroup())
     {
         if (isBGGroup() || isBFGroup()) // if player is in group and he is being added to BG raid group, then call SetBattlegroundRaid()
@@ -1151,51 +1187,31 @@ void Group::UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed)
     if (GetLootMethod() == FREE_FOR_ALL)
         return;
 
+    // bots take a turn only while no player of the group is near the corpse (BotGroupRules::NextRoundRobinLooter)
     ObjectGuid oldLooterGUID = GetLooterGuid();
-    member_citerator guid_itr = _getMemberCSlot(oldLooterGUID);
-    if (guid_itr != m_memberSlots.end())
+    std::vector<ObjectGuid> memberGuids;
+    std::vector<BotGroupRules::LooterCandidate> candidates;
+    std::size_t current = m_memberSlots.size();
+    for (MemberSlot const& slot : m_memberSlots)
     {
-        if (ifneed)
+        if (slot.guid == oldLooterGUID)
+            current = memberGuids.size();
+
+        BotGroupRules::LooterCandidate& candidate = candidates.emplace_back();
+        if (Player* player = ObjectAccessor::FindPlayer(slot.guid))
         {
-            // not update if only update if need and ok
-            Player* looter = ObjectAccessor::FindPlayer(guid_itr->guid);
-            if (looter && looter->IsAtGroupRewardDistance(pLootedObject))
-                return;
+            candidate.inRange = player->IsAtGroupRewardDistance(pLootedObject);
+            candidate.bot = player->GetSession()->IsBot();
         }
-        ++guid_itr;
+        memberGuids.push_back(slot.guid);
     }
 
-    // search next after current
-    Player* pNewLooter = nullptr;
-    for (member_citerator itr = guid_itr; itr != m_memberSlots.end(); ++itr)
+    std::size_t const next = BotGroupRules::NextRoundRobinLooter(candidates, current, ifneed);
+    if (next < memberGuids.size())
     {
-        if (Player* player = ObjectAccessor::FindPlayer(itr->guid))
-            if (player->IsAtGroupRewardDistance(pLootedObject))
-            {
-                pNewLooter = player;
-                break;
-            }
-    }
-
-    if (!pNewLooter)
-    {
-        // search from start
-        for (member_citerator itr = m_memberSlots.begin(); itr != guid_itr; ++itr)
+        if (oldLooterGUID != memberGuids[next])
         {
-            if (Player* player = ObjectAccessor::FindPlayer(itr->guid))
-                if (player->IsAtGroupRewardDistance(pLootedObject))
-                {
-                    pNewLooter = player;
-                    break;
-                }
-        }
-    }
-
-    if (pNewLooter)
-    {
-        if (oldLooterGUID != pNewLooter->GetGUID())
-        {
-            SetLooterGuid(pNewLooter->GetGUID());
+            SetLooterGuid(memberGuids[next]);
             SendUpdate();
         }
     }
@@ -1637,6 +1653,23 @@ bool Group::isLFGGroup() const
 bool Group::isRaidGroup() const
 {
     return (m_groupFlags & GROUP_FLAG_RAID) != 0;
+}
+
+bool Group::HasBotMember() const
+{
+    for (GroupReference const& itr : GetMembers())
+        if (itr.GetSource()->GetSession()->IsBot())
+            return true;
+    return false;
+}
+
+bool Group::IsRaidForQuests() const
+{
+    std::size_t players = 0;
+    for (GroupReference const& itr : GetMembers())
+        if (!itr.GetSource()->GetSession()->IsBot())
+            ++players;
+    return BotGroupRules::QuestRaidRuleApplies(isRaidGroup(), players, MAX_GROUP_SIZE);
 }
 
 bool Group::isBGGroup() const

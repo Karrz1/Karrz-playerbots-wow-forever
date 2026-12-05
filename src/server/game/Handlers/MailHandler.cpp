@@ -33,6 +33,8 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "RealmList.h"
+#include "ScriptMgr.h"
 #include "World.h"
 
 bool WorldSession::CanOpenMailBox(ObjectGuid guid)
@@ -91,6 +93,21 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
         // The client sends recipients as "Name" or "Name Surname"
         std::string recipientName = sendMail.Info.Target;
         std::string recipientSurname;
+
+        // The 70790 client asks for a full name and sends "Name-Realm" ("Name Surname-Realm"); this realm's own suffix is dropped
+        if (size_t dashPos = recipientName.rfind('-'); dashPos != std::string::npos)
+        {
+            if (std::shared_ptr<Realm const> currentRealm = sRealmList->GetCurrentRealm())
+            {
+                std::string suffix = recipientName.substr(dashPos + 1);
+                std::string realmName = currentRealm->Name;
+                std::erase(suffix, ' ');
+                std::erase(realmName, ' ');
+                if (!suffix.empty() && StringEqualI(suffix, realmName))
+                    recipientName.erase(dashPos);
+            }
+        }
+
         if (size_t spacePos = recipientName.find(' '); spacePos != std::string::npos)
         {
             recipientSurname = recipientName.substr(spacePos + 1);
@@ -104,9 +121,10 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
         {
             if (!recipientSurname.empty())
             {
-                // character names are unique in this core, the surname has to match as well
+                // character names are unique in this core, the surname has to match as well (a character without one,
+                // a bot or any character with Classic.CharacterSurnames = 0, is found by the name alone)
                 CharacterCacheEntry const* entry = sCharacterCache->GetCharacterCacheByName(recipientName);
-                if (entry && StringEqualI(entry->Surname, recipientSurname))
+                if (entry && (entry->Surname.empty() || StringEqualI(entry->Surname, recipientSurname)))
                     receiverGuid = entry->Guid;
             }
             else
@@ -260,6 +278,13 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
                 return;
             }
 
+            // the same item listed twice would be taken out of the bags twice and put in the mail twice (a copy)
+            if (std::find(items.begin(), items.end(), item) != items.end())
+            {
+                player->SendMailResult(0, MAIL_SEND, MAIL_ERR_MAIL_ATTACHMENT_INVALID);
+                return;
+            }
+
             items.push_back(item);
         }
 
@@ -333,6 +358,9 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
 
         player->SaveInventoryAndGoldToDB(trans);
         CharacterDatabase.CommitTransaction(trans);
+
+        sScriptMgr->OnPlayerMailSent(player, receiverGuid, mailInfo.Mailbox, mailInfo.Subject, mailInfo.Body,
+            uint64(mailInfo.SendMoney), uint64(mailInfo.Cod), !mailInfo.Attachments.empty());
     };
 
     if (Player* receiver = ObjectAccessor::FindConnectedPlayer(receiverGuid))

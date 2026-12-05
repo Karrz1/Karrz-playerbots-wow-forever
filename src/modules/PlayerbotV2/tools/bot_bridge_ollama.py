@@ -680,15 +680,14 @@ def static_rules(actions_on, swearing):
         s += ("You may also DO one thing for the player who talks, only an action from \"You can do now\" below.\n"
               "If you say yes to something (ok, on it, sure, trade away, coming), put that action in \"do\" in the same "
               "answer, or nothing happens. If none of your actions fits, don't promise it: say you can't, in your own words.\n"
-              "Rules: attack needs \"ref\" of a hostile from NEAR, or \"target\":\"speaker_target\" when the player has a hostile "
-              "selected. go_to needs \"ref\" of something in NEAR (an npc or an object like a mailbox or bench), or "
+              "Rules: attack needs \"ref\" of a hostile from NEAR (when he names one you can see, use its ref), or \"target\":\"speaker_target\" only when the facts below say he really has one selected. go_to needs \"ref\" of something in NEAR (an npc or an object like a mailbox or bench), or "
               "\"target\":\"speaker\" (walk over to the player), or \"place\" for a place in this zone by name (\"bank\", \"inn\", "
               "\"mailbox\", \"auction house\", \"flight master\", \"vendor\", \"trainer\", \"inn at Goldshire\", a town's "
               "name); when he names a place, always use \"place\", never \"target\":\"speaker\". You stay there afterwards. accept_quest needs \"quest\" "
-              "(an id from NEAR). follow and flee follow the player who talks. mount and dismount need nothing more. sit, stand, "
+              "(an id from NEAR). turn_in and share_quest need nothing more: when he asks for them, just do them, the game itself knows which of your quests are finished or can be shared. drop_quest never works: you don't know the quest's id, so use the order \"drop quest\" with the quest's name for that (\"drop quest Rat Catching\"). follow and flee follow the player who talks. mount and dismount need nothing more. sit, stand, "
               "dance and other emotes are fine for fun. Never invent refs, quest ids or spells. You can't travel to other zones "
               "or cities yet: say so in your own words.\n"
-              "emote needs \"emote\", one of: " + ", ".join(EMOTES) + ".\n"
+              "emote needs \"emote\", one of: " + ", ".join(EMOTES) + ". An emote is for when he asks for one or just for fun; never use it instead of what he asked you to do.\n"
               "order gives one of your own bot orders, exactly these words: \"order\": one of " + ", ".join(ORDERS) +
               ", or \"use <object>\", \"drop quest <name>\", \"equip <item>\", \"craft <item> <count>\" (make or conjure "
               "something for him: \"craft water 20\", \"craft food 20\", a potion; you hand it over when it is done), or "
@@ -705,8 +704,7 @@ def static_rules(actions_on, swearing):
               "BAGS says your bags are FULL you can't conjure or make anything: say so; to sell your junk use the order "
               "\"sell junk\" (you walk to the nearest vendor and sell it there), not the auction house. Your line is read before the action "
               "happens: say what you are about to do (\"one sec, conjuring\"), not that it is done.\n"
-              "cast needs \"spell\" (a name from YOUR SPELLS). damage spells need \"ref\" of a hostile from NEAR or "
-              "\"target\":\"speaker_target\"; heal, buff and resurrect go on the player who asks (\"target\":\"speaker\") "
+              "cast needs \"spell\" (a name from YOUR SPELLS). damage spells target like attack; heal, buff and resurrect go on the player who asks (\"target\":\"speaker\") "
               "or on you (\"target\":\"self\"); a campfire spell needs nothing more. If asked for a spell you don't have, "
               "say so.\n"
               "step moves you a few yards and you wait there: \"dir\": back, forward, left or right as the player faces "
@@ -883,12 +881,40 @@ def clean_action(data, event, why=None):
             why.append(reason)
         return {}
     act = " ".join(str(data.get("do", "") or "").strip().lower().split())
-    # "trade water", "cast frostbolt", "emote wave": the action and its thing in one word (Gun, 2026-11-09)
-    if " " in act and act.split(" ", 1)[0] in ACTIONS:
-        act, rest = act.split(" ", 1)
+    # No "do" at all, but the answer carries an action's field (llama3.1:8b writes {"emote": "wave"}): it meant the action.
+    if not act:
+        for field, implied in (("emote", "emote"), ("spell", "cast"), ("order", "order"), ("place", "go_to"),
+                               ("items", "trade"), ("dir", "step")):
+            if data.get(field):
+                act = implied
+                break
+    # The emote's name as the action (gemma4:e4b writes "do": "wave").
+    if act in EMOTES:
+        if not data.get("emote"):
+            data = dict(data, emote=act)
+        act = "emote"
+    # "trade water", "cast frostbolt", "emote wave": the action and its thing in one word (Gun, 2026-11-09). Small models
+    # write it with a colon ("emote: wave") or cram the fields in with it ("step dir: away yards: 5", gemma4:e4b 2026-11-29):
+    # the "field: value" pairs come out first, what is left is the action's own thing.
+    m = re.match(r"^(\w+?)[: ]+\s*(.*)$", act)
+    if m and m.group(1) in ACTIONS:
+        act, rest = m.group(1), m.group(2)
+        data = dict(data)
+        def pull(match):
+            key, val = match.group(1), match.group(2).strip()
+            if not data.get(key):
+                data[key] = val
+            return " "
+        rest = re.sub(r"\b(dir|yards|emote|spell|place|order|items|ref|target|quest)\s*:\s*([^:]*?)(?=\s+\w+\s*:|$)", pull, rest)
+        rest = " ".join(rest.split())
         field = {"trade": "items", "cast": "spell", "emote": "emote", "order": "order", "go_to": "place", "step": "dir"}.get(act)
-        if field and not data.get(field):
+        if field and rest and not data.get(field):
             data = dict(data, **{field: rest})
+    # The order's words in the action field (gemma4:e4b writes "do": "drop quest rat catching"): it means the order.
+    if act and act not in ACTIONS and act not in ("cast_spell",) and (act in ORDERS or any(act.startswith(p) for p in ORDER_PREFIXES)):
+        if not data.get("order"):
+            data = dict(data, order=act)
+        act = "order"
     if act == "cast_spell":
         act = "cast"
     step_dir = ""
@@ -911,6 +937,10 @@ def clean_action(data, event, why=None):
     near = {n.get("ref"): n for n in (event.get("near") or [])}
     ref = to_int(data.get("ref"))
     target = str(data.get("target", "") or "").lower()
+    if ref is None:
+        m = re.search(r"ref[^0-9]*([0-9]+)", target)
+        if m:
+            ref = to_int(m.group(1))
     action = {"do": act}
     if act == "attack":
         if ref in near and near[ref].get("kind") == "hostile":
@@ -935,6 +965,8 @@ def clean_action(data, event, why=None):
         order = " ".join(str(data.get("order", "") or "").lower().split()).strip(" .!?/;")
         if order not in ORDERS and not any(order.startswith(p) and len(order) > len(p) for p in ORDER_PREFIXES):
             return {}
+        if "<" in order or ">" in order:
+            return drop("write the real name, not the <placeholder>")
         action["order"] = order
     elif act == "trade":
         items = str(data.get("items", "") or "").strip()[:120]

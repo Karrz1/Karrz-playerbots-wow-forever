@@ -2,6 +2,7 @@
 #include "Api/BotLanguage.h"
 #include "GroupOrderText.h"   // ClassifyGroupOrder: which refused whispers get an answer
 #include "BotBridgeFormat.h"   // Bridge::SafeOrder: the orders an unowned bot takes from its group
+#include "BotBridge.h"         // BotBridge::Trade for "trade me <things>"
 #include "GroupControl.h"
 #include "BotIntent.h"
 #include "BotIntentEmitter.h"
@@ -55,6 +56,7 @@
 #include "ObjectMgr.h"     // sObjectMgr->GetItemTemplate
 #include "SpellInfo.h"     // SpellInfo for /spell <id>
 #include "SpellMgr.h"      // sSpellMgr for /spell lookup
+#include "SharedDefines.h" // EMOTE_STATE_NONE for stopping looped emotes
 #include "Bag.h"  // MAX_BAG_SIZE for /mailitem bag walk
 #include "TradeData.h"     // "enchant <item>" opens a trade
 #include "TradePackets.h"
@@ -75,6 +77,7 @@
 #include <cmath>            // std::sqrt for /wq distance display
 #include <vector>           // ranked vector inside /wq
 #include "CharacterCache.h"  // sCharacterCache for friend/ignore name→guid lookup
+#include "Pet.h"             // pet combat outranks the emote meaning of bare stop
 #include "PetDefines.h"      // PetStable + PET_SAVE_FIRST_STABLE_SLOT for /stable
 #include "Cell.h"
 #include "CellImpl.h"
@@ -123,6 +126,20 @@ void ApplyClassicRoleSpec(Player const* p, ::Playerbot::Role role)
 
 // An owner's `/setrole` on a companion is its declared role: stored with it (Role::Unknown clears) so a relog or
 // `.bot call` pins the same role again instead of re-inferring one from its talents.
+// The owner's standing orders on a companion ("loot all", "gather on") are stored with it, so a relog, `.bot call` or restart keeps them
+// (Alex Black Cat, RU general 11-21: an alt's gather and loot all were gone after every relog). Bots nobody owns are not written.
+void PersistOwnerOrders(Player const* p, ::Playerbot::BotAI const* ai)
+{
+    if (!p || !ai)
+        return;
+    ::Playerbot::BotId const id = p->GetGUID().GetCounter();
+    if (::Playerbot::Services::Owners().GetOwner(id).account_id == 0)
+        return;
+    using OR = ::Playerbot::OwnerRegistry;
+    uint8 const orders = (ai->loot_all() ? OR::kOwnerOrderLootAll : 0) | (ai->gather_ordered() ? OR::kOwnerOrderGather : 0);
+    ::Playerbot::Services::Owners().SaveOwnerOrders(id, orders);
+}
+
 void PersistDeclaredRole(Player const* p, ::Playerbot::Role role)
 {
     ::Playerbot::BotId const id = p->GetGUID().GetCounter();
@@ -205,6 +222,19 @@ ParsedCommand SplitArgs(std::string const& line)
         catch (...) { /* overflow — silently drop the token */ }
     }
     return out;
+}
+
+// "stop dancing!" / "stop emote now" name the emote branch of stop by
+// their first word; punctuation is chatter, not part of the action name.
+bool IsStopEmoteAction(std::string_view tail)
+{
+    if (tail.empty())
+        return false;
+    size_t const end = tail.find_first_of(" \t");
+    std::string_view action = tail.substr(0, end);
+    while (!action.empty() && (action.back() == '.' || action.back() == '!' || action.back() == ','))
+        action.remove_suffix(1);
+    return action == "dance" || action == "dancing" || action == "emote" || action == "emoting";
 }
 
 // Authorization: explicit owner binding wins. Falls back to the
@@ -1385,12 +1415,27 @@ struct VendorPick
 };
 
 // "sell junk" with the vendor further than 5 yards: the bot walks there, and TickVendorRuns sells once it is in reach.
-struct VendorRun { ObjectGuid vendor; std::string to; uint32 started_ms = 0; };
+// "sell <item>" too: `items` holds the stacks it named (empty: the junk of "sell junk").
+struct VendorRun { ObjectGuid vendor; std::string to; uint32 started_ms = 0; std::vector<ObjectGuid> items; };
 std::unordered_map<BotId, VendorRun> g_vendor_runs;   // world thread
 
-void NoteVendorRun(BotId bot, ObjectGuid vendor, std::string to)
+void NoteVendorRun(BotId bot, ObjectGuid vendor, std::string to, std::vector<ObjectGuid> items = {})
 {
-    g_vendor_runs[bot] = VendorRun{ vendor, std::move(to), GameTime::GetGameTimeMS() };
+    g_vendor_runs[bot] = VendorRun{ vendor, std::move(to), GameTime::GetGameTimeMS(), std::move(items) };
+}
+
+// Sells the named stacks that are still in the bot's bags (by their place now: VendorSellIntent sells by bag and slot).
+// Returns how many stacks were queued.
+static uint32 PushSellItems(Player* bot, ObjectGuid vendor, std::vector<ObjectGuid> const& items)
+{
+    uint32 queued = 0;
+    for (ObjectGuid const& g : items)
+        if (Item* it = bot->GetItemByGuid(g); it && Player::IsInventoryPos(it->GetBagSlot(), it->GetSlot()))
+        {
+            Push(bot, VendorSellIntent{ vendor, it->GetBagSlot(), it->GetSlot(), 0 });
+            ++queued;
+        }
+    return queued;
 }
 
 VendorPick PickVendor(Player* sender, Player* bot, uint32 flag)
@@ -1427,6 +1472,165 @@ VendorPick PickVendor(Player* sender, Player* bot, uint32 flag)
     else
         out.name = "the vendor";
     return out;
+}
+
+// The words that sell the bot's junk (BotCommandParser "sell grey"); GroupOrderText maps the same ones in party chat.
+static bool IsSellJunkWords(std::string const& n)
+{
+    return n == "sell grey" || n == "sell gray" || n == "sell junk" || n == "sell trash" || n == "s *" || n == "sell your junk" ||
+           n == "sell" || n == "sell all" || n == "sell *" || n == "sell everything";
+}
+
+// The vendor a sell order goes to: the sender's selected vendor, or the nearest the bot sees (60 yards), or the nearest friendly one
+// in the town (200 yards: a bank square, a market street).
+static VendorPick PickSellVendor(Player* sender, Player* bot)
+{
+    VendorPick v = PickVendor(sender, bot, UNIT_NPC_FLAG_VENDOR);
+    if (!v.guid.IsEmpty())
+        return v;
+    std::list<Creature*> found;
+    FindCreatureOptions opt;
+    opt.IgnorePhases = false;
+    bot->GetCreatureListWithOptionsInGrid(found, 200.0f, opt);
+    Creature const* best = nullptr;
+    for (Creature const* c : found)
+        if (c->IsAlive() && c->HasNpcFlag(UNIT_NPC_FLAG_VENDOR) && !c->IsHostileTo(bot) && (!best || bot->GetDistance(c) < bot->GetDistance(best)))
+            best = c;
+    if (best)
+    {
+        v.guid = best->GetGUID();
+        v.name = best->GetName();
+        v.dist = bot->GetDistance(best);
+        best->GetPosition(v.x, v.y, v.z);
+    }
+    return v;
+}
+
+// The bag stacks (never worn gear) "sell <...>" names: an item link or id (every stack of that item), else the item's name in English
+// or in the sender's client language. A whole name wins over a part of one; a part that fits more than one item sells nothing and
+// `several` lists them, so "sell linen" does not take the linen bandages with the cloth.
+// `asked` is the thing as the reply names it: the link's name, without "my", "the", "a" ("I don't have any a pony", altsell-1202).
+static std::vector<Item*> FindSellStacks(Player* bot, Player* sender, std::string const& arg, std::string& several, std::string& asked)
+{
+    std::vector<Item*> out;
+    uint32 entry = 0;
+    if (size_t const p = arg.find("item:"); p != std::string::npos)
+    {
+        for (size_t i = p + 5; i < arg.size() && std::isdigit(static_cast<unsigned char>(arg[i])) && entry < 100000000u; ++i)
+            entry = entry * 10 + uint32(arg[i] - '0');
+    }
+    std::string words = arg;
+    if (size_t const a = arg.find('['); a != std::string::npos)
+        if (size_t const b = arg.find(']', a); b != std::string::npos)
+            words = arg.substr(a + 1, b - a - 1);
+    for (std::string_view lead : { std::string_view("my "), std::string_view("your "), std::string_view("the "), std::string_view("a "),
+                                   std::string_view("an "), std::string_view("all ") })
+        if (words.size() > lead.size() && words.compare(0, lead.size(), lead) == 0)
+        {
+            words.erase(0, lead.size());
+            break;
+        }
+    LocaleConstant const loc = sender->GetSession() ? sender->GetSession()->GetSessionDbcLocale() : DEFAULT_LOCALE;
+    // Lower case for every script (a ruRU name starts with a capital Cyrillic letter that std::tolower leaves alone).
+    auto lower = [](std::string t)
+    {
+        std::wstring w;
+        if (Utf8toWStr(t, w))
+        {
+            wstrToLower(w);
+            std::string back;
+            if (WStrToUtf8(w, back))
+                return back;
+        }
+        std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return t;
+    };
+    words = lower(words);
+    asked = words;
+    std::vector<Item*> whole, part;
+    bot->ForEachItem(ItemSearchLocation::Inventory, [&](Item* it)
+    {
+        ItemTemplate const* t = it ? it->GetTemplate() : nullptr;
+        if (!t || it->IsNotEmptyBag() || !Player::IsInventoryPos(it->GetBagSlot(), it->GetSlot()))
+            return ItemSearchCallbackResult::Continue;
+        if (entry)
+        {
+            if (it->GetEntry() == entry)
+                whole.push_back(it);
+            return ItemSearchCallbackResult::Continue;
+        }
+        std::string const en = lower(t->GetName(DEFAULT_LOCALE));
+        std::string const own = loc != DEFAULT_LOCALE ? lower(t->GetName(loc)) : std::string();
+        if (words == en || (!own.empty() && words == own))
+            whole.push_back(it);
+        else if (!words.empty() && (en.find(words) != std::string::npos || (!own.empty() && own.find(words) != std::string::npos)))
+            part.push_back(it);
+        return ItemSearchCallbackResult::Continue;
+    });
+    if (!whole.empty())
+        return whole;
+    std::vector<uint32> entries;
+    for (Item* it : part)
+        if (std::find(entries.begin(), entries.end(), it->GetEntry()) == entries.end())
+            entries.push_back(it->GetEntry());
+    if (entries.size() == 1)
+        return part;
+    for (size_t i = 0; i < entries.size() && i < 5; ++i)
+    {
+        ItemTemplate const* t = sObjectMgr->GetItemTemplate(entries[i]);
+        several += (several.empty() ? "" : ", ") + std::string(t ? t->GetName(loc) : "?");
+    }
+    if (entries.size() > 5)
+        several += ", ...";
+    return out;
+}
+
+// "sell <item link or name>" (owner words): the bot sells every bag stack of that item to the vendor a "sell grey" would use, walking
+// there first when it is further than 5 yards (TickVendorRuns sells on arrival). It is how a player empties his alt's bags of what the
+// bot keeps (GitHub #41): "sell grey" sells only what a bot would sell by itself.
+static bool OrderSellItem(Player* sender, Player* bot, std::string const& arg)
+{
+    std::string const me = bot->GetName();
+    auto say = [&](std::string text) { Push(bot, WhisperIntent{ sender->GetName(), std::move(text) }); };
+    std::string several, asked;
+    std::vector<Item*> stacks = FindSellStacks(bot, sender, arg, several, asked);
+    if (stacks.empty())
+    {
+        say(several.empty() ? fmt::format("{}: I don't have any {} in my bags", me, asked.empty() ? arg : asked)
+                            : fmt::format("{}: which one? {} (say the whole name or shift-click the item)", me, several));
+        return true;
+    }
+    LocaleConstant const loc = sender->GetSession() ? sender->GetSession()->GetSessionDbcLocale() : DEFAULT_LOCALE;
+    std::string const name = stacks.front()->GetTemplate()->GetName(loc);
+    if (stacks.front()->GetTemplate()->GetSellPrice() == 0)
+    {
+        say(fmt::format("{}: a vendor won't buy {}", me, name));
+        return true;
+    }
+    VendorPick const v = PickSellVendor(sender, bot);
+    if (v.guid.IsEmpty())
+    {
+        say(me + ": no vendor near here - select one and say it again, or walk me to one");
+        return true;
+    }
+    std::vector<ObjectGuid> guids;
+    for (Item* it : stacks)
+        guids.push_back(it->GetGUID());
+    BotId const bid = bot->GetGUID().GetCounter();
+    TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: sell {} ({} stack(s), item {}) at {} ({:.0f} yards)", me, sender->GetName(), name,
+                guids.size(), stacks.front()->GetEntry(), v.name, v.dist);
+    if (v.dist > 5.0f)
+    {
+        Push(bot, MoveToIntent{v.x, v.y, v.z, /*run=*/true});
+        if (BotAI* ai = Services::Registry().ai(bid))
+            ai->enter_manual(BotAI::OwnerCommand::Stay, ObjectGuid::Empty, GameTime::GetGameTimeMS());
+        NoteVendorRun(bid, v.guid, sender->GetName(), std::move(guids));
+        say(fmt::format("{}: walking to {} ({:.0f} yards) to sell {}", me, v.name, v.dist, name));
+        return true;
+    }
+    uint32 const queued = PushSellItems(bot, v.guid, guids);
+    say(fmt::format("{}: selling {} ({} stack(s)) to {}", me, name, queued, v.name));
+    return true;
 }
 
 // Returns true when `n` (the normalized order) was one of the owner words and has been dealt with.
@@ -1476,6 +1680,7 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
             return true;
         bool const all = n != "loot";
         ai->set_loot_all(all);
+        PersistOwnerOrders(bot, ai);
         TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: loot {}", me, sender->GetName(), all ? "all" : "need-greed");
         if (MayAnswerGroupQuestion(bot))
             say(all ? me + ": looting everything, greys included, and rolling for myself"
@@ -1570,38 +1775,22 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
         return true;
     }
 
-    // ---- sell grey / repair -----------------------------------------------------------------------------------------
-    if (n == "sell grey" || n == "sell gray" || n == "sell junk" || n == "sell trash" || n == "s *" || n == "sell your junk")
+    // ---- sell grey / sell <item> / repair ---------------------------------------------------------------------------
+    // "sell all", "sell *", "sell everything" and a bare "sell" are the same order (GitHub #41: a player tried all of them on his alt
+    // and none answered; a bare "sell" went to the old /sell, which says nothing when the bot is out of the vendor's reach).
+    if (IsSellJunkWords(n))
     {
         // Everything a vendor visit sells (CountBagRot / sell_trash), not only greys: Gun's bags were full of things a vendor
         // takes and the order said "nothing grey to sell" (2026-11-09).
         uint32 const junk = ::Playerbot::CountBagRot(bot);
         if (junk == 0)
         {
-            say(fmt::format("{}: nothing to sell, my bags only hold things I keep ({} free slots)", me, bot->GetFreeInventorySlotCount()));
+            // A player's own alt keeps what its player chose, so its bags can be full of things it keeps: say how to sell one.
+            say(fmt::format("{}: nothing to sell, my bags only hold things I keep ({} free slots). Whisper me 'sell' and the name or link "
+                            "of a thing of mine to sell it", me, bot->GetFreeInventorySlotCount()));
             return true;
         }
-        VendorPick v = PickVendor(sender, bot, UNIT_NPC_FLAG_VENDOR);
-        if (v.guid.IsEmpty())
-        {
-            // Not in the bot's 60 yard scan: the nearest friendly vendor in the town (a bank square, a market street).
-            std::list<Creature*> found;
-            FindCreatureOptions opt;
-            opt.IgnorePhases = false;
-            bot->GetCreatureListWithOptionsInGrid(found, 200.0f, opt);
-            Creature const* best = nullptr;
-            for (Creature const* c : found)
-                if (c->IsAlive() && c->HasNpcFlag(UNIT_NPC_FLAG_VENDOR) && !c->IsHostileTo(bot)
-                    && (!best || bot->GetDistance(c) < bot->GetDistance(best)))
-                    best = c;
-            if (best)
-            {
-                v.guid = best->GetGUID();
-                v.name = best->GetName();
-                v.dist = bot->GetDistance(best);
-                best->GetPosition(v.x, v.y, v.z);
-            }
-        }
+        VendorPick const v = PickSellVendor(sender, bot);
         if (v.guid.IsEmpty())
         {
             say(me + ": no vendor near here - select one and say it again, or walk me to one");
@@ -1621,6 +1810,10 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
         say(fmt::format("{}: selling {} thing(s) to {}", me, junk, v.name));
         return true;
     }
+    // "sell <item link or name>": the owner sells one thing of the bot's bags it would keep (the old "/sell <bag> <slot>" with numbers
+    // stays below). Every stack of that item goes; worn gear never.
+    if (n.rfind("sell ", 0) == 0 && !std::all_of(n.begin() + 5, n.end(), [](char c) { return c == ' ' || (c >= '0' && c <= '9'); }))
+        return OrderSellItem(sender, bot, tail_after("sell "));
     if (n == "repair")
     {
         VendorPick const v = PickVendor(sender, bot, UNIT_NPC_FLAG_REPAIR);
@@ -2588,7 +2781,7 @@ bool BotCommandParser::ApplyLeadOrder(Player* sender, std::string const& line, c
                 reply = fmt::format("{} leads the raid now: it pulls pack by pack, waits for mana and for you, and stops before each boss for you to pull "
                                     "(or say 'go'). Say 'lead pause' to hold, 'lead off' to lead yourself.", name);
             else if (in_dungeon)
-                reply = fmt::format("{} leads the dungeon now: it pulls pack by pack and waits for mana and for you. Say 'lead pause' to hold, 'lead off' to lead yourself.", name);
+                reply = fmt::format("{} leads the dungeon now: it pulls pack by pack and waits for you, and before a boss for a healer low on mana. Say 'lead pause' to hold, 'lead off' to lead yourself.", name);
             else
                 reply = fmt::format("{} leads once you are inside a dungeon or a raid. Say 'lead off' to lead yourself.", name);
             break;
@@ -2876,6 +3069,10 @@ static void ConfirmWhisperOrder(Player* sender, Player* bot, std::string const& 
         text = me + ": coming to you";
     else if (n == "flee" || n == "retreat" || n == "runaway")
         text = me + ": fleeing to you";
+    else if (n == "stop dance" || n == "stop dancing")
+        text = me + ": stopped dancing";
+    else if (n == "stop emote" || n == "stop emoting")
+        text = me + ": stopped emoting";
     else if (n == "stop" || n == "disengage")
         text = me + ": stopped";
     else if (n == "unfollow" || n == "nofollow")
@@ -2910,6 +3107,15 @@ void BotCommandParser::TickVendorRuns(uint32 now_ms)
         bool done = false;
         if (!bot || !bot->IsAlive() || !vendor || !Services::HasIntents(id))
             done = true;
+        else if (bot->IsWithinDistInMap(vendor, INTERACTION_DISTANCE) && !run.items.empty())
+        {
+            uint32 const stacks = PushSellItems(bot, vendor->GetGUID(), run.items);
+            Push(bot, WhisperIntent{run.to, stacks ? fmt::format("{}: at {}, selling {} stack(s)", bot->GetName(), vendor->GetName(), stacks)
+                                                   : fmt::format("{}: at {}, but those things are gone from my bags", bot->GetName(),
+                                                                 vendor->GetName())});
+            TC_LOG_INFO("playerbot.v2", "[owner_order] {} reached {}: sells {} named stack(s)", bot->GetName(), vendor->GetName(), stacks);
+            done = true;
+        }
         else if (bot->IsWithinDistInMap(vendor, INTERACTION_DISTANCE))
         {
             uint32 const junk = ::Playerbot::CountBagRot(bot);
@@ -2950,9 +3156,12 @@ bool BotCommandParser::ControlsForGroupOrder(Player const* sender, Player const*
     return GroupControl::ResolveController(g->GetLeaderGUID(), members) == sender->GetGUID();
 }
 
-bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string const& msg, char const* via)
+bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string const& raw_msg, char const* via)
 {
     if (!sender || !bot) return false;
+    // An everyday line in any client language ("folgt mir", "esperen aquí", "跟我来") is the order it stands for, as in party chat.
+    std::optional<std::string> const everyday = ::Playerbot::V2::EverydayOrder(raw_msg);
+    std::string const& msg = everyday ? *everyday : raw_msg;
     bool const direct = t_direct_whisper;
     t_whisper_replies = 0;
     // [owner_order]: one line per order a bot receives (source, raw text, the order state it
@@ -3201,6 +3410,27 @@ static bool OrderEnchant(Player* sender, Player* bot, std::string const& n)
     return true;
 }
 
+// "trade me" / "trade me <things>" ("trade me linen", "trade me food", "trade me [Linen Cloth]"): the bot opens a trade with the player
+// who asked and puts in those things from its bags, or what helps him when nothing is named (BotBridge::Trade, the same as the bridge's
+// trade action). Nothing changes hands until he accepts. Before, only the bridge program knew it: a whispered "trade me linen" to a
+// summoned alt was chatter and the alt answered with a joke (GitHub #41, 2026-12-01).
+static bool OrderTradeMe(Player* sender, Player* bot, std::string const& n)
+{
+    std::string items = n.size() > 8 ? n.substr(9) : std::string();
+    while (!items.empty() && items.front() == ' ') items.erase(items.begin());
+    while (!items.empty() && items.back() == ' ') items.pop_back();
+    std::string detail;
+    bool speaks_later = false;
+    std::string const why = ::Playerbot::BotBridge::Trade(bot, sender, items, detail, speaks_later);
+    if (!why.empty())
+        Push(bot, WhisperIntent{ sender->GetName(), why });
+    else if (!speaks_later)
+        Push(bot, WhisperIntent{ sender->GetName(), detail + ", accept when you're ready" });
+    TC_LOG_INFO("playerbot.v2", "[owner_order] [trade] {} <- {}: \"{}\" -> {}", bot->GetName(), sender->GetName(), n,
+        why.empty() ? detail : "refused: " + why);
+    return true;
+}
+
 // "gear t3" / "gear bis" / "gear mode best" / "gear match": the owner's gear mode for every companion it owns (Gear::Owned::GearMode), stored per
 // account and acted on by every bot at once; one bot of the group (the lowest id) tells the owner what was set. False when the words
 // after "gear" name no mode, so "gear" with anything else still reaches the older verb.
@@ -3436,6 +3666,10 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
     // The owner enchants one of the bot's pieces through a trade window: enchant <item link, name or slot>. Whispered to one bot only.
     if (normalized.rfind("enchant ", 0) == 0 && t_direct_whisper)
         return OrderEnchant(sender, bot, normalized);
+
+    // "trade me" / "trade me <things>": the bot opens a trade and puts in what was asked for. Whispered to one bot only.
+    if ((normalized == "trade me" || normalized.rfind("trade me ", 0) == 0) && t_direct_whisper)
+        return OrderTradeMe(sender, bot, normalized);
 
     // Gear orders: equip <item|upgrades|best>, use your best gear.
     if (normalized == "equip" || normalized.rfind("equip ", 0) == 0 || normalized == "use your best gear" ||
@@ -4054,17 +4288,16 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
             SetOwnerFollowOrder(bot, false);
             return true;
         }
-        if (args.size() >= 1)
+        // SplitArgs keeps only numeric tokens in args, so a name or a role ("follow tank") never
+        // reaches args: test the raw text after the verb instead (#477, OxideGer). "follow me"
+        // and a bare "follow" follow the sender below.
         {
-            // The arg parser folds quoted args, but unquoted single-word
-            // names land as args[0] reinterpreted as numeric (0 if non-num).
-            // So use the original raw text post-cmd via parsed.tail to grab
-            // the literal name. Fallback: do a name lookup via ObjectAccessor.
             std::string name = parsed.tail;
-            // Drop any leading whitespace.
-            size_t a = name.find_first_not_of(" \t");
-            if (a != std::string::npos) name = name.substr(a);
-            if (!name.empty())
+            size_t const a = name.find_first_not_of(" \t");
+            name = (a != std::string::npos) ? name.substr(a) : std::string{};
+            size_t const b = name.find_last_not_of(" \t\r\n");
+            if (b != std::string::npos) name.erase(b + 1);
+            if (!name.empty() && name != "me")
             {
                 // Special keywords: "tank" / "healer" / "leader" walk the
                 // group snapshot for the matching role / leadership flag.
@@ -5941,13 +6174,42 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         }
         return true;
     }
+    if (cmd == "stop" && IsStopEmoteAction(parsed.tail))
+    {
+        // Explicit action form: stop dance / stop dancing / stop emote /
+        // stop emoting. This is deliberately not combat-contextual — the
+        // owner named the activity, so clear the looped emote state even
+        // if a fight is also going on.
+        Push(bot, PerformEmoteIntent{EMOTE_STATE_NONE, ObjectGuid::Empty});
+        return true;
+    }
     if (cmd == "stop" || cmd == "passive" || cmd == "disengage")
     {
+        BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter());
+        if (cmd == "stop" && parsed.tail.empty() && ai)
+        {
+            // Bare stop is contextual. Combat (including an owner's engage
+            // order still walking toward its target) keeps the established
+            // break-combat meaning; otherwise a known looped emote is the
+            // activity being stopped. Attack-in-progress signals outrank
+            // the emote hint because the hint can lag the visual by a tick.
+            uint32 const now = GameTime::GetGameTimeMS();
+            bool pet_combat = false;
+            if (Pet const* pet = bot->GetPet())
+                pet_combat = pet->IsInCombat() || pet->GetVictim();
+            bool const combat_context = bot->IsInCombat() || bot->GetVictim() || pet_combat ||
+                                        (ai->is_manual_mode(now) && ai->owner_command() == BotAI::OwnerCommand::Engage);
+            if (!combat_context && ai->active_emote_state() != 0)
+            {
+                Push(bot, PerformEmoteIntent{EMOTE_STATE_NONE, ObjectGuid::Empty});
+                return true;
+            }
+        }
         Push(bot, StopAttackIntent{});
         // Stop is stop for the pet too (a pet left on its target keeps pulling), and ends the attack / pull window and an engage order
         // so nothing in the bot's rules starts the fight again.
         Push(bot, PetSetCommandStateIntent{1});
-        if (BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter()))
+        if (ai)
         {
             ai->close_owner_order_window();
             if (ai->owner_command() == BotAI::OwnerCommand::Engage)
@@ -6003,6 +6265,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         ai->set_aoe_preference(false);
         ai->set_aoe_denied(false);
         ai->set_gather_ordered(false);
+        PersistOwnerOrders(bot, ai);
         Push(bot, WhisperIntent{sender->GetName(),
             "Clearprefs: focus, role, follow_distance, verbose, aoe, gather reset."});
         return true;
@@ -6022,6 +6285,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
             ai->set_aoe_preference(false);
             ai->set_aoe_denied(false);
             ai->set_gather_ordered(false);
+            PersistOwnerOrders(p, ai);
         });
         Push(bot, WhisperIntent{sender->GetName(),
             fmt::format("Clearprefs_all: reset on {} bot(s).", changed)});
@@ -6118,7 +6382,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         // gather on   — picks the herbs and ore veins near it as it follows you, with the gathering skills it has (GatheringRules.cpp),
         //               and skins what the group kills once you have looted it (LootDrainRules.cpp)
         // gather off  — leaves them alone again (the default)
-        // gather      — toggle. gather_all sets every bot of the group. Memory only; clearprefs turns it off.
+        // gather      — toggle. gather_all sets every bot of the group. Stored with a companion (PersistOwnerOrders); clearprefs turns it off.
         bool const all = cmd != "gather";
         BotAI* self_ai = Services::Registry().ai(bot->GetGUID().GetCounter());
         if (!self_ai)
@@ -6135,13 +6399,17 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
             const uint32 changed = ForEachGroupBot(bot, [&](Player const* p)
             {
                 if (BotAI* ai = Services::Registry().ai(p->GetGUID().GetCounter()))
+                {
                     ai->set_gather_ordered(desired);
+                    PersistOwnerOrders(p, ai);
+                }
             });
             Push(bot, WhisperIntent{sender->GetName(),
                 desired ? fmt::format("Gather: ON for {} bot(s).", changed) : fmt::format("Gather: OFF for {} bot(s).", changed)});
             return true;
         }
         self_ai->set_gather_ordered(desired);
+        PersistOwnerOrders(bot, self_ai);
         std::string what;
         for (auto const& [skill, word] : { std::pair{ SKILL_HERBALISM, "herbs" }, std::pair{ SKILL_MINING, "ore" }, std::pair{ SKILL_SKINNING, "skins" } })
             if (bot->HasSkill(skill))

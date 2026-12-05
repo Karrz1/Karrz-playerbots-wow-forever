@@ -24,6 +24,7 @@
 #include "BattlePetMgr.h"
 #include "CellImpl.h"
 #include "CharmInfo.h"
+#include "ClassicAutoShot.h"
 #include "ClassicOpcodes.h"
 #include "CollectionMgr.h"
 #include "CombatLogPackets.h"
@@ -486,7 +487,6 @@ m_spellValue(new SpellValue(m_spellInfo, caster)), _spellEvent(nullptr)
     m_executedCurrently = false;
     m_delayStart = 0;
     m_delayMoment = 0;
-    m_delayAtDamageCount = 0;
 
     m_applyMultiplierMask = 0;
     memset(m_damageMultipliers, 0, sizeof(m_damageMultipliers));
@@ -516,14 +516,7 @@ m_spellValue(new SpellValue(m_spellInfo, caster)), _spellEvent(nullptr)
     else
         m_originalCasterGUID = m_caster->GetGUID();
 
-    if (m_originalCasterGUID == m_caster->GetGUID())
-        m_originalCaster = m_caster->ToUnit();
-    else
-    {
-        m_originalCaster = ObjectAccessor::GetUnit(*m_caster, m_originalCasterGUID);
-        if (m_originalCaster && !m_originalCaster->IsInWorld())
-            m_originalCaster = nullptr;
-    }
+    UpdateOriginalCasterPointer();
 
     m_spellState = SPELL_STATE_NULL;
     _triggeredCastFlags = triggerFlags;
@@ -771,7 +764,7 @@ void Spell::SelectSpellTargets()
                             case TARGET_SELECT_CATEGORY_NEARBY:
                             case TARGET_SELECT_CATEGORY_CONE:
                             case TARGET_SELECT_CATEGORY_AREA:
-                            case TARGET_SELECT_CATEGORY_LINE:
+                            case TARGET_SELECT_CATEGORY_RECT:
                                 return true;
                             default:
                                 break;
@@ -977,7 +970,7 @@ void Spell::SelectEffectImplicitTargets(SpellEffectInfo const& spellEffectInfo, 
 
             SelectImplicitTrajTargets(spellEffectInfo, targetType);
             break;
-        case TARGET_SELECT_CATEGORY_LINE:
+        case TARGET_SELECT_CATEGORY_RECT:
             SelectImplicitLineTargets(spellEffectInfo, targetType, targetIndex, effectMask);
             break;
         case TARGET_SELECT_CATEGORY_DEFAULT:
@@ -1977,6 +1970,7 @@ void Spell::SelectImplicitLineTargets(SpellEffectInfo const& spellEffectInfo, Sp
     SpellTargetObjectTypes objectType = targetType.GetObjectType();
     SpellTargetCheckTypes selectionType = targetType.GetCheckType();
     Position const* dst = nullptr;
+    SpellRange radius = spellEffectInfo.CalcRadius(m_caster, targetIndex) * m_spellValue->RadiusMod;
     switch (targetType.GetReferenceType())
     {
         case TARGET_REFERENCE_TYPE_SRC:
@@ -1984,6 +1978,7 @@ void Spell::SelectImplicitLineTargets(SpellEffectInfo const& spellEffectInfo, Sp
             break;
         case TARGET_REFERENCE_TYPE_DEST:
             dst = m_targets.GetDstPos();
+            radius.Max = std::min(radius.Max, m_caster->GetExactDist2d(dst));
             break;
         case TARGET_REFERENCE_TYPE_CASTER:
             dst = m_caster;
@@ -1997,11 +1992,10 @@ void Spell::SelectImplicitLineTargets(SpellEffectInfo const& spellEffectInfo, Sp
     }
 
     ConditionContainer* condList = spellEffectInfo.ImplicitTargetConditions.get();
-    SpellRange radius = spellEffectInfo.CalcRadius(m_caster, targetIndex) * m_spellValue->RadiusMod;
 
     if (uint32 containerTypeMask = GetSearcherTypeMask(m_spellInfo, spellEffectInfo, objectType, condList))
     {
-        Trinity::WorldObjectSpellLineTargetCheck check(m_caster, dst, m_spellInfo->Width ? m_spellInfo->Width : m_caster->GetCombatReach(), radius, m_caster, m_spellInfo, selectionType, condList, objectType);
+        Trinity::WorldObjectSpellLineTargetCheck check(m_caster, dst, m_spellInfo->Width ? m_spellInfo->Width / 2.0f : m_caster->GetCombatReach(), radius, m_caster, m_spellInfo, selectionType, condList, objectType);
         Trinity::WorldObjectListSearcher<Trinity::WorldObjectSpellLineTargetCheck> searcher(m_caster, targets, check, containerTypeMask);
         SearchTargets<Trinity::WorldObjectListSearcher<Trinity::WorldObjectSpellLineTargetCheck>>(searcher, containerTypeMask, m_caster, m_caster, radius.Max);
 
@@ -2751,6 +2745,15 @@ int64 Spell::GetCorpseTargetCountForEffect(SpellEffIndex effect) const
     });
 }
 
+// SPELL_ATTR1_THREAT_ONLY_ON_MISS: a hit leaves the target out of combat, only a failed cast engages it (Pick Pocket, Mind Soothe, Soothe
+// Animal). Pick Pocket put the rogue and the mark in combat on every success, and the mark came after the rogue once it walked off 30-40 y
+// (RU Discord, Nursa, 11-22). A spell with damage over time (the pets' Scorpid Poison carries the flag too) keeps its combat.
+static bool NoCombatOnHit(SpellInfo const* spellInfo, SpellMissInfo missCondition)
+{
+    return missCondition == SPELL_MISS_NONE && spellInfo->HasAttribute(SPELL_ATTR1_THREAT_ONLY_ON_MISS) &&
+        !spellInfo->HasAura(SPELL_AURA_PERIODIC_DAMAGE);
+}
+
 void Spell::TargetInfo::PreprocessTarget(Spell* spell)
 {
     Unit* unit = spell->m_caster->GetGUID() == TargetGUID ? spell->m_caster->ToUnit() : ObjectAccessor::GetUnit(*spell->m_caster, TargetGUID);
@@ -2770,7 +2773,8 @@ void Spell::TargetInfo::PreprocessTarget(Spell* spell)
     else if (MissCondition == SPELL_MISS_REFLECT && ReflectResult == SPELL_MISS_NONE)
         _spellHitTarget = spell->m_caster->ToUnit();
 
-    if (spell->m_originalCaster && MissCondition != SPELL_MISS_EVADE && !spell->m_originalCaster->IsFriendlyTo(unit) && (!spell->m_spellInfo->IsPositive() || spell->m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (spell->m_spellInfo->HasInitialAggro() || unit->IsEngaged()))
+    if (spell->m_originalCaster && MissCondition != SPELL_MISS_EVADE && !spell->m_originalCaster->IsFriendlyTo(unit) && (!spell->m_spellInfo->IsPositive() || spell->m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (spell->m_spellInfo->HasInitialAggro() || unit->IsEngaged()) &&
+        !NoCombatOnHit(spell->m_spellInfo, MissCondition))
         unit->SetInCombatWith(spell->m_originalCaster);
 
     // if target is flagged for pvp also flag caster if a player
@@ -2974,6 +2978,8 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
                 }
                 spell->m_damage = damageInfo.damage;
 
+                sScriptMgr->OnHitOutcome(caster, spell->unitTarget, spell->m_spellInfo->Id,
+                    IsCrit ? HIT_OUTCOME_CRIT : MissCondition == SPELL_MISS_BLOCK ? HIT_OUTCOME_BLOCK : HIT_OUTCOME_HIT, damageInfo.damage);
                 caster->DealSpellDamage(&damageInfo, true);
 
                 // Send log damage message to client
@@ -2994,6 +3000,11 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
             // Fill base damage struct (unitTarget - is real spell target)
             SpellNonMeleeDamage damageInfo(caster, spell->unitTarget, spell->m_spellInfo, spell->m_SpellVisual, spell->m_spellSchoolMask);
             ProcHitMask |= createProcHitMask(&damageInfo, MissCondition);
+            // A hostile spell that missed, was dodged, parried or resisted
+            if (MissCondition == SPELL_MISS_MISS || MissCondition == SPELL_MISS_DODGE || MissCondition == SPELL_MISS_PARRY || MissCondition == SPELL_MISS_RESIST)
+                sScriptMgr->OnHitOutcome(caster, spell->unitTarget, spell->m_spellInfo->Id,
+                    MissCondition == SPELL_MISS_MISS ? HIT_OUTCOME_MISS : MissCondition == SPELL_MISS_DODGE ? HIT_OUTCOME_DODGE
+                    : MissCondition == SPELL_MISS_PARRY ? HIT_OUTCOME_PARRY : HIT_OUTCOME_RESIST, 0);
             // Do triggers for unit
             if (canEffectTrigger)
             {
@@ -3021,8 +3032,21 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
             // item spells (spell hit of non-damage spell may also activate items, for example seal of corruption hidden hit)
             if (caster->GetTypeId() == TYPEID_PLAYER && (procSpellType & (PROC_SPELL_TYPE_DAMAGE | PROC_SPELL_TYPE_NO_DMG_HEAL)))
             {
-                if (spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_MELEE || spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_RANGED)
-                    if (!spell->m_spellInfo->HasAttribute(SPELL_ATTR0_CANCELS_AUTO_ATTACK_COMBAT) && !spell->m_spellInfo->HasAttribute(SPELL_ATTR4_SUPPRESS_WEAPON_PROCS))
+                // Classic 1.60 (WoW Forever): an ability that requires a shield (Shield Slam, Shield Bash) strikes with the shield, so a weapon's
+                // chance-on-hit spell and its combat enchant never hear it; equip auras still do. Fiery Blaze 0 of 617 Shield Slams and 0 of
+                // 78 Shield Bashes against 212 of 1,517 white hits; Rock on Stick 0 of 157 Shield Slams (wowsims/forever, MIT, docs/evidence
+                // EV-0021, docs/rulings R-0041).
+                bool const requiresShield = spell->m_spellInfo->EquippedItemClass == ITEM_CLASS_ARMOR
+                    && (spell->m_spellInfo->EquippedItemSubClassMask & (1 << ITEM_SUBCLASS_ARMOR_SHIELD));
+                // WoW Forever hotfixes of 11 and 13 Nov 2026 (live push 113887, in the client files since 70959): the judgements of
+                // Righteousness, Fury, Light, Wisdom, Justice and the Crusader are ranged attacks (SpellCategories DefenseType 3) and
+                // trigger no melee item procs; Judgement of Command stays melee and still does. A ranged attack without a ranged weapon
+                // takes the main hand as its attack type (SpellInfo::GetAttackType), so the main hand's chance-on-hit spells and enchants
+                // rolled on every judgement. Only a ranged attack made with the ranged weapon hears that weapon's item procs. Credit:
+                // Everlake (buildthehomelab, GPL-3) found it first.
+                bool const rangedWithWeapon = spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_RANGED && spell->m_spellInfo->GetAttackType() == RANGED_ATTACK;
+                if (spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_MELEE || rangedWithWeapon)
+                    if (!spell->m_spellInfo->HasAttribute(SPELL_ATTR0_CANCELS_AUTO_ATTACK_COMBAT) && !spell->m_spellInfo->HasAttribute(SPELL_ATTR4_SUPPRESS_WEAPON_PROCS) && !requiresShield)
                         caster->ToPlayer()->CastItemCombatSpell(*spellDamageInfo);
             }
         }
@@ -3303,6 +3327,16 @@ void Spell::DoSpellEffectHit(Unit* unit, SpellEffectInfo const& spellEffectInfo,
                         if (hitInfo.AuraDuration > 0)
                         {
                             hitInfo.AuraDuration *= m_spellValue->DurationMul;
+
+                            // Classic 1.60 Legacy perk Better Living Through Chemistry 1225504: "Increases the duration of beneficial effects
+                            // from elixirs and flasks by $s1%" (the item cast is a consumable of the elixir or flask subclass)
+                            if (hitInfo.Positive && m_castItemEntry)
+                                if (Player const* targetPlayer = unit->ToPlayer())
+                                    if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(m_castItemEntry);
+                                        proto && proto->GetClass() == ITEM_CLASS_CONSUMABLE
+                                        && (proto->GetSubClass() == ITEM_SUBCLASS_ELIXIR || proto->GetSubClass() == ITEM_SUBCLASS_FLASK))
+                                        if (int32 pct = targetPlayer->GetClassicLegacyPerkAmount(1225504, EFFECT_0); pct > 0)
+                                            AddPct(hitInfo.AuraDuration, pct);
 
                             // Haste modifies duration of channeled spells
                             if (m_spellInfo->IsChanneled())
@@ -3698,6 +3732,9 @@ void Spell::cancel(SpellCastResult result /*= SPELL_FAILED_INTERRUPTED*/, Option
     if (m_selfContainer && *m_selfContainer == this)
         *m_selfContainer = nullptr;
 
+    // update original caster pointer to prevent access to non-existed already object (grid unload)
+    UpdateOriginalCasterPointer();
+
     // originalcaster handles gameobjects/dynobjects for gob caster
     if (m_originalCaster)
     {
@@ -3941,6 +3978,12 @@ void Spell::_cast(bool skipCheck)
     // we must send smsg_spell_go packet before m_castItem delete in TakeCastItem()...
     SendSpellGo();
 
+    // the swing itself (AttackerStateUpdate casts the queued ability in place of the white hit); an on-next-swing spell cast any
+    // other way, such as a melee override that sends its own attacker state, is no swing of its own
+    if (m_spellInfo->IsNextMeleeSwingSpell())
+        if (Unit const* unitCaster = m_caster->ToUnit(); unitCaster && unitCaster->GetCurrentSpell(CURRENT_MELEE_SPELL) == this)
+            SendNextMeleeSwingAttackerState();
+
     if (!m_spellInfo->HasAttribute(SPELL_ATTR12_START_COOLDOWN_ON_CAST_START))
         SendSpellCooldown();
 
@@ -3997,6 +4040,12 @@ void Spell::_cast(bool skipCheck)
         m_scriptResult.SetResult(SPELL_CAST_OK);
 
     CallScriptAfterCastHandlers();
+
+    // Classic 1.60 (vanilla): a hunter pet using an ability it knew in the wild may teach it to its hunter
+    if (!IsTriggered())
+        if (Unit* unitCaster = m_caster->ToUnit())
+            if (Pet* pet = unitCaster->ToPet())
+                pet->CheckLearning(m_spellInfo->Id);
 
     if (std::vector<int32> const* spell_triggered = sSpellMgr->GetSpellLinked(SPELL_LINK_CAST, m_spellInfo->Id))
     {
@@ -4500,7 +4549,16 @@ void Spell::finish(SpellCastResult result)
 
     // Stop Attack for some spells
     if (m_spellInfo->HasAttribute(SPELL_ATTR0_CANCELS_AUTO_ATTACK_COMBAT))
+    {
         unitCaster->AttackStop();
+        // Classic Scatter Shot must also stop Auto Shot. AttackStop only
+        // clears the melee victim, leaving the ranged autorepeat running.
+        if (m_spellInfo->Id == 19503 && m_spellInfo->HasAttribute(SPELL_ATTR15_UNK13)
+            && m_spellInfo->SpellFamilyName == SPELLFAMILY_HUNTER && unitCaster->GetClass() == CLASS_HUNTER)
+            if (Spell const* autoShot = unitCaster->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+                if (autoShot->GetSpellInfo()->Id == 75)
+                    unitCaster->CancelAutoRepeatSpell();
+    }
 }
 
 template<class T>
@@ -4829,6 +4887,75 @@ void Spell::SendSpellStart()
         m_targets.GetUnitTargetGUID());
 }
 
+// Classic 1.60 (Blizzard sniffs of client 70888, 11 Nov 2026): an on-next-swing ability (Heroic Strike, Raptor Strike, Maul,
+// Cleave) takes the place of a white swing, and the official server follows its SMSG_SPELL_GO with an SMSG_ATTACKER_STATE_UPDATE
+// for that swing, before the spell's damage log: 0 damage, MeleeSpellID = the ability, HitInfo AFFECTS_VICTIM | UNK14 |
+// NO_ANIMATION (CRITICALHIT on a crit), MISS | NO_ANIMATION on a miss, and the victim state of the roll (hit, dodge, parry).
+// No SMSG_ATTACK_SWING_LANDED_LOG follows it. The client's built-in swing timer restarts on this packet: without it the timer
+// stopped after a Heroic Strike (eyelash, Discord 2026-11-02, client 70707).
+void Spell::SendNextMeleeSwingAttackerState()
+{
+    Unit* unitCaster = m_caster->ToUnit();
+    if (!unitCaster)
+        return;
+
+    for (TargetInfo const& targetInfo : m_UniqueTargetInfo)
+    {
+        if (targetInfo.TargetGUID == unitCaster->GetGUID())
+            continue;
+
+        Unit* victim = ObjectAccessor::GetUnit(*unitCaster, targetInfo.TargetGUID);
+        if (!victim)
+            continue;
+
+        uint32 hitInfo = HITINFO_NO_ANIMATION;
+        uint8 victimState = VICTIMSTATE_HIT;
+        switch (targetInfo.MissCondition)
+        {
+            case SPELL_MISS_NONE:
+                hitInfo |= HITINFO_AFFECTS_VICTIM | HITINFO_UNK14;
+                if (targetInfo.IsCrit)
+                    hitInfo |= HITINFO_CRITICALHIT;
+                break;
+            case SPELL_MISS_DODGE:   hitInfo |= HITINFO_AFFECTS_VICTIM | HITINFO_UNK14; victimState = VICTIMSTATE_DODGE;     break;
+            case SPELL_MISS_PARRY:   hitInfo |= HITINFO_AFFECTS_VICTIM | HITINFO_UNK14; victimState = VICTIMSTATE_PARRY;     break;
+            case SPELL_MISS_BLOCK:   hitInfo |= HITINFO_AFFECTS_VICTIM | HITINFO_UNK14;                                      break;
+            case SPELL_MISS_EVADE:   hitInfo |= HITINFO_MISS;                           victimState = VICTIMSTATE_EVADES;    break;
+            case SPELL_MISS_IMMUNE:
+            case SPELL_MISS_IMMUNE2: hitInfo |= HITINFO_MISS;                           victimState = VICTIMSTATE_IS_IMMUNE; break;
+            case SPELL_MISS_DEFLECT: hitInfo |= HITINFO_MISS;                           victimState = VICTIMSTATE_DEFLECTS;  break;
+            default:                 hitInfo |= HITINFO_MISS;                           victimState = VICTIMSTATE_INTACT;    break;
+        }
+
+        WorldPackets::CombatLog::AttackerStateUpdate packet;
+        packet.Flags = hitInfo;
+        packet.AttackerGUID = unitCaster->GetGUID();
+        packet.VictimGUID = victim->GetGUID();
+        packet.SubDmg.emplace();
+        packet.SubDmg->SchoolMask = unitCaster->GetMeleeDamageSchoolMask(m_attackType);
+        packet.VictimState = victimState;
+        packet.MeleeSpellID = m_spellInfo->Id;
+        packet.LogData.Initialize(unitCaster);
+
+        WorldPackets::Spells::ContentTuningParams contentTuningParams;
+        if (contentTuningParams.GenerateDataForUnits(unitCaster, victim))
+            packet.ContentTuning = contentTuningParams;
+
+        unitCaster->SendCombatLogMessage(&packet);
+
+        // once per ability, so a test run can see the swing packet went out without a client
+        {
+            static std::mutex loggedMutex;
+            static std::unordered_set<uint32> logged;
+            std::lock_guard<std::mutex> lock(loggedMutex);
+            if (logged.insert(m_spellInfo->Id).second)
+                TC_LOG_INFO("playerbot.v2", "[next_swing_state] spell {} by {}: attacker state sent, flags 0x{:X}, victim state {}", m_spellInfo->Id,
+                    unitCaster->GetName(), hitInfo, uint32(victimState));
+        }
+        break;                                              // one swing: the main target (Cleave's second target has no swing)
+    }
+}
+
 void Spell::SendSpellGo()
 {
     // not send invisible spell casting
@@ -5000,16 +5127,17 @@ int32 Spell::GetSpellCastDataAmmo()
                 ammoDisplayID = pItem->GetDisplayId(playerCaster);
                 // A thrown weapon with the generic 1.60 display, or none, is drawn by the client as a white square (UBRS and Red Cloud Mesa, 20 Oct).
                 if (!ammoDisplayID || ammoDisplayID >= 500000)
-                    ammoDisplayID = 23211;
+                    ammoDisplayID = 5996;      // plain arrow (23211 was the fire arrow of item 19082)
             }
             else if (ItemTemplate const* ammo = sObjectMgr->GetItemTemplate(playerCaster->GetAmmoId()))   // Classic 1.60 ammo slot
             {
-                // The ammo's own display, as a real player's cast sends it. The generic 1.60 ammo display (737992 / 737993) has no model and the
-                // client draws a white box for it (PC log 20 Oct); bots take ammo that has its own display (Player::AutoSelectAmmo), so
+                // The ammo's own display, as a real player's cast sends it. The generic 1.60 ammo display (737992 / 737993) has no material and
+                // the client draws a white box for it (PC log 20 Oct); bots take ammo that has its own display (Player::AutoSelectAmmo), so
                 // this is the fallback only: an arrow model, for bullets too (every classic bullet has the generic display).
                 ammoDisplayID = Player::GetAmmoDisplayId(ammo);
                 if (!Player::HasDrawableAmmoDisplay(ammo))
-                    ammoDisplayID = 23211;   // an arrow display seen to draw (item 19082); no classic bullet has a display of its own
+                    ammoDisplayID = 5996;   // plain arrow: the arrow model of 737993 (17490) with a material (19706). 23211, used before, is
+                                            // item 19082 "Monster - Fire Arrow" (model 17481), so every Rough Arrow flew burning (Discord, 8 Nov)
                 ammoInventoryType = INVTYPE_AMMO;
             }
             else if (playerCaster->HasAura(46699))      // Requires No Ammo
@@ -5569,7 +5697,11 @@ void Spell::TakePower()
         {
             ObjectGuid targetGUID = m_targets.GetUnitTargetGUID();
             if (!targetGUID.IsEmpty())
-                hit = std::ranges::any_of(m_UniqueTargetInfo, [&](TargetInfo const& targetInfo) { return targetInfo.TargetGUID == targetGUID && targetInfo.MissCondition == SPELL_MISS_NONE; });
+                hit = std::ranges::any_of(m_UniqueTargetInfo, [&](TargetInfo const& targetInfo)
+                {
+                    // Classic 1.60: a blocked hit landed (partly blocked damage), it is no miss
+                    return targetInfo.TargetGUID == targetGUID && (targetInfo.MissCondition == SPELL_MISS_NONE || targetInfo.MissCondition == SPELL_MISS_BLOCK);
+                });
         }
     }
 
@@ -5585,6 +5717,16 @@ void Spell::TakePower()
             //lower spell cost on fail (by talent aura)
             if (Player* modOwner = unitCaster->GetSpellModOwner())
                 modOwner->ApplySpellMod(m_spellInfo, SpellModOp::PowerCostOnMiss, cost.Amount);
+
+            // Classic 1.60 (WoW Forever): an ability flagged Discount Power On Miss whose target misses, dodges, parries or is immune
+            // pays a fifth of its rage, energy or focus (80% back) and keeps the combo points it would spend. A failed Ferocious Bite
+            // spent 6.1 to 6.7 of its 35 energy on 5 avoided bites and kept its combo points (wowsims/forever, MIT,
+            // sim/core/spelldata/attributes.go MissRefund, docs/evidence EV-0031). The flag is on nearly every warrior, rogue and feral
+            // ability.
+            if (cost.Power == POWER_COMBO_POINTS)
+                continue;
+            if (cost.Power == POWER_RAGE || cost.Power == POWER_ENERGY || cost.Power == POWER_FOCUS)
+                cost.Amount -= CalculatePct(cost.Amount, 80);
         }
 
         if (cost.Power == POWER_RUNES)
@@ -5757,6 +5899,21 @@ void Spell::TakeReagents()
     if (p_caster->CanNoReagentCast(m_spellInfo))
         return;
 
+    // Classic 1.60 Legacy perk Optimization 1225460: "Materials used by your Engineering, Blacksmithing, Leatherworking, and Tailoring recipes
+    // have a $s1% chance per item to be refunded on completing the recipe." A refunded material is simply not taken.
+    int32 refundChance = p_caster->GetClassicLegacyPerkAmount(1225460, EFFECT_0);
+    if (refundChance > 0)
+    {
+        SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(m_spellInfo->Id);
+        bool const optimizedRecipe = std::any_of(bounds.first, bounds.second, [](auto const& pair)
+        {
+            uint32 const skill = pair.second->SkillLine;
+            return skill == SKILL_ENGINEERING || skill == SKILL_BLACKSMITHING || skill == SKILL_LEATHERWORKING || skill == SKILL_TAILORING;
+        });
+        if (!optimizedRecipe)
+            refundChance = 0;
+    }
+
     for (uint32 x = 0; x < MAX_SPELL_REAGENTS; ++x)
     {
         if (m_spellInfo->Reagent[x] <= 0)
@@ -5787,6 +5944,17 @@ void Spell::TakeReagents()
         // if GetItemTarget is also spell reagent
         if (m_targets.GetItemTargetEntry() == itemid)
             m_targets.SetItemTarget(nullptr);
+
+        if (refundChance > 0)
+        {
+            uint32 refunded = 0;
+            for (uint32 i = 0; i < uint32(m_spellInfo->ReagentCount[x]); ++i)
+                if (roll_chance(refundChance))
+                    ++refunded;
+            itemcount -= std::min(refunded, itemcount);
+            if (!itemcount)
+                continue;
+        }
 
         p_caster->DestroyItemCount(itemid, itemcount, true);
     }
@@ -5831,6 +5999,9 @@ void Spell::HandleThreatSpells()
         float threatToAdd = threat;
         if (ihit->MissCondition != SPELL_MISS_NONE)
             threatToAdd = 0.0f;
+        // a Pick Pocket that succeeds leaves no threat either (NoCombatOnHit): an entry on the mark's threat list engaged it with the rogue
+        if (NoCombatOnHit(m_spellInfo, ihit->MissCondition))
+            continue;
 
         Unit* target = ObjectAccessor::GetUnit(*unitCaster, ihit->TargetGUID);
         if (!target)
@@ -5862,6 +6033,9 @@ void Spell::HandleEffects(Unit* pUnitTarget, Item* pItemTarget, GameObject* pGoT
     effectInfo = &spellEffectInfo;
 
     effectValue = CalculateDamage(spellEffectInfo, unitTarget, &variance);
+    // Classic 1.60: a physical effect already rolled its base points (SpellEffectInfo::CalcValue); the handler must not roll it again
+    if (!spellEffectInfo.ClassicRollsWholeAmount())
+        variance = 0.0f;
 
     bool preventDefault = CallScriptEffectHandlers(spellEffectInfo.EffectIndex, mode);
 
@@ -5936,6 +6110,10 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             }
 
             if ((IsAutoRepeat() || m_spellInfo->CategoryId == 76) && !m_caster->ToUnit()->isAttackReady(RANGED_ATTACK))
+                return SPELL_FAILED_DONT_REPORT;
+
+            // Classic 1.60: Auto Shot waits for its half-second wind-up like it waits for the swing timer (queued, shot on a later update)
+            if (m_spellInfo->Id == ClassicAutoShot::SpellId && !m_caster->ToUnit()->IsClassicAutoShotWindupDone())
                 return SPELL_FAILED_DONT_REPORT;
         }
     }
@@ -6250,6 +6428,41 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             return castResult;
     }
 
+    // Classic: Corrupted Mind (Loatheb). His 29201 gives every healer an aura (29185 / 29194 / 29196 / 29198) whose next heal
+    // triggers 29184 / 29195 / 29197 / 29199: SPELL_AURA_OVERRIDE_CLASS_SCRIPTS with misc value 4327, for 60 s. While that lasts the
+    // caster's healing spells fizzle (VMaNGOS Spell::CheckCast, "Loatheb Corrupted Mind spell failed"). Nothing here read misc value
+    // 4327, so every healer healed through the whole fight. Spells from items (potions, healthstones, bandages) still work.
+    if (!IsTriggered() && !m_CastItem)
+    {
+        if (Unit const* unitCaster = m_caster->ToUnit())
+        {
+            bool corruptedMind = false;
+            for (AuraEffect const* aurEff : unitCaster->GetAuraEffectsByType(SPELL_AURA_OVERRIDE_CLASS_SCRIPTS))
+                if (aurEff->GetMiscValue() == 4327)
+                    corruptedMind = true;
+            // Holy Shock (20473 / 20929 / 20930) is a dummy whose script casts the rank's heal on a friendly target (triggered, so not
+            // checked here): on a friend it is a heal like any other. naxx_loatheb af40 (1119): locked paladins healed with it every minute.
+            uint32 const holyShockFirst = m_spellInfo->GetFirstRankSpell()->Id;
+            if (corruptedMind && (holyShockFirst == 20473 || m_spellInfo->Id == 20929 || m_spellInfo->Id == 20930))
+                if (Unit const* friendTarget = m_targets.GetUnitTarget())
+                    if (unitCaster->IsFriendlyTo(friendTarget))
+                    {
+                        TC_LOG_INFO("spells.corruptedmind", "Corrupted Mind: {} ({}) casts Holy Shock {} on a friend, it fizzles", unitCaster->GetName(),
+                            unitCaster->GetGUID().ToString(), m_spellInfo->Id);
+                        return SPELL_FAILED_FIZZLE;
+                    }
+            if (corruptedMind)
+                for (SpellEffectInfo const& spellEffectInfo : m_spellInfo->GetEffects())
+                    if (spellEffectInfo.IsEffect(SPELL_EFFECT_HEAL) || spellEffectInfo.IsEffect(SPELL_EFFECT_HEAL_PCT)
+                        || spellEffectInfo.IsEffect(SPELL_EFFECT_HEAL_MAX_HEALTH) || spellEffectInfo.IsAura(SPELL_AURA_PERIODIC_HEAL))
+                    {
+                        TC_LOG_INFO("spells.corruptedmind", "Corrupted Mind: {} ({}) casts {} ({}), it fizzles", unitCaster->GetName(),
+                            unitCaster->GetGUID().ToString(), m_spellInfo->Id, (*m_spellInfo->SpellName)[DEFAULT_LOCALE]);
+                        return SPELL_FAILED_FIZZLE;
+                    }
+        }
+    }
+
     // script hook
     castResult = CallScriptCheckCastHandlers();
     if (castResult != SPELL_CAST_OK)
@@ -6467,7 +6680,19 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                     float range = m_spellInfo->GetMaxRange(true, unitCaster, this) * 1.5f + objSize; // can't be overly strict
 
                     m_preGeneratedPath = std::make_unique<PathGenerator>(unitCaster);
-                    m_preGeneratedPath->SetPathLengthLimit(range);
+                    // The path's length is held to the range below, by its real length. A point budget of range / 4 (SetPathLengthLimit)
+                    // stood for it before, but the smoothed path steps less than 4 yd where the navmesh breaks into small polygons, as it
+                    // does along every shore: a charge of 18-23 yd that walks in 1x the straight distance ran out of points there and was
+                    // refused NOPATH (PC chargepath check 2026-11-17: Auberdine, Ratchet, Theramore, Booty Bay).
+                    // A charge takes the shortest way to its target. The slope cost (Pathfinding.SlopeCoefficient, 1.0 in the bot
+                    // configuration) and the road bonus shape walking routes; on a charge they made the path swing round banks and
+                    // slopes, so near water the caster ran along the shore and on uneven ground took a detour and missed the target
+                    // (Discord 2026-11-14, voldemargreed "bugs 5").
+                    m_preGeneratedPath->SetSlopeCoefficient(0.0f);
+                    m_preGeneratedPath->SetDisableRoadBonus(true);
+                    // A bot keeps out of water on its walks (PathGenerator::SetLiquidRouteCheck); its charge does not: the land-only search
+                    // sent a warrior bot charging a mob in the shallows round by the bank.
+                    m_preGeneratedPath->SetIgnoreLiquidRouteCheck(true);
 
                     // first try with raycast, if it fails fall back to normal path
                     bool result = m_preGeneratedPath->CalculatePath(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), false);
@@ -6476,6 +6701,8 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                     else if (!result || m_preGeneratedPath->GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE))
                         return SPELL_FAILED_NOPATH;
                     else if (m_preGeneratedPath->IsInvalidDestinationZ(target)) // Check position z, if not in a straight line
+                        return SPELL_FAILED_NOPATH;
+                    else if (m_preGeneratedPath->GetPathLength() > range) // a detour longer than the charge reaches
                         return SPELL_FAILED_NOPATH;
 
                     m_preGeneratedPath->ShortenPathUntilDist(PositionToVector3(target->GetPosition()), objSize); // move back
@@ -6773,6 +7000,7 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             }
             case SPELL_EFFECT_JUMP:
             case SPELL_EFFECT_JUMP_DEST:
+            case SPELL_EFFECT_JUMP_DEST_3:
             {
                 Unit* unitCaster = m_caster->ToUnit();
                 if (!unitCaster)
@@ -7482,6 +7710,14 @@ SpellCastResult Spell::CheckRange(bool strict) const
     if (!strict && m_casttime == 0)
         return SPELL_CAST_OK;
 
+    // Classic 1.60: an effect a proc puts on the unit the triggering hit struck, whose own range is "Self Only" (range 1, 0 yd), has no
+    // range of its own: the hit that triggered it already reached that unit. Without this, Improved Starfire's stun 16922, Improved
+    // Concussive Shot's stun 19410 and the Bow and Gun Specialization effects failed on every ranged hit (only a target within combat
+    // reach was in range); cast-repeat on dev 11-24: 23 procs of 19410 from 100 Concussive Shots, every one refused.
+    if (m_triggeredByAuraSpell && m_spellInfo->RangeEntry && m_spellInfo->RangeEntry->ID == 1)
+        if (Unit const* target = m_targets.GetUnitTarget(); target && target != m_caster)
+            return SPELL_CAST_OK;
+
     auto [minRange, maxRange] = GetMinMaxRange(strict);
 
     // dont check max_range to strictly after cast
@@ -7533,20 +7769,25 @@ bool Spell::CanIncreaseRangeByMovement(Unit const* unit)
 
 SpellRange Spell::GetMinMaxRange(bool strict) const
 {
+    return CalcMinMaxRange(m_caster, m_targets.GetUnitTarget(), m_targets.GetCorpseTarget() != nullptr, m_spellInfo, strict, const_cast<Spell*>(this));
+}
+
+// The numbers CheckRange tests, available before any Spell exists (a bot picks its standing spot from the same minimum the cast will be held to)
+SpellRange Spell::CalcMinMaxRange(WorldObject const* caster, Unit const* target, bool corpseTarget, SpellInfo const* spellInfo, bool strict, Spell* spell /*= nullptr*/)
+{
     float rangeMod = 0.0f;
     SpellRange range;
 
-    if (strict && m_spellInfo->IsNextMeleeSwingSpell())
+    if (strict && spellInfo->IsNextMeleeSwingSpell())
     {
         range = { .Min = 0.0f, .Max = 100.0f };
         return range;
     }
 
-    Unit* unitCaster = m_caster->ToUnit();
-    if (m_spellInfo->RangeEntry)
+    Unit const* unitCaster = caster->ToUnit();
+    if (spellInfo->RangeEntry)
     {
-        Unit* target = m_targets.GetUnitTarget();
-        if (m_spellInfo->RangeEntry->Flags & SPELL_RANGE_MELEE)
+        if (spellInfo->RangeEntry->Flags & SPELL_RANGE_MELEE)
         {
             // when the target is not a unit, take the caster's combat reach as the target's combat reach.
             if (unitCaster)
@@ -7555,36 +7796,36 @@ SpellRange Spell::GetMinMaxRange(bool strict) const
         else
         {
             float meleeRange = 0.0f;
-            if (m_spellInfo->RangeEntry->Flags & SPELL_RANGE_RANGED)
+            if (spellInfo->RangeEntry->Flags & SPELL_RANGE_RANGED)
             {
                 // when the target is not a unit, take the caster's combat reach as the target's combat reach.
                 if (unitCaster)
                     meleeRange = unitCaster->GetMeleeRange(target ? target : unitCaster);
             }
 
-            range = m_caster->GetSpellMinMaxRangeForTarget(target, m_spellInfo);
+            range = caster->GetSpellMinMaxRangeForTarget(target, spellInfo);
             range.Min += meleeRange;
 
-            if (target || m_targets.GetCorpseTarget())
+            if (target || corpseTarget)
             {
-                rangeMod = m_caster->GetCombatReach() + (target ? target->GetCombatReach() : m_caster->GetCombatReach());
+                rangeMod = caster->GetCombatReach() + (target ? target->GetCombatReach() : caster->GetCombatReach());
 
-                if (range.Min > 0.0f && !(m_spellInfo->RangeEntry->Flags & SPELL_RANGE_RANGED))
+                if (range.Min > 0.0f && !(spellInfo->RangeEntry->Flags & SPELL_RANGE_RANGED))
                     range.Min += rangeMod;
             }
         }
 
         if (target && unitCaster && CanIncreaseRangeByMovement(target) && CanIncreaseRangeByMovement(unitCaster) &&
-            ((m_spellInfo->RangeEntry->Flags & SPELL_RANGE_MELEE) || target->GetTypeId() == TYPEID_PLAYER))
+            ((spellInfo->RangeEntry->Flags & SPELL_RANGE_MELEE) || target->GetTypeId() == TYPEID_PLAYER))
             rangeMod += 8.0f / 3.0f;
     }
 
-    if (m_spellInfo->HasAttribute(SPELL_ATTR0_USES_RANGED_SLOT) && m_caster->GetTypeId() == TYPEID_PLAYER)
-        if (Item* ranged = m_caster->ToPlayer()->GetWeaponForAttack(RANGED_ATTACK, true))
+    if (spellInfo->HasAttribute(SPELL_ATTR0_USES_RANGED_SLOT) && caster->GetTypeId() == TYPEID_PLAYER)
+        if (Item* ranged = caster->ToPlayer()->GetWeaponForAttack(RANGED_ATTACK, true))
             range.Max *= ranged->GetTemplate()->GetRangedModRange() * 0.01f;
 
-    if (Player* modOwner = m_caster->GetSpellModOwner())
-        modOwner->ApplySpellMod(m_spellInfo, SpellModOp::Range, range.Max, const_cast<Spell*>(this));
+    if (Player* modOwner = caster->GetSpellModOwner())
+        modOwner->ApplySpellMod(spellInfo, SpellModOp::Range, range.Max, spell);
 
     range.Max += rangeMod;
 
@@ -7987,16 +8228,9 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                         return SPELL_FAILED_NOT_TRADEABLE;
                 }
 
-                // Apply item level restriction
-                if (!m_spellInfo->HasAttribute(SPELL_ATTR2_ALLOW_LOW_LEVEL_BUFF))
-                {
-                    uint32 requiredLevel = item->GetRequiredLevel();
-                    if (!requiredLevel)
-                        requiredLevel = item->GetItemLevel(item->GetOwner());
-
-                    if (requiredLevel < m_spellInfo->BaseLevel)
-                        return SPELL_FAILED_LOWLEVEL;
-                }
+                // Classic 1.60 (vanilla, VMaNGOS Spell::CheckItems): no item level restriction. Poisons, sharpening stones, weightstones,
+                // oils and shaman imbues go on any weapon; the retail check (required level of the weapon at least the spell level, e.g.
+                // 20 for Instant Poison and Crippling Poison) refused them on every weapon below level 20 with "Target is too low level".
                 if (m_CastItem && m_spellInfo->MaxLevel > 0 && item->GetItemLevel(item->GetOwner()) > m_spellInfo->MaxLevel)
                     return SPELL_FAILED_HIGHLEVEL;
                 break;
@@ -8018,11 +8252,47 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 if (!itemProto)
                     return SPELL_FAILED_CANT_BE_SALVAGED;
 
+                // The loot of an earlier cast on this item is still open. Closing it destroys the item, so a second cast would
+                // replace the loot (and with it the item) under its own spell effect.
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
+
                 Optional<uint16> disenchantSkillRequired = item->GetDisenchantSkillRequired();
                 if (!disenchantSkillRequired)
                     return SPELL_FAILED_CANT_BE_SALVAGED;
                 if (disenchantSkillRequired > player->GetSkillValue(SKILL_ENCHANTING))
                     return SPELL_FAILED_CANT_BE_SALVAGED_SKILL;
+                break;
+            }
+            case SPELL_EFFECT_SALVAGE_ITEM:
+            {
+                // Classic 1.60 (Forever) Stock Crate: the picked material must be one of the crate's bundles, in full
+                if (!sSpellMgr->IsClassicCrateSpell(m_spellInfo->Id))
+                    break;
+                Item* item = m_targets.GetItemTarget();
+                if (!item || item->GetOwnerGUID() != player->GetGUID())
+                    return SPELL_FAILED_BAD_TARGETS;
+                SpellMgr::ClassicCrateBundle const* bundle = sSpellMgr->GetClassicCrateBundle(m_spellInfo->Id, item->GetEntry());
+                if (!bundle)
+                    return SPELL_FAILED_BAD_TARGETS;
+                if (!player->HasItemCount(bundle->ItemId, bundle->Count))
+                {
+                    if (param1 && param2)
+                    {
+                        *param1 = bundle->ItemId;
+                        *param2 = bundle->Count;
+                    }
+                    return SPELL_FAILED_NEED_MORE_ITEMS;
+                }
+                if (!LootTemplates_Spell.HaveLootFor(m_spellInfo->Id))
+                    return SPELL_FAILED_BAD_TARGETS;
+                break;
+            }
+            case SPELL_EFFECT_LOOT:
+            {
+                // nothing to give: refuse an item's cast so the item (a Waylaid Crate, a sealed writ) is not used up for nothing
+                if (m_CastItem && !LootTemplates_Spell.HaveLootFor(m_spellInfo->Id))
+                    return SPELL_FAILED_BAD_TARGETS;
                 break;
             }
             case SPELL_EFFECT_PROSPECTING:
@@ -8036,6 +8306,9 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 //prevent prospecting in trade slot
                 if (item->GetOwnerGUID() != player->GetGUID())
                     return SPELL_FAILED_CANT_BE_PROSPECTED;
+                // the loot of an earlier cast on this stack is still open (see SPELL_EFFECT_DISENCHANT)
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
                 //Check for enough skill in jewelcrafting
                 uint32 item_prospectingskilllevel = item->GetTemplate()->GetRequiredSkillRank();
                 if (item_prospectingskilllevel > player->GetSkillValue(SKILL_JEWELCRAFTING))
@@ -8067,6 +8340,9 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 //prevent milling in trade slot
                 if (item->GetOwnerGUID() != player->GetGUID())
                     return SPELL_FAILED_CANT_BE_MILLED;
+                // the loot of an earlier cast on this stack is still open (see SPELL_EFFECT_DISENCHANT)
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
                 //Check for enough skill in inscription
                 uint32 item_millingskilllevel = item->GetTemplate()->GetRequiredSkillRank();
                 if (item_millingskilllevel > player->GetSkillValue(SKILL_INSCRIPTION))
@@ -8208,9 +8484,8 @@ void Spell::Delayed() // only called in DealDamage()
     if (!unitCaster)
         return;
 
-    if (IsDelayableNoMore())                                 // Spells may only be delayed twice
-        return;
-
+    // Classic 1.60 (vanilla, wowsims/forever): every damaging hit pushes the cast back 500 ms, with no cap on the number of hits (the
+    // two-hit cap is a Wrath rule); the cast never goes back past its full cast time (below)
     //check pushback reduce
     int32 delaytime = 500;                                  // spellcasting delay is normally 500ms
 
@@ -8247,9 +8522,7 @@ void Spell::DelayedChannel()
     if (m_spellState != SPELL_STATE_CHANNELING)
         return;
 
-    if (IsDelayableNoMore())                                    // Spells may only be delayed twice
-        return;
-
+    // Classic 1.60: no cap on the number of hits that shorten a channel (see Spell::Delayed)
     //check pushback reduce
     // should be affected by modifiers, not take the dbc duration.
     int32 duration = ((m_channelDuration > 0) ? m_channelDuration : m_spellInfo->GetDuration());
@@ -8310,7 +8583,7 @@ Optional<int32> Spell::GetPowerTypeCostAmount(Powers power) const
     return itr->Amount;
 }
 
-bool Spell::UpdatePointers()
+void Spell::UpdateOriginalCasterPointer()
 {
     if (m_originalCasterGUID == m_caster->GetGUID())
         m_originalCaster = m_caster->ToUnit();
@@ -8320,6 +8593,11 @@ bool Spell::UpdatePointers()
         if (m_originalCaster && !m_originalCaster->IsInWorld())
             m_originalCaster = nullptr;
     }
+}
+
+bool Spell::UpdatePointers()
+{
+    UpdateOriginalCasterPointer();
 
     if (!m_focusObjectGUID.IsEmpty())
         focusObject = ObjectAccessor::GetGameObject(*m_caster, m_focusObjectGUID);
@@ -8405,6 +8683,56 @@ bool Spell::CheckEffectTarget(Unit const* target, SpellEffectInfo const& spellEf
             break;
         default:
             break;
+    }
+
+    // WoW Forever: stat-increasing buffs do not apply to pets — their stats come from the hidden
+    // owner-scaling aura (415429/416189). Self-cast auras (the scaling passives), proc/offensive
+    // buffs and heals still apply.
+    if (sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING) && target->IsPet() && target != m_caster)
+    {
+        switch (spellEffectInfo.ApplyAuraName)
+        {
+            case SPELL_AURA_MOD_STAT:
+            case SPELL_AURA_MOD_PERCENT_STAT:
+            case SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE:
+            case SPELL_AURA_MOD_ATTACK_POWER:
+            case SPELL_AURA_MOD_RANGED_ATTACK_POWER:
+            case SPELL_AURA_MOD_ATTACK_POWER_PCT:
+            case SPELL_AURA_MOD_RANGED_ATTACK_POWER_PCT:
+            case SPELL_AURA_MOD_DAMAGE_DONE:
+            case SPELL_AURA_MOD_DAMAGE_DONE_CREATURE:
+            case SPELL_AURA_MOD_DAMAGE_DONE_VERSUS:
+            case SPELL_AURA_MOD_HEALING:
+            case SPELL_AURA_MOD_HEALING_PCT:
+            case SPELL_AURA_MOD_HEALING_DONE:
+            case SPELL_AURA_MOD_HEALING_DONE_PERCENT:
+            case SPELL_AURA_MOD_RESISTANCE:
+            case SPELL_AURA_MOD_RESISTANCE_PCT:
+            case SPELL_AURA_MOD_BASE_RESISTANCE:
+            case SPELL_AURA_MOD_REGEN:
+            case SPELL_AURA_MOD_POWER_REGEN:
+            case SPELL_AURA_MOD_POWER_REGEN_PERCENT:
+            case SPELL_AURA_MOD_HEALTH_REGEN_PERCENT:
+            case SPELL_AURA_MOD_MANA_REGEN_INTERRUPT:
+            case SPELL_AURA_MOD_INCREASE_HEALTH:
+            case SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT:
+            case SPELL_AURA_MOD_INCREASE_ENERGY:
+            case SPELL_AURA_MOD_INCREASE_ENERGY_PERCENT:
+            case SPELL_AURA_MOD_INCREASE_SPEED:
+            case SPELL_AURA_MOD_INCREASE_MOUNTED_SPEED:
+            case SPELL_AURA_MOD_INCREASE_SWIM_SPEED:
+            case SPELL_AURA_MOD_INCREASE_FLIGHT_SPEED:
+            case SPELL_AURA_MOD_RATING:
+            case SPELL_AURA_MOD_EXPERTISE:
+            case SPELL_AURA_MOD_WEAPON_CRIT_PERCENT:
+            case SPELL_AURA_MOD_SPELL_CRIT_CHANCE:
+            case SPELL_AURA_MOD_HIT_CHANCE:
+            case SPELL_AURA_MOD_SPELL_HIT_CHANCE:
+            case SPELL_AURA_MOD_ARMOR_PENETRATION_PCT:
+                return false;
+            default:
+                break;
+        }
     }
 
     // check for ignore LOS on the effect itself
@@ -8752,7 +9080,8 @@ void Spell::PreprocessSpellLaunch(TargetInfo& targetInfo)
         targetInfo.MissCondition = SPELL_MISS_IMMUNE;
 
     // This will only cause combat - the target will engage once the projectile hits (in Spell::TargetInfo::PreprocessTarget)
-    if (m_originalCaster && targetInfo.MissCondition != SPELL_MISS_EVADE && !m_originalCaster->IsFriendlyTo(targetUnit) && (!m_spellInfo->IsPositive() || m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (m_spellInfo->HasInitialAggro() || targetUnit->IsEngaged()))
+    if (m_originalCaster && targetInfo.MissCondition != SPELL_MISS_EVADE && !m_originalCaster->IsFriendlyTo(targetUnit) && (!m_spellInfo->IsPositive() || m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (m_spellInfo->HasInitialAggro() || targetUnit->IsEngaged()) &&
+        !NoCombatOnHit(m_spellInfo, targetInfo.MissCondition))
         m_originalCaster->SetInCombatWith(targetUnit, true);
 
     Unit* unit = nullptr;
@@ -8775,7 +9104,27 @@ void Spell::PreprocessSpellLaunch(TargetInfo& targetInfo)
     {
         if (!critChance)
             critChance = m_originalCaster->SpellCritChanceDone(this, nullptr, m_spellSchoolMask, m_attackType);
+        float const critDone = critChance;
         critChance = unit->SpellCritChanceTaken(m_originalCaster, this, nullptr, m_spellSchoolMask, critChance, m_attackType);
+        // A player's ability that crits at least half the time: name what gives the chance, once per spell (damage_parity 146: Sinister
+        // Strike and Backstab crit 97-100 % of landed hits while white swings crit 24 %).
+        if (critChance >= 50.0f && m_originalCaster->GetTypeId() == TYPEID_PLAYER)
+        {
+            static std::mutex certainCritMutex;
+            static std::unordered_set<uint32> certainCritLogged;
+            std::lock_guard<std::mutex> lock(certainCritMutex);
+            if (certainCritLogged.insert(m_spellInfo->Id).second)
+            {
+                std::string mods;
+                for (AuraType type : { SPELL_AURA_ADD_FLAT_MODIFIER, SPELL_AURA_ADD_PCT_MODIFIER, SPELL_AURA_ADD_FLAT_MODIFIER_BY_SPELL_LABEL, SPELL_AURA_ADD_PCT_MODIFIER_BY_SPELL_LABEL })
+                    for (AuraEffect const* eff : m_originalCaster->GetAuraEffectsByType(type))
+                        if (eff->GetMiscValue() == int32(SpellModOp::CritChance) && eff->IsAffectingSpell(m_spellInfo))
+                            mods += fmt::format(" {}({}) type {}: {}", eff->GetId(), eff->GetSpellInfo()->SpellName ? (*eff->GetSpellInfo()->SpellName)[sWorld->GetDefaultDbcLocale()] : "", int(type), eff->GetAmount());
+                TC_LOG_INFO("playerbot.v2", "[certain_crit] spell {} ({}) crit chance {:.1f}% (before the target's auras {:.1f}%, character sheet {:.1f}%, spell value {:.1f}%) spell mods:{}", m_spellInfo->Id,
+                    m_spellInfo->SpellName ? (*m_spellInfo->SpellName)[sWorld->GetDefaultDbcLocale()] : "", critChance, critDone,
+                    m_originalCaster->GetUnitCriticalChanceDone(m_attackType), m_spellValue->CriticalChance, mods.empty() ? " none" : mods);
+            }
+        }
     }
 
     targetInfo.IsCrit = roll_chance(critChance);
@@ -8992,7 +9341,7 @@ void Spell::FinishTargetProcessing()
 
 void Spell::LoadScripts()
 {
-    sScriptMgr->CreateSpellScripts(m_spellInfo->Id, m_loadedScripts, this);
+    sScriptMgr->CreateSpellScripts(m_spellInfo, m_loadedScripts, this);
     for (SpellScript* script : m_loadedScripts)
     {
         TC_LOG_DEBUG("spells", "Spell::LoadScripts: Script `{}` for spell `{}` is loaded now", script->GetScriptName(), m_spellInfo->Id);
@@ -9721,7 +10070,7 @@ bool WorldObjectSpellLineTargetCheck::operator()(WorldObject* target) const
     if (!_position.HasInLine(target, target->GetCombatReach(), _lineWidth))
         return false;
 
-    return WorldObjectSpellTargetCheck::operator ()(target);
+    return WorldObjectSpellAreaTargetCheck::operator ()(target);
 }
 
 void SelectRandomInjuredTargets(std::list<WorldObject*>& targets, size_t maxTargets, bool prioritizePlayers, Unit const* prioritizeGroupMembersOf /*= nullptr*/)

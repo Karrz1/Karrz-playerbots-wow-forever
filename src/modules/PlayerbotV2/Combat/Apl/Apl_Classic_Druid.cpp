@@ -403,7 +403,9 @@ bool InCat(ApPredicateContext const& ctx) { return ctx.bot.has_aura(CAT_FORM); }
 // four Claws of waiting. The cancel goes out now, Cat Form follows next tick (ShouldCatForm); the Cat Form cast costs mana, so only with enough
 // for it and a few shifts to spare. Combo points stay on the target through the shift.
 constexpr uint32 FUROR_TALENT = 17056;
-constexpr int32  POWERSHIFT_MAX_ENERGY = 10;
+// Scoon's DPS patch: 20 (was 10). Furor gives 40, so a shift at 20 or less still gains 20+ energy for the one Cat Form GCD (the Classic
+// sims' threshold without Wolfshead). At 10 the bot almost never got there: 2 powershifts in a whole 0.1.40 scorecard log.
+constexpr int32  POWERSHIFT_MAX_ENERGY = 20;
 
 bool ShouldPowershift(ApPredicateContext const& ctx)
 {
