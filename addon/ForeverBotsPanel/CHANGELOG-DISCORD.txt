@@ -1,0 +1,35 @@
+🏕️ **ForeverBots Panel v2.11.0 – ForeverBots Remote**
+
+Manage your bots' bags, gear, crafts and camp right from the panel. ⚔️
+Needs a server that runs **ForeverBots Remote**. The server checks every action.
+
+**🎒 Inventory** (new tab in the Bot Window)
+• Bags, worn gear, bank and keys, with search and filter.
+• Move, split, equip, **Give** (to you or a group bot) and **Enchant**. The piece never leaves the bot.
+
+**🛡️ Equipment** (sidebar)
+• Every bot of yours, alts too, with item level and durability. Their bags are one click away.
+
+**⚒️ Professions** (sidebar)
+• Recipes and what each bot can craft now. See who has the reagents.
+• **Plan** shows what's missing; **Craft** places the order.
+
+**🔥 Camp** (sidebar)
+• **Camp Manager**: which bot can place what. **Place It Here** sends one to you.
+• **Supplies**: plan the materials, then **Buy** or **Buy + Gather**.
+• **Adventure**: 9 checks per bot. **Prepare for Adventure** sends them to repair and shop.
+
+**🧬 ForeverBots Creator**
+• New **6. Professions**: pick **Primary 1** and **Primary 2** yourself, or leave them on **Automatic (by class)**.
+• Every bot still gets the secondary professions (Cooking, Fishing, First Aid on Classic).
+
+**✨ Polish**
+• Real gaming terms in every language (Upgrade, Sidegrade, iLvl ...).
+• Every label fits its button: long ones shrink a size instead of being cut.
+• Mini bar: the raid marker bar snaps to **all four edges**, flat or upright, and turns with the bar.
+• Inventory: **Let Go** is now **Deselect**, **Worn** is now **Equipped**.
+
+**🌍 All languages**: every new text is translated.
+
+📦 Replace the `ForeverBotsPanel` folder in `Interface\AddOns`, then `/reload`.
+Feedback is welcome! 💬

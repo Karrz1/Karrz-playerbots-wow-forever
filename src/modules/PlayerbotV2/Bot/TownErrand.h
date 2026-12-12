@@ -314,6 +314,7 @@ struct State
     bool          recipe_given = false;           // the station's starter recipe was taught once this errand (pre-pipeline bots)
     bool          want_vendor = false;            // a kit visit that couldn't start (full bags) steers the next errand to a vendor
     std::uint32_t pause_until_ms = 0;             // settle beat set by EndErrand after Clear: stand a moment before the next pick walks off (no mid-swing slide)
+    std::uint32_t next_ah_sell_ms = 0;            // AhLikeLive: no sell trip to the auction house before this (outlives the errand)
     Recent        recent;
 
     // want_vendor outlives the errand that set it — it's the reason for the next one.

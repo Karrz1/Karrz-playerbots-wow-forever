@@ -286,6 +286,21 @@ Playerbot.World.TownPct = 50
 Playerbot.World.GlobalFill = 0
 # Filler bots logged in or created per run.
 Playerbot.World.GlobalPerTick = 3
+# 1 = the world-wide filler follows the players' continents: it only logs in pool bots saved on a continent a player is
+# on, and bots on a continent nobody is on log out (FollowContinentDrainPerTick a run) so the budget refills where the
+# players are. Players on both continents: both are filled. While every player is in a dungeon the last continent is kept.
+# Fewer places hold bots, so fewer map grids are loaded: less memory for the same number of bots. Needs GlobalFill = 1.
+Playerbot.World.FollowContinent = 0
+Playerbot.World.FollowContinentDrainPerTick = 2
+# With FollowContinent the filler takes bots saved in an already loaded map grid first (they join other bots, no new grid
+# memory), and once a followed continent has FollowContinentMaxGrids grids loaded it only takes those. The filler does not
+# make new characters in this mode (the setup pipeline would send them to a leveling town on any continent).
+# 0 = no grid limit. Bots already online still travel where their quests take them.
+Playerbot.World.FollowContinentMaxGrids = 0
+# A fixed list of continents the world-wide filler keeps evenly filled, wherever the players are (e.g. 0,1 = half the world
+# bots in Eastern Kingdoms, half in Kalimdor). Empty = off. Picks bots the same way as FollowContinent (loaded grids
+# first, FollowContinentMaxGrids per continent, no new characters) and takes precedence over it. Needs GlobalFill = 1.
+Playerbot.World.GlobalMaps = ""
 # 1 = the filler only logs in pool bots that were saved inside a quest hub or town, so bots share grids and map memory
 # instead of loading a corner of the world each. New filler bots are sent to leveling towns by the setup pipeline anyway.
 Playerbot.World.FillerHubOnly = 1
@@ -357,6 +372,10 @@ Playerbot.World.PoolHordePct = 50
 # sight (to the city gate in a capital, else to a place away from the player he cannot see, else the nearest inn) and logs out once
 # unseen (at most a minute). 0 = appear and vanish where they stand.
 Playerbot.World.NaturalMoves = 1
+# What counts as "a player can see it" for arrivals, wakes and leaving: 1 = any real player within the map's visibility range
+# (Visibility.Distance.*) with a line of sight; open ground past that range is out of sight. 0 = the old check (only the anchor
+# player's line of sight, 100 y fixed), which dropped start-zone and capital bots in plain view.
+Playerbot.World.HideArrivals = 1
 # Idle watch: a world bot standing this many seconds with no reason (not fighting, eating, resting, grouped...) is given something to do:
 # a short walk first, then a walk to a hub. In a capital Playerbot.World.Town.IdleSec applies instead.
 Playerbot.World.IdleSec = 30
@@ -391,6 +410,29 @@ Playerbot.World.Town.LingerCraftMaxSec = 90
 # 1 = a bot at a craft station really casts a recipe it knows that needs that station (and the reagents for);
 # 0 = show only: it plays a looped work emote instead.
 Playerbot.World.Town.CraftCast = 1
+
+# Fishing: a free world bot that likes fishing (FishingShare percent of the bots, always the same ones) and stands by water it can fish
+# in (a canal, a dock, a lake shore) now and then stops for 3 to 8 minutes: the fishing pole goes in its hand, it casts, waits for the
+# bobber to splash, reels the catch into its bags, and puts its weapon back when it leaves. Only where its Fishing skill reaches the
+# zone's, so the catches are real. Not while it has a quest to do, in a group, or with enemies near.
+# Fishing 0 = off (default), 1 = on.
+Playerbot.World.Fishing = 0
+Playerbot.World.FishingShare = 25
+
+# TravelJumpsPerMinute: a bot running a route now and then jumps the next few yards of its own path, as players do (live captures:
+# about 3 jumps per minute of running). Only on a straight, level, dry stretch with ground under the whole jump, never in a fight,
+# in water or walking; it lands on its route and runs on. 0 = off (default), 3 = the live rate. Read at start.
+Playerbot.World.TravelJumpsPerMinute = 0
+
+# LiveMap: the server writes livemap.json into LogsDir every IntervalSec seconds: who is online (players and bots), level, class,
+# side, map, zone and position. The launcher's Map tab draws it. Nothing leaves the PC. 0 = off (default), 1 = on. Read live.
+Playerbot.LiveMap.Enable = 0
+Playerbot.LiveMap.IntervalSec = 5
+
+# QuestParties: a free world bot with an open group quest in its log (a "[Group]" quest, or one whose kill target is an elite) asks
+# a free bot standing near it, within 3 levels, to group up for it. The group shares the quest and lasts 10 to 20 minutes like any
+# pickup group the bots form. 0 = off (default), 1 = on.
+Playerbot.World.QuestParties = 0
 #   Sound kits pushed to nearby players on each station-work beat — the real Tradeskills kits (emote
 #   beats carry no audio on their own). Per station kind; 0 = silent like vanilla emote work.
 Playerbot.World.Town.CraftSound.Forge    = 4614
@@ -435,6 +477,78 @@ Playerbot.World.Town.IdleSec = 20
 # with a player) still quest with him: they accept the quests he shares, do the objectives beside him and hand in with him.
 # 1: the old behaviour, world bots walk to quest hubs, take quests and do them.
 Playerbot.World.Questing = 0
+
+# With Playerbot.World.Questing = 1: a world bot put down next to a player drops the quests it can do nothing with there, a grey quest
+# it has not finished and any quest handed in on another continent (class, profession and feature quests stay). Without it a resident
+# chased a Darkshore objective from Elwynn and never took the quests of the hub beside it. A [world_quest] line every 10 minutes counts
+# what the world bots online handed in. 0 = keep every quest.
+Playerbot.World.QuestTidy = 1
+
+# Levels of the world bots put around a player, drawn like the real players of live captures (11 Dec, 5,827 players):
+# in an open-world zone about half stand in the zone's level range, a third above it (passing through) and 15% at level 60;
+# in Stormwind and Orgrimmar 45% are level 60 and the rest rise with level; in the smaller capitals 15% are 60.
+# 0 (default) = the zone's own range only, and a capital spread evenly. Start zones and Zephras Isle never change. A
+# [world_levels] line every 10 minutes counts the slots of each kind.
+Playerbot.World.LiveLevelMix = 0
+Playerbot.World.LiveLevelMix.AbovePct = 35
+Playerbot.World.LiveLevelMix.MaxPct = 15
+Playerbot.World.LiveLevelMix.CapitalMaxPct = 45
+Playerbot.World.LiveLevelMix.SmallCapitalMaxPct = 15
+
+# World bots that come and go by flight, as players do at a flight master. FlyInPct: of the residents put down for a player within
+# 250 y of a flight master of their side, this share is set down at the next town's flight master (out of every player's sight)
+# and flies one hop in, landing by the player. FlyOutPct: of the residents leaving while a player sees them, this share walks to
+# a flight master within 120 y and flies one hop on, then logs out out of sight. 0 = walk in and out only (default).
+# A [world_flights] line every 10 minutes counts them.
+Playerbot.World.FlyInPct = 0
+Playerbot.World.FlyOutPct = 0
+
+# World bots of level 40+ with a mount ride their arrive walk into a town and their leave walk out of it as often as live players are
+# seen mounted (open world 45% / 57% / 67% for 40-49 / 50-59 / 60, capitals 26% / 33% / 28%), and get down where they arrive.
+# A [world_mounts] line every 10 minutes counts mounted world bots by level and place either way. 0 = they always walk.
+Playerbot.World.RideLikeLive = 0
+
+# Free world bots mount (or before their mount take Ghost Wolf / Travel Form) for any walk of over 100 y and get down where they
+# arrive or after 8 s standing, as live players do (45-67% of 40+ players in the open world are mounted when first seen).
+Playerbot.World.MountLongWalks = 0
+
+# AhLikeLive: bots use the auction house as live players do. At an auctioneer (town errand) a bot stays 5 s to 4 minutes like a
+# live player who stops there (median 50 s), and the crowd packs the counter: the errand steering keeps AhSharePct % of the city's
+# world bots at its auctioneers (live: 25-28% of the players around a capital's auction house stand at one; 89 at Orgrimmar's on an
+# evening), at least AhFixture and at most AhSpotCap per auction house spot, all within reach of the auctioneer; a real player
+# standing next to a bot there doesn't move it on. With PlayerbotV2.Economy.BotAuctions = 1 bots post what they have
+# at the live market price (auctionhousebot_market_price, AuctionHouseBot.Vanilla.MarketPrices = 1): 7 times in 10 they match the
+# lowest sane listing, else 1 silver under it, for 2 / 8 / 24 hours in the live shares 5 / 69 / 26, and keep up to AhMaxListings
+# auctions at once; a town bot with goods to sell (unbound greens and better, trade-good stacks, level 25+) goes to the auction
+# house first, at most once in 15 minutes. No bot buy (reagents, upgrades) pays more per unit than AhBuyMaxPct % of the market price. A [world_ah] line
+# every 10 minutes counts bots at the auctioneers, posts and buys. 0 = the old auction house visit and prices (default).
+Playerbot.World.AhLikeLive = 0
+Playerbot.World.AhSharePct = 25
+Playerbot.World.AhSpotCap = 30
+Playerbot.World.AhFixture = 8
+Playerbot.World.AhMaxListings = 8
+Playerbot.World.AhBuyMaxPct = 150
+
+# World bots stand around like the live players (1-9 Dec captures, 2355 player-hours in sight): one-shot emotes about 1.2 per hour of
+# standing (the live mix: mostly wave, then laugh, talk, rude...), no hops or dances while standing, and after SitAfterSec of standing
+# still one roll per standstill: sit down (SitPct) or lie down (SleepPct, not in a capital). Live: 6.3% of open-world players and 4.8%
+# of capital players are sitting when they come into sight. Replaces ambient emote / fidget / state emote for world bots; companions
+# and hired bots keep the old behaviour. 0 = old behaviour (default).
+Playerbot.World.LiveIdle = 0
+Playerbot.World.LiveIdle.EmotesPerHour = 1.2
+Playerbot.World.LiveIdle.SitPct = 20
+Playerbot.World.LiveIdle.SleepPct = 2
+Playerbot.World.LiveIdle.SitAfterSec = 20
+# NpcGesturePct: share of the talk / bow / point gestures at NPCs (vendor and rpg visits, banker / AH stops) a world bot still makes in
+# live mode (live players hardly animate at NPCs). Live mode also drops the held work poses at town stations (cookfire crouch, hammer
+# loop): the bot casts the recipe or just stands, as players do. The sit roll is its own rule (idle:live_sit, priority 145) and logs
+# one [live_idle] line per sit.
+Playerbot.World.LiveIdle.NpcGesturePct = 12
+
+# Group Finder bot groups (Playerbot.Lfg.BotGroups.*): when a faction's list cannot be filled from the bots online (the world bots
+# round the players are held where they stand), log in offline pool bots of one dungeon's level range, a tank and a healer class
+# among them, at most one party a minute per faction, within BotGroups.MaxBots. The next listing pass groups and lists them.
+Playerbot.Lfg.BotGroups.LoginOffline = 0
 
 # Scourge Invasion (worldserver Classic.ScourgeInvasion / .scourge on): free level 55+ world bots in a zone under attack fight the
 # minions and cultists there and walk to the nearest necropolis camp. 0 keeps them out of it. Read at the first use (restart).
@@ -520,6 +634,16 @@ Playerbot.World.Gathering.TalkStyle = players
 # minutes and takes another quest (real players and their companions keep their place first, then world bots by id). Keeps a popular mob
 # camp from drawing a dozen bots. 0 = off.
 Playerbot.World.QuestSiteCap = 5
+
+# Guild orders: a player whispers a world bot of their own guild "order <item link or name> [x20]" and the bot gets the item for them:
+# from its bags, by gathering herbs or ore it has the skill for on its continent (it walks to the nearest good patch and works it), by
+# making it from what it carries when it knows the recipe, or by hunting the creatures that drop it (at most 2 levels above it, the
+# ones that drop it most often), then mails the count to the player. "order list" and "order cancel" too.
+# The bot keeps the ordered item (never sells or posts it), pays nothing it doesn't have, and gives up after an hour with nothing new or
+# three hours in all. One order per bot; a bot in a group or one that belongs to a player (companion, hired) refuses.
+# Enable 0 = off (default), 1 = on. MaxCount = most items one order may ask for.
+Playerbot.GuildOrders.Enable = 0
+Playerbot.GuildOrders.MaxCount = 100
 
 # For unattended test runs only, leave unset in a release: characters, comma-separated, that count as anchors although a bot plays them,
 # so the world fills up around them with nobody logged in. Log one in with `.playerbot login <name>` and move it with `.tele name <name>
@@ -837,6 +961,17 @@ Playerbot.Behavior.AcceptOwnerTrade = 1
 #   Playerbot.Gear.RaidIlvlCap   explicit item level ceiling; when set above 0 it overrides MaxTier. Default 0 (use MaxTier).
 Playerbot.Gear.MaxTier = 2
 Playerbot.Gear.RaidIlvlCap = 0
+#   Playerbot.Gear.MaxQuality    the best item quality any bot is given or buys: 2 = green, 3 = blue, 4 = epic. Covers world,
+#                                companion and hired bots, every gear mode (best, bis, t1-t3 fall back to the best piece under
+#                                the cap), the world bots' scrub of worn pieces and the auction house upgrade buys. Gear a
+#                                player gives a bot and loot it wins are not touched. Default 3 (green and blue, like levelling
+#                                players; Karrz 12-10).
+#   Playerbot.Gear.LivePool      1 = each slot is picked at random from what players on the live realm were seen wearing,
+#                                weighted by how often, so bots look like a crowd of levelling players and no two match. Rings,
+#                                necklace, trinkets and slots with no fitting piece use the usual pick. 0 = the usual pick only.
+#                                Default 1.
+Playerbot.Gear.MaxQuality = 3
+Playerbot.Gear.LivePool = 1
 #   Playerbot.Gear.RaidEnchants  every bot, world bots too, gets the permanent enchants a vanilla raider wore for its
 #                                role (chest, bracers, gloves, boots, cloak, weapon; Bot/Gear/RaidLoadout.cpp), on any worn piece
 #                                without one, when its gear is set up. Names the spell data lacks are skipped and logged
@@ -853,9 +988,13 @@ Playerbot.Gear.RaidEnchants = 1
 #                                default 1 (item level 76). Owned and raid bots keep Playerbot.Gear.MaxTier. A world bot wearing
 #                                a piece above this cap is re-geared down to it the next time the gear pass runs for it.
 #   Playerbot.World.Gear.EpicPercent  the share (0-100) of a world bot's gear slots that may hold an epic, decided per bot and
-#                                slot; the rest is blue (rare) or lower, like the players of the era. Default 15.
+#                                slot; the rest is blue (rare) or lower, like the players of the era. Built-in 15; set 0 here (MaxQuality 3 stops epics anyway).
 Playerbot.World.Gear.MaxTier = 1
-Playerbot.World.Gear.EpicPercent = 15
+Playerbot.World.Gear.EpicPercent = 0
+#   Playerbot.World.Gear.MatchedLooks  1 = a world bot's armour pieces come from one look (one item set, or one line of greens and
+#                                blues such as Bandit or Willow) wherever a piece of it is among the equally good picks for the
+#                                slot, so bots don't wear five colours at once. The gear is exactly as good either way. Built-in 1; set 0 here: bots wear mixed pieces like live players.
+Playerbot.World.Gear.MatchedLooks = 0
 #   Playerbot.Gear.Owned.Enable      companions (bots a player owns) below the level cap wear the best quest and dungeon gear for their
 #                                level: green and blue pieces up to Owned.IlvlBand item levels above the bot's level, ranked by role
 #                                stat weights (tank: armor / stamina / defense; healer: healing / intellect / spirit; melee: strength /
@@ -872,7 +1011,7 @@ Playerbot.Gear.Owned.IlvlBand = 12
 Playerbot.Gear.Owned.MatchOwner = 1
 Playerbot.Gear.Owned.OwnerSlack = 6
 #   Playerbot.OwnedGear.AllowedModes  the gear modes players may choose for the companions they own (whisper / group word "gear t3",
-#                                `.bot gear t3`): a comma separated list of match, best, bis, t1, t2, t3. Default (empty): all.
+#                                `.bot gear t3`): a comma separated list of match, best, bis, t1, t2, t3. Empty = all. Set "match" here: bots wear normal green and blue gear.
 #                                match  the default: best green / blue for the bot's level; at 60 up to the owner's own gear level.
 #                                bis    at 60: best in slot, the highest scoring raid piece for the role per slot up to Naxxramas item level.
 #                                best   at 60: the full Playerbot.Gear.MaxTier ceiling whatever the owner wears.
@@ -881,7 +1020,7 @@ Playerbot.Gear.Owned.OwnerSlack = 6
 #                                A mode not listed is refused ("this server does not allow gear mode t3"); match is always allowed.
 #                                The choice is kept per owner account (table playerbot_v2_owner_gear). World and battleground bots
 #                                ignore it. Example for a server that keeps raid tiers to be earned: AllowedModes = "match,best"
-Playerbot.OwnedGear.AllowedModes = ""
+Playerbot.OwnedGear.AllowedModes = "match"
 
 # Hired bots: the Hire/ part of the module (src/modules/PlayerbotV2/Hire/README.md). Built in by default; a build with
 # -DPLAYERBOT_V2_HIRE=0 leaves it out, these lines then do nothing and bots are always free.
@@ -912,7 +1051,7 @@ Playerbot.OwnedGear.AllowedModes = ""
 #   Playerbot.Hire.<Grade>.Gear       the gear a hired bot of that grade wears: match (normal gear for its level, up to your own),
 #                                best (raid gear up to Playerbot.Gear.MaxTier), bis (best in slot), t1 / t2 / t3 (that tier set).
 #                                The raid modes only work at the level cap; below it the bot wears match.
-#                                Defaults: Sellsword match, Veteran best, Legend bis.
+#                                Built-in: Sellsword match, Veteran best, Legend bis; set all three to match here (no near best-in-slot carries).
 #   Playerbot.Hire.<Grade>.HealthPct  a hired bot's health, in percent of what its class, level and gear give it (25 to 1000).
 #                                Default 100 (normal health) for every grade.
 #   Playerbot.Hire.<Broker>.Sells     the grades each kind of broker sells: Inn (the Sellsword Captains at the inns), Capital (the
@@ -932,14 +1071,67 @@ Playerbot.Hire.UpkeepPct = 25
 Playerbot.Hire.MaxPerAccount = 0
 Playerbot.Hire.Legend.MaxPerAccount = 0
 Playerbot.Hire.Sellsword.Gear = "match"
-Playerbot.Hire.Veteran.Gear = "best"
-Playerbot.Hire.Legend.Gear = "bis"
+Playerbot.Hire.Veteran.Gear = "match"
+Playerbot.Hire.Legend.Gear = "match"
 Playerbot.Hire.Sellsword.HealthPct = 100
 Playerbot.Hire.Veteran.HealthPct = 100
 Playerbot.Hire.Legend.HealthPct = 100
 Playerbot.Hire.Inn.Sells = "sellsword"
 Playerbot.Hire.Capital.Sells = "sellsword, veteran"
 Playerbot.Hire.BlackMarket.Sells = "legend"
+
+# ForeverBot Creator (Created by Tempritscher / OxideGer; src/modules/PlayerbotV2/Creator/README.md): players make their own
+# permanent companions with a name, surname, race, class, role, spec and look of their choosing (`.bot create`), check a name
+# (`.bot namecheck`), and rename, re-surname and restyle their own offline companions (`.bot rename`, `.bot surname`,
+# `.bot appearance`, `.bot randomize`). A created companion is an ordinary `.bot add` companion afterwards (`.bot call`,
+# `.bot dismiss`, `.bot delete` ...). Every rule of the realm still holds: legal race/class pairs of the player's faction only, the
+# companion comes at the owner's level through the normal companion setup, the group and instance caps, and with hired bots
+# (Playerbot.Hire.Mode) the Creator refuses to create (companions are hired there). Needs migration 0075.
+#   Playerbot.Creator.Enable                  1 = on. Default 0: the Creator is off until the realm's admin turns it on.
+#   Playerbot.Creator.Player.Create / .Surname / .Rename / .Customize / .Randomize
+#                                             each player feature on its own (1 = allowed, the default). Surnames also need the
+#                                             core's Classic.CharacterSurnames.
+#   Playerbot.Creator.MaxOwnedBots            the most permanent companions one account may own for `.bot create` to make
+#                                             another (0 = no Creator limit; `.bot add` keeps its own rules). 0-200, default 10.
+#   Playerbot.Creator.CreateCooldownSeconds   seconds between two creations of one account. 0-604800, default 10.
+#   Playerbot.Creator.RenameCooldownSeconds   seconds between two renames (and between two surname changes). 0-2592000, default 86400.
+#   Playerbot.Creator.CustomizeCooldownSeconds  seconds between two look changes. 0-604800, default 60.
+#                                             Cooldowns are per account and kept across reconnects and restarts.
+#   Playerbot.Creator.MaxRequestsPerMinute    Creator requests per account per minute, commands and add-on together. 1-600, default 30.
+#   Playerbot.Creator.CreateCost / RenameCost / SurnameCost / CustomizationCost / RandomizeCost
+#                                             price in copper, taken by the server when the request is accepted and paid back when
+#                                             the database write fails while the payer is online. 0 = free (default).
+#   Playerbot.Creator.AllowHiredCustomization 1 = hired companions may be renamed and restyled too. Default 0.
+#   Playerbot.Creator.AllowCreateInInstances  1 = `.bot create` works inside dungeons, raids and battlegrounds. Default 0.
+#   Playerbot.Creator.AllowRenameInInstances  1 = renames and look changes work while the player is inside one. Default 0.
+#   Playerbot.Creator.GM.OverrideLimits       1 = GM accounts (security 2+) skip the companion limit, the cooldowns and the request
+#                                             limit (audited). Never the name, appearance or ownership checks. Default 0.
+#   Playerbot.Creator.AuditLog                1 = what the Creator does is written to playerbot_v2_creator_audit (default).
+#   Playerbot.Creator.AuditRetentionDays      audit rows older than this are deleted at start-up. 0 = keep all. 0-3650, default 180.
+#   Playerbot.Creator.Addon.Enable            1 = the ForeverBots add-on's Creator messages are answered (default).
+Playerbot.Creator.Enable = 0
+Playerbot.Creator.Player.Create = 1
+Playerbot.Creator.Player.Surname = 1
+Playerbot.Creator.Player.Rename = 1
+Playerbot.Creator.Player.Customize = 1
+Playerbot.Creator.Player.Randomize = 1
+Playerbot.Creator.MaxOwnedBots = 10
+Playerbot.Creator.CreateCooldownSeconds = 10
+Playerbot.Creator.RenameCooldownSeconds = 86400
+Playerbot.Creator.CustomizeCooldownSeconds = 60
+Playerbot.Creator.MaxRequestsPerMinute = 30
+Playerbot.Creator.CreateCost = 0
+Playerbot.Creator.RenameCost = 0
+Playerbot.Creator.SurnameCost = 0
+Playerbot.Creator.CustomizationCost = 0
+Playerbot.Creator.RandomizeCost = 0
+Playerbot.Creator.AllowHiredCustomization = 0
+Playerbot.Creator.AllowCreateInInstances = 0
+Playerbot.Creator.AllowRenameInInstances = 0
+Playerbot.Creator.GM.OverrideLimits = 0
+Playerbot.Creator.AuditLog = 1
+Playerbot.Creator.AuditRetentionDays = 180
+Playerbot.Creator.Addon.Enable = 1
 #   Scenario.DummyEntry   the creature the damage_parity scenarios hit (`.playerbot scenario run damage_parity_<class>`, finisher_sweep_<class>,
 #                         talent_audit_<class>): a creature_template entry that can be attacked and does nothing; the runner makes it level 63,
 #                         3731 armor, 2 billion health. 0 (default): the first "Training Dummy" / "Target Dummy" template without a script.
@@ -1141,7 +1333,8 @@ Playerbot.Localization.NameLocale = "default"
 #                     35% for casters / hunters / rogues, 25% for melee; the mob not nearly dead) uses its escape tools
 #                     (Disengage, Frost Nova + Blink, Fade / Psychic Scream, Death Coil, Vanish / Sprint, Intimidating
 #                     Shout, Barkskin) and runs from the attackers toward a town NPC, quest hub or away from them, then
-#                     rests once they lose it. Off: a bot fights to the death.
+#                     rests once they lose it. A mob that takes no damage of any school (a ward, a bubble) makes it run at
+#                     once, whatever its health. Off: a bot fights to the death (it still never opens on such a mob).
 Playerbot.Behavior.SoloFlee = 1
 #   DruidHealForm     a Restoration druid in a shapeshift form (Cat / Bear / Dire Bear / Moonkin / Travel / Aquatic)
 #                     cancels it in combat or when a party member needs a heal, so the next tick's heal lands instead
@@ -1315,6 +1508,15 @@ PlayerbotV2.Economy.BuyEnabled = 1
 #                 (AuctionHouseBot.* in worldserver.conf) is the single AH actor.
 #   1           = also run the per-bot AH rules; BuyEnabled above still governs the buy side.
 PlayerbotV2.Economy.BotAuctions = 0
+
+# PlayerbotV2.Economy.BuyUpgrades
+#   1 (default) = a world bot standing at an auctioneer buys a gear piece it can wear now
+#                 when the piece is clearly better than what it wears, paying only gold it
+#                 can spare (its repair reserve stays) and never a silly price. The piece
+#                 comes by mail; the bot takes it at a mailbox and puts it on. Works with
+#                 BotAuctions = 0: it buys what the core AuctionHouseBot and players post.
+#   0           = bots never buy gear on the auction house.
+PlayerbotV2.Economy.BuyUpgrades = 1
 
 # PlayerbotV2.Classic.ClassSupplies
 #   Classic 1.60: bots get their class tools and reagents for free, topped up

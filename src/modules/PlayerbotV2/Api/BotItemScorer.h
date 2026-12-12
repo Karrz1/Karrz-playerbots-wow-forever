@@ -43,6 +43,11 @@ int32 ScoreItemForBot(ItemTemplate const* tpl, Player* bot);
 int32 ScoreItemForClass(ItemTemplate const* tpl,
                         uint8 cls, uint16 spec, uint8 level);
 
+// Whether a bot of class cls may take the item: its AllowableClass (0 / -1 = anyone), narrowed to the class of its item set when one
+// piece of that set is locked to a single class. The client data (ItemSparse 12.x) locks only the ring of each Naxxramas tier 3 set
+// (Frostfire Ring 128, the other eight Frostfire pieces 32767), so AllowableClass alone gave a warlock the Frostfire Robe (Karrz, 12-07).
+bool ClassMayWear(ItemTemplate const* tpl, uint8 cls);
+
 // Effective (level-scaled) item level a wearer of `level` would actually have
 // equipped, computed WITHOUT a live Item via BonusData::Initialize(tpl) +
 // the static Item::GetItemLevel overload. TC 12.0 scales many items at

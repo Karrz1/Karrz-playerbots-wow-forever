@@ -16,6 +16,7 @@
 // sickness and the corpse run entirely.
 
 #include "StateBase.h"
+#include <algorithm>
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotTextMgr.h"
@@ -218,8 +219,17 @@ void DispatchDead(BotAI& ai,
     constexpr uint32 kEncounterWaitMs = 900000u;
     const bool encounter_wait = snapshot.is_in_raid() && snapshot.is_encounter_in_progress() && !wipe && !release_ordered &&
                                 !owner_released && !snapshot.is_ghost();
-    const uint32 release_cap = encounter_wait ? kEncounterWaitMs
+    uint32 release_cap = encounter_wait ? kEncounterWaitMs
         : raid_wait ? raid_wait_ms : (group_can_rez ? kGroupRezWaitMs : kPreReleaseStallMs);
+    // The rez wait after a boss fight counts from the fight's end, not from the death: a raider held through the fight did not
+    // release the moment the boss died while a living healer could still rez it (MC Lucifron 2026-12-10: a warlock dead 34 s into
+    // the fight released 1 s after the kill, with both healers alive and drinking, and came back outside on map 0).
+    if (encounter_wait)
+        ai.set_encounter_held(true);
+    else if (ai.encounter_held() && ai.encounter_end_dead_ms() == 0)
+        ai.set_encounter_end_dead_ms(dead_for ? dead_for : 1u);
+    if (!encounter_wait && group_can_rez && !wipe && !release_ordered && !owner_released && ai.encounter_end_dead_ms() != 0)
+        release_cap = std::max(release_cap, ai.encounter_end_dead_ms() + kGroupRezWaitMs);
     // Wipe chatter: once 80% of the raid on this map is dead, one corpse in
     // four says so, at most once per 600 s across the fleet (the owner: 1 in 4,
     // 600 s). Party chat, the same helper as the rez thanks above.

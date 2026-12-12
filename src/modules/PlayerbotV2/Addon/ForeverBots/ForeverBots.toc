@@ -1,14 +1,27 @@
 ## Interface: 16001
-## Title: WoW Forever Bots
-## Notes: One-click PlayerbotV2 companions: add a bot of any class and role, call, dismiss and command your bots.
-## Author: Karrz
-## Version: 0.6.25
+## Title: WoW Forever Bots |cffffd100Remastered|r
+## Notes: One-click PlayerbotV2 companions: add a bot of any class and role, call, dismiss and command your bots. Remastered by Oxide (Tempritscher): themes, 11 languages, Discord link.
+## Author: Karrz (original), Oxide (Tempritscher) (Remastered edition)
+## Version: 1.0.1 Remastered
 ## IconTexture: Interface\AddOns\ForeverBots\Textures\mono_fb64.tga
+## OptionalDeps: ForeverBotsLang
 ## SavedVariables: ForeverBotsDB
 
-Locale_ruRU.lua
+Locales\Core.lua
+Locales\ruRU.lua
+Locales\deDE.lua
+Locales\frFR.lua
+Locales\esES.lua
+Locales\esMX.lua
+Locales\itIT.lua
+Locales\ptBR.lua
+Locales\koKR.lua
+Locales\zhCN.lua
+Locales\zhTW.lua
+Locales\Select.lua
 ForeverBots_Hire.lua
 ForeverBots.lua
+ForeverBots_Theme.lua
 ForeverBots_Net.lua
 ForeverBots_Windows.lua
 ForeverBots_Gear.lua
@@ -18,3 +31,5 @@ ForeverBots_Finder.lua
 ForeverBots_Place.lua
 ForeverBots_Trade.lua
 ForeverBots_MicroMenu.lua
+ForeverBots_Self.lua
+ForeverBots_Panels.lua

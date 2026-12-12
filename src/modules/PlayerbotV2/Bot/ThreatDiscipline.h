@@ -71,6 +71,7 @@ enum class RaidLogKind : uint8
     SwipeSkip = 68,                            // [raid_tank] a bear with a pack on it did not Swipe (Apl_Classic_Druid)
     PackKeepOut = 69,                          // [raid_tank] a resting mob in a keep-out circle is no pack mob (PveGroupCoordinator, keyed by the mob)
     DpsBear = 70,                              // [raid_tank] a druid off the tank roster without Cat Form plays DPS in Bear Form (State_InCombat)
+    PackReachLeave = 71,                       // [group_fight] a melee bot leaves a mob that stands in an idle pack's reach (State_InCombat)
 };
 
 inline uint64 RaidLogKey(BotSnapshotView const& s, RaidLogKind k)

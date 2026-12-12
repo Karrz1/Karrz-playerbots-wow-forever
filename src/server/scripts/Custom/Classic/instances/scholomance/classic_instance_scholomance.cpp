@@ -408,7 +408,14 @@ public:
             if (GetData(TYPE_GANDLING) == SPECIAL)
             {
                 if (TempSummon* gandling = instance->SummonCreature(NPC_GANDLING, Position(180.771f, -5.4286f, 75.5702f, 1.29154f)))
+                {
                     gandling->SetTempSummonType(TEMPSUMMON_DEAD_DESPAWN);
+                    // A summon is deleted, not kept, when its grid unloads (no player near it for GridCleanUpDelay, e.g. the group
+                    // ran out to repair or released after a wipe), and the encounter is IN_PROGRESS by then, so he never came back
+                    // (players' reports 12-08/12-09). As an active object his grid stays loaded while the instance does; when the
+                    // instance itself unloads, AfterDataLoad sets IN_PROGRESS back to NOT_STARTED and he is summoned again.
+                    gandling->setActive(true);
+                }
                 SetData(TYPE_GANDLING, IN_PROGRESS);
             }
         }

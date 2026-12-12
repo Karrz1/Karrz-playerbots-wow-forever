@@ -11,6 +11,10 @@
 #include "Bot/BotTypes.h"
 #include "Threading/TickScheduler.h"
 #include "Diagnostics/PerfCounters.h"
+#include "Creator/BotCreatorService.h"
+#include "Creator/CreatorProfessions.h"
+#include "Bot/ClassTables.h"   // IsVanillaRealm: which professions the Creator offers
+#include "Fleet/BotCharacterFactory.h"
 #include "Fleet/OwnerRegistry.h"
 #include "Fleet/BotIdentityRegistry.h"
 #include "Fleet/BotPopulationManager.h"
@@ -29,6 +33,7 @@
 #include "Chat.h"
 #include "ChatPackets.h"
 #include "DatabaseEnv.h"
+#include "DB2Stores.h"
 #include "GameTime.h"
 #include "Item.h"
 #include "MotionMaster.h"
@@ -46,14 +51,18 @@
 #include "TradeData.h"
 #include "TradePackets.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1619,6 +1628,280 @@ void HandleBotTrade(WorldSession* session, uint32 seq, bool commit, std::vector<
     SendFields(session, seq, "BOT_TRADE_RESP", {"submitted"});
 }
 
+// ----------------------------------------------------------------------------
+// ForeverBot Creator (Creator/README.md, Creator/docs/ADDON_PROTOCOL.md; by Tempritscher / OxideGer).
+// Every request goes to Creator::BotCreatorService, the same service as the `.bot create` family of commands, so the add-on
+// shares their checks, cooldowns, request limit and costs. The caller is the session the frame arrived on; nothing in the
+// payload names an account. Mutations carry a request id: the same id again within two minutes is not carried out twice.
+//
+//   CREATOR_CAPS_REQ
+//     -> CREATOR_CAPS_RESP|<on 0/1>|<backend>|<capability bits hex>|<player switches: create,surname,rename,customize,randomize as 0/1
+//        joined by ','>|<owned>|<max owned, 0 = none>|<costs: create,rename,surname,customize,randomize>|<create cooldown s>|<surnames 0/1>
+//   CREATOR_OPTIONS_REQ[|<race>|<gender>|<class>]
+//     -> CREATOR_OPTIONS_RESP|<race:class.class...;...>|<class:t.h.d roles;...>|<appearance: name:choices;...>|<display id>
+//        |<choosable primary professions: skill.skill...>|<secondary professions every bot gets: skill.skill...>
+//   CREATOR_PREVIEW_REQ|<race>|<gender>|<class>|<look n,n,...>  -> CREATOR_PREVIEW_RESP|<display id>|<exact display id>
+//        (appearance and the character model's display id only with race/gender/class)
+//   CREATOR_NAMECHECK_REQ|<name>
+//     -> CREATOR_NAMECHECK_RESP|<code>|<message>
+//   CREATOR_CREATE_REQ|<req id>|<name>|<surname>|<race>|<class>|<role 0 tank 1 healer 2 dps>|<gender 0/1>|<spec>|<n,n,... or ''>
+//                     [|<primary professions: skill.skill, '' = automatic>]   (optional; older add-ons leave it out)
+//     -> CREATOR_CREATE_RESP|<req id>|<code>|<state>|<guid low>|<cost>|<message>
+//   CREATOR_RENAME_REQ|<req id>|<companion>|<new name>             -> CREATOR_RENAME_RESP|<req id>|<code>|<state>|<message>
+//   CREATOR_SURNAME_REQ|<req id>|<companion>|<surname, '' clears>   -> CREATOR_SURNAME_RESP|<req id>|<code>|<state>|<message>
+//   CREATOR_LOOK_REQ|<req id>|<companion>|<random | n,n,...>        -> CREATOR_LOOK_RESP|<req id>|<code>|<state>|<message>
+// The final word on a creation (stored, logged in, failed) arrives as a system message, like the `.bot create` command's.
+// ----------------------------------------------------------------------------
+V2::Creator::ReplayGuard g_creatorReplay;   // world thread only
+
+bool CreatorAddonOn(WorldSession* sess, uint32 seq, std::string const& respType, bool withRequestId, std::string const& requestId)
+{
+    namespace C = V2::Creator;
+    C::Config const& cfg = C::Service().Cfg();
+    if (cfg.enable && cfg.addonEnable)
+        return true;
+    std::vector<std::string> f;
+    if (withRequestId)
+        f.push_back(Escape(requestId));
+    f.push_back(C::ErrorCode(C::Error::FeatureDisabled));
+    f.push_back("rejected");
+    f.push_back(Escape(C::ErrorText(C::Error::FeatureDisabled)));
+    SendFields(sess, seq, respType, f);
+    return false;
+}
+
+void HandleCreatorCaps(uint32 seq, WorldSession* sess)
+{
+    namespace C = V2::Creator;
+    C::BotCreatorService& svc = C::Service();
+    C::Config const& cfg = svc.Cfg();
+    bool const on = cfg.enable && cfg.addonEnable && svc.Backend().Ready();
+    uint32 const account = sess->GetAccountId();
+    std::string const switches = Trinity::StringFormat("{},{},{},{},{}", cfg.playerCreate ? 1 : 0, cfg.playerSurname ? 1 : 0,
+        cfg.playerRename ? 1 : 0, cfg.playerCustomize ? 1 : 0, cfg.playerRandomize ? 1 : 0);
+    std::string const costs = Trinity::StringFormat("{},{},{},{},{}", cfg.createCost, cfg.renameCost, cfg.surnameCost, cfg.customizeCost,
+        cfg.randomizeCost);
+    SendFields(sess, seq, "CREATOR_CAPS_RESP", {
+        on ? "1" : "0",
+        svc.Backend().Name(),
+        Trinity::StringFormat("{:x}", svc.Backend().Capabilities()),
+        switches,
+        std::to_string(on ? svc.OwnedCount(account) : 0),
+        std::to_string(cfg.maxOwnedBots),
+        costs,
+        std::to_string(svc.CooldownLeft(account, C::Operation::Create)),
+        CharacterCache::AreSurnamesEnabled() ? "1" : "0",
+    });
+}
+
+void HandleCreatorOptions(uint32 seq, WorldSession* sess, std::vector<std::string> const& fields)
+{
+    namespace C = V2::Creator;
+    if (!CreatorAddonOn(sess, seq, "CREATOR_OPTIONS_RESP", false, {}))
+        return;
+    C::BotCreatorService& svc = C::Service();
+    Player* me = sess->GetPlayer();
+    std::string races, roles;
+    std::set<uint8> classes;
+    // Every race, so the window can show the other faction's too: those end in "!" (not creatable for this character;
+    // the add-on grays them out, the service refuses them anyway). Older add-ons read only the digits and ignore the mark.
+    auto const mine = svc.CreatableRaces(me);
+    for (uint8 race : svc.CreatableRaces(nullptr))
+    {
+        bool const own = std::ranges::find(mine, race) != mine.end();
+        std::string list;
+        for (uint8 cls : svc.CreatableClasses(race))
+        {
+            list += Trinity::StringFormat("{}{}", list.empty() ? "" : ".", cls);
+            if (own)
+                classes.insert(cls);
+        }
+        races += Trinity::StringFormat("{}{}:{}{}", races.empty() ? "" : ";", race, list, own ? "" : "!");
+    }
+    for (uint8 cls : classes)
+    {
+        std::string r;
+        for (uint8 role = 0; role <= uint8(Role::Dps); ++role)
+            if (C::BotCreatorService::RoleFitsClass(cls, role))
+                r += Trinity::StringFormat("{}{}", r.empty() ? "" : ".", role == uint8(Role::Tank) ? "t" : role == uint8(Role::Healer) ? "h" : "d");
+        roles += Trinity::StringFormat("{}{}:{}", roles.empty() ? "" : ";", cls, r);
+    }
+    std::string looks, display;
+    if (fields.size() >= 3)
+    {
+        uint8 const race = uint8(std::strtoul(fields[0].c_str(), nullptr, 10));
+        uint8 const gender = uint8(std::strtoul(fields[1].c_str(), nullptr, 10));
+        uint8 const cls = uint8(std::strtoul(fields[2].c_str(), nullptr, 10));
+        auto const creatable = svc.CreatableClasses(race);
+        // Only a pair the realm allows is described (the add-on never learns options for a combination it cannot create).
+        if ((gender == GENDER_MALE || gender == GENDER_FEMALE) && std::ranges::find(creatable, cls) != creatable.end())
+        {
+            for (auto const& o : V2::BotCharacterFactory::AppearanceOptions(race, gender, cls, sess->GetSessionDbcLocale()))
+            {
+                std::string name = o.name;
+                std::ranges::replace(name, ';', ',');
+                std::ranges::replace(name, ':', ' ');
+                looks += Trinity::StringFormat("{}{}:{}", looks.empty() ? "" : ";", name, o.choices);
+            }
+            // For the add-on's 3D preview: a finished, textured model of this race and gender.
+            if (uint32 const id = V2::BotCharacterFactory::PreviewDisplay(race, gender, cls, {}))
+                display = std::to_string(id);
+        }
+    }
+    // The professions a new companion may start with: the choosable primaries of this realm and the secondaries every
+    // bot gets from the setup pipeline (shown as a note). Skill line ids joined by '.'; older add-ons ignore both fields.
+    bool const classic = ::Playerbot::IsVanillaRealm();
+    std::string primaries, secondaries;
+    for (uint16 skill : C::ChoosableProfessions(classic))
+        primaries += Trinity::StringFormat("{}{}", primaries.empty() ? "" : ".", skill);
+    secondaries = classic ? "185.356.129" : "185.356";   // Cooking, Fishing, First Aid (only Classic still has it)
+    SendFields(sess, seq, "CREATOR_OPTIONS_RESP", { races, roles, Escape(looks), display, primaries, secondaries });
+}
+
+// CREATOR_PREVIEW_REQ|<race>|<gender>|<class>|<look n,n,... (0 = random)> -> CREATOR_PREVIEW_RESP|<display id>|<exact id>
+// The first id is the closest textured NPC display; the second the exact look made for this client (hotfix rows sent just
+// before, see BotCharacterFactory::ExactPreviewDisplay). Empty when there is none.
+// The 3D preview after a look change: the textured model of this body that shows most of the chosen values
+// (BotCharacterFactory::PreviewDisplay). Like CREATOR_OPTIONS, only a pair the realm lets this player create is answered.
+void HandleCreatorPreview(uint32 seq, WorldSession* sess, std::vector<std::string> const& fields)
+{
+    namespace C = V2::Creator;
+    if (!CreatorAddonOn(sess, seq, "CREATOR_PREVIEW_RESP", false, {}))
+        return;
+    std::string display, exact;     // closest NPC display; the exact look made for this client
+    if (fields.size() >= 3)
+    {
+        uint8 const race = uint8(std::strtoul(fields[0].c_str(), nullptr, 10));
+        uint8 const gender = uint8(std::strtoul(fields[1].c_str(), nullptr, 10));
+        uint8 const cls = uint8(std::strtoul(fields[2].c_str(), nullptr, 10));
+        auto const creatable = C::Service().CreatableClasses(race);
+        auto const races = C::Service().CreatableRaces(sess->GetPlayer());
+        bool const raceOk = std::ranges::find(races, race) != races.end();
+        if (raceOk && (gender == GENDER_MALE || gender == GENDER_FEMALE) && std::ranges::find(creatable, cls) != creatable.end())
+        {
+            std::vector<uint32> wanted;
+            if (fields.size() >= 4)
+            {
+                std::string_view rest = fields[3];
+                while (!rest.empty() && wanted.size() < 32)
+                {
+                    size_t const comma = rest.find(',');
+                    std::string const part(rest.substr(0, comma));
+                    wanted.push_back(uint32(std::strtoul(part.c_str(), nullptr, 10)));
+                    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+                }
+            }
+            if (uint32 const id = V2::BotCharacterFactory::PreviewDisplay(race, gender, cls, wanted))
+                display = std::to_string(id);
+            if (uint32 const id = V2::BotCharacterFactory::ExactPreviewDisplay(sess, race, gender, cls, wanted))
+                exact = std::to_string(id);
+        }
+    }
+    SendFields(sess, seq, "CREATOR_PREVIEW_RESP", { display, exact });
+}
+
+void HandleCreatorNameCheck(uint32 seq, WorldSession* sess, std::vector<std::string> const& fields)
+{
+    namespace C = V2::Creator;
+    if (!CreatorAddonOn(sess, seq, "CREATOR_NAMECHECK_RESP", false, {}))
+        return;
+    C::Result const r = C::Service().NameCheck(sess, fields.empty() ? std::string() : fields[0], "addon");
+    SendFields(sess, seq, "CREATOR_NAMECHECK_RESP", { C::ErrorCode(r.error), Escape(r.message) });
+}
+
+// A mutation's request id, checked and remembered. False: answered already (bad or repeated id).
+bool CreatorRequestFresh(uint32 seq, WorldSession* sess, std::string const& respType, std::vector<std::string> const& fields, size_t needFields)
+{
+    namespace C = V2::Creator;
+    std::string const id = fields.empty() ? std::string() : fields[0];
+    C::Error e = C::Error::None;
+    if (!C::RequestIdOk(id) || fields.size() < needFields || fields.size() > needFields + 2)
+        e = C::Error::BadArguments;
+    else if (g_creatorReplay.SeenBefore(sess->GetAccountId(), id, uint64(GameTime::GetGameTime())))
+        e = C::Error::DuplicateRequest;
+    if (e == C::Error::None)
+        return true;
+    std::vector<std::string> f = { Escape(C::RequestIdOk(id) ? id : std::string()), C::ErrorCode(e), "rejected" };
+    if (respType == "CREATOR_CREATE_RESP")
+    {
+        f.push_back("0");
+        f.push_back("0");
+    }
+    f.push_back(Escape(C::ErrorText(e)));
+    SendFields(sess, seq, respType, f);
+    return false;
+}
+
+void HandleCreatorCreate(uint32 seq, WorldSession* sess, std::vector<std::string> const& fields)
+{
+    namespace C = V2::Creator;
+    std::string const id = fields.empty() ? std::string() : fields[0];
+    if (!CreatorAddonOn(sess, seq, "CREATOR_CREATE_RESP", true, C::RequestIdOk(id) ? id : std::string()))
+        return;
+    if (!CreatorRequestFresh(seq, sess, "CREATOR_CREATE_RESP", fields, 9))
+        return;
+    C::CreateRequest req;
+    req.requestId = id;
+    req.via = "addon";
+    req.name = fields[1];
+    if (!fields[2].empty())
+        req.surname = fields[2];
+    req.race = uint8(std::strtoul(fields[3].c_str(), nullptr, 10));
+    req.cls = uint8(std::strtoul(fields[4].c_str(), nullptr, 10));
+    req.role = fields[5].size() == 1 && fields[5][0] >= '0' && fields[5][0] <= '2' ? uint8(fields[5][0] - '0') : 0xFF;
+    req.gender = fields[6] == "0" ? uint8(GENDER_MALE) : fields[6] == "1" ? uint8(GENDER_FEMALE) : 0xFF;
+    if (!fields[7].empty())
+        req.spec = fields[7];
+    C::Result r;
+    if (!fields[8].empty() && !C::ParseLook(fields[8], req.look))
+    {
+        r.error = C::Error::InvalidAppearance;
+        r.message = C::ErrorText(r.error);
+    }
+    else if (fields.size() > 9 && !C::ParseProfessionList(fields[9], req.professions))
+    {
+        r.error = C::Error::InvalidProfession;
+        r.message = C::ErrorText(r.error);
+    }
+    else
+        r = C::Service().Create(sess, req);
+    SendFields(sess, seq, "CREATOR_CREATE_RESP", { Escape(id), C::ErrorCode(r.error), r.state, std::to_string(r.guid.GetCounter()),
+                                                   std::to_string(r.cost), Escape(r.message) });
+}
+
+// CREATOR_RENAME_REQ / CREATOR_SURNAME_REQ / CREATOR_LOOK_REQ: one companion, one value.
+void HandleCreatorChange(uint32 seq, WorldSession* sess, std::string const& mtype, std::vector<std::string> const& fields)
+{
+    namespace C = V2::Creator;
+    std::string const resp = mtype.substr(0, mtype.size() - 3) + "RESP";   // ..._REQ -> ..._RESP
+    std::string const id = fields.empty() ? std::string() : fields[0];
+    if (!CreatorAddonOn(sess, seq, resp, true, C::RequestIdOk(id) ? id : std::string()))
+        return;
+    if (!CreatorRequestFresh(seq, sess, resp, fields, 3))
+        return;
+    std::string const& bot = fields[1];
+    std::string const& value = fields[2];
+    C::Result r;
+    if (mtype == "CREATOR_RENAME_REQ")
+        r = C::Service().Rename(sess, bot, value, "addon");
+    else if (mtype == "CREATOR_SURNAME_REQ")
+        r = C::Service().SetSurname(sess, bot, value.empty() ? std::optional<std::string>() : std::optional<std::string>(value), "addon");
+    else if (value == "random")
+        r = C::Service().Randomize(sess, bot, "addon");
+    else
+    {
+        std::vector<uint32> numbers;
+        if (!C::ParseLook(value, numbers) || std::ranges::all_of(numbers, [](uint32 v) { return v == 0; }))
+        {
+            r.error = C::Error::InvalidAppearance;
+            r.message = C::ErrorText(r.error);
+        }
+        else
+            r = C::Service().Customize(sess, bot, numbers, "addon");
+    }
+    SendFields(sess, seq, resp, { Escape(id), C::ErrorCode(r.error), r.state, Escape(r.message) });
+}
+
 void DispatchAssembled(WorldSession* sess, uint32 seq,
                        std::string const& mtype, std::string const& body)
 {
@@ -1627,6 +1910,18 @@ void DispatchAssembled(WorldSession* sess, uint32 seq,
     auto fields = SplitPipes(body);
     if (mtype == "BOT_TRADE_VIEW" || mtype == "BOT_TRADE_ACCEPT")
         HandleBotTrade(sess, seq, mtype == "BOT_TRADE_ACCEPT", fields);
+    else if (mtype == "CREATOR_CAPS_REQ")
+        HandleCreatorCaps(seq, sess);
+    else if (mtype == "CREATOR_OPTIONS_REQ")
+        HandleCreatorOptions(seq, sess, fields);
+    else if (mtype == "CREATOR_PREVIEW_REQ")
+        HandleCreatorPreview(seq, sess, fields);
+    else if (mtype == "CREATOR_NAMECHECK_REQ")
+        HandleCreatorNameCheck(seq, sess, fields);
+    else if (mtype == "CREATOR_CREATE_REQ")
+        HandleCreatorCreate(seq, sess, fields);
+    else if (mtype == "CREATOR_RENAME_REQ" || mtype == "CREATOR_SURNAME_REQ" || mtype == "CREATOR_LOOK_REQ")
+        HandleCreatorChange(seq, sess, mtype, fields);
     else if (mtype == "ROSTER_REQ")
     {
         const uint32 flags = fields.empty() ? 15u
@@ -1783,7 +2078,14 @@ bool OnAddonWhisper(Player* sender, Player* /*receiver*/,
             && mtype != "BOT_TRADE_VIEW"
             && mtype != "BOT_TRADE_ACCEPT"
             && mtype != "HIRE_REQ"
-            && mtype != "ASSIGN_REQ")
+            && mtype != "ASSIGN_REQ"
+            // ForeverBot Creator: a player with no companion yet must be able to see the options and make the first one. The
+            // rename / surname / look requests stay behind the gate (they need a companion of the caller's own anyway).
+            && mtype != "CREATOR_CAPS_REQ"
+            && mtype != "CREATOR_OPTIONS_REQ"
+            && mtype != "CREATOR_PREVIEW_REQ"
+            && mtype != "CREATOR_NAMECHECK_REQ"
+            && mtype != "CREATOR_CREATE_REQ")
             return false;
     }
 

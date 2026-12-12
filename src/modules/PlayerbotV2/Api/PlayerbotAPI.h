@@ -60,6 +60,15 @@ bool IsItemRenderableInSlot(uint32 itemId, uint8 slot);
 // destructively.
 bool IsItemRenderableInSlot(Item const* item, Player const* owner, uint8 slot);
 
+// Fishing (idle:fishing). The Fishing cast is the spell that throws the bobber (its target is TARGET_DEST_CASTER_FISHING).
+bool IsFishingCast(uint32 spell_id);
+// The Fishing cast `p` knows, 0 when none.
+uint32 KnownFishingCast(Player const* p);
+// A facing from where `p` stands toward water the cast `spell_id` can land in: every point the server may pick for the bobber in that
+// direction (Spell.cpp TARGET_DEST_CASTER_FISHING: the cast's range, 17.5 degrees either side) has liquid at least 0.75 deep, and the
+// bot stands on dry land. World thread (map reads). False when there is no such water.
+bool FishingWaterAngle(Player const* p, uint32 spell_id, float& angle);
+
 using Ms = std::chrono::milliseconds;
 
 // All commands return Result. Snapshot-time methods return data directly.
@@ -217,7 +226,11 @@ public:
     // landing, with the fall damage a player would take applied on arrival. Refused unless the landing is 4..40 y below within 40 y.
     // follow_drop=true: (x,y,z) is the owner. When he stands lower (or across a gap) and the walking route to him is missing or a long detour,
     // the bot walks to the nearest ledge and drops or leaps to his floor ([follow_drop] logs); otherwise this is the ordinary pathed move.
-    Result move_to(float x, float y, float z, bool run = true, bool direct = false, bool drop = false, bool follow_drop = false);
+    // max_walk > 0: the move is a short step that is only worth taking if the walk is short; a path longer than max_walk yards is refused
+    // ([move_detour], Result::Locked). Shadowfang Keep (bug 652, sfk652 r8): a hunter's step back from a worg was 4 y as the crow flies
+    // and the walk there went round through the next room.
+    Result move_to(float x, float y, float z, bool run = true, bool direct = false, bool drop = false, bool follow_drop = false,
+                   float max_walk = 0.f);
     // After a follow_drop move_to: the bot is walking to a ledge, or in the air after leaving one (the follow is committed), as against
     // the ordinary pathed move it fell back to.
     bool follow_drop_acted() const;
@@ -247,6 +260,12 @@ public:
     // pi/2 = right flank, pi = in front. Default 0 preserves the
     // legacy behind-leader follow.
     Result follow(ObjectGuid leader, float distance, float angle_radians = 0.0f);
+    // The follow angle whose point is out of the water for a leader on dry footing (API::follow; distance may be halved).
+    float DryFollowAngle(Unit const* leader, float& distance, float angle_radians) const;
+    // Walk to an owner-formation slot while its owner stands: the point at distance/angle from the owner's position and facing
+    // (0 = ahead of him), at his height, moved to a dry one by DryFollowAngle when it is in the water. The slot taken is returned in
+    // angle_out/distance_out.
+    Result formation_slot_walk(ObjectGuid leader, float distance, float angle_radians, float& angle_out, float& distance_out);
     Result mount(uint32 mount_id);
     Result dismount();
 

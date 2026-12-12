@@ -89,7 +89,8 @@ struct PlaySoundIntent       { uint32 sound_kit; };  // distance sound to everyo
 // drop = a committed one-way drop off a ledge (a jump move to the landing, fall damage applied on arrival); see API::move_to.
 // follow_drop = a move toward the owner that leaves a ledge when the walking route to him is missing or a long detour (he dropped or jumped
 // down); see API::move_to. Otherwise it is the ordinary pathed move.
-struct MoveToIntent          { float x, y, z; bool run; bool direct = false; bool drop = false; bool follow_drop = false; };
+// max_walk > 0: refuse (Result::Locked) a path longer than this many yards (a short step that only goes the long way round; see API::move_to).
+struct MoveToIntent          { float x, y, z; bool run; bool direct = false; bool drop = false; bool follow_drop = false; float max_walk = 0.f; };
 struct TeleportToIntent      { uint32 map_id; float x, y, z, o; };
 // clear_generators=false (default) only halts the active spline (Player::
 // StopMoving). clear_generators=true pops EVERY MotionMaster generator back to
@@ -99,7 +100,9 @@ struct TeleportToIntent      { uint32 map_id; float x, y, z, o; };
 // driving the bot. Clearing the generator is the only way to drop a movement
 // target that survived a cross-map teleport (e.g. a move computed on the prior
 // map that resumes against meaningless coordinates on the new map).
-struct StopMovementIntent    { bool clear_generators = false; };
+// `site`: where in our code the stop was asked for ("State_Idle.cpp:5176", from stop_movement's caller), for the [move_churn] line;
+// nullptr for the player's own orders (BotCommandParser).
+struct StopMovementIntent    { bool clear_generators = false; char const* site_file = nullptr; uint32 site_line = 0; };
 struct JumpIntent            { float forward; };
 struct MountIntent           { uint32 mount_id; };  // 0 = best for context
 struct DismountIntent        {};
@@ -110,7 +113,9 @@ struct HearthIntent          {};
 // default spacing" behaviour. Formation rules in State_Idle compute
 // (slot, type) → (distance, angle) so multiple bots take distinct
 // flank positions. Used by every /follow, /come, /formation path.
-struct FollowIntent          { ObjectGuid leader; float distance; float angle_radians; };
+// slot_walk: not a follow but one walk to the point at (distance, angle) from where the leader stands now (an owner formation's slot
+// while he stands, State_InGroup), with the follow's dry-spot choice (API::formation_slot_walk).
+struct FollowIntent          { ObjectGuid leader; float distance; float angle_radians; bool slot_walk = false; };
 
 // ---- Items / loot ----
 struct UseItemIntent         { uint8 bag, slot; ObjectGuid target; };

@@ -2,6 +2,7 @@
 #include "BotSession.h"
 #include "../Fleet/BotIdentityRegistry.h"
 #include "../Services.h"
+#include "../Creator/BotCreatorService.h"
 
 #include "AccountMgr.h"
 #include "CharacterCache.h"
@@ -37,6 +38,11 @@ BotSessionMgr::LoginResult BotSessionMgr::LoginBot(ObjectGuid playerGuid)
     // Already in-world?
     if (ObjectAccessor::FindConnectedPlayer(playerGuid))
         return {false, "character already in-world"};
+
+    // A ForeverBot Creator write (name, surname, appearance, the new character row) is still on its way to the database:
+    // a login now would load the old row, and the logout save would write the old name back over the new one.
+    if (::Playerbot::V2::Creator::Service().IsMutationPending(playerGuid))
+        return {false, "a change to this character is still being saved"};
 
     // Already in our session table (login in flight)?
     {

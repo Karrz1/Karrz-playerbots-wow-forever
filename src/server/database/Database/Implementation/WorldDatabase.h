@@ -94,6 +94,8 @@ enum WorldDatabaseStatements : uint32
 
     WORLD_SEL_AUCTIONHOUSEBOT_MARKET_PRICES,    // SELECT ItemID, UnitPrice FROM auctionhousebot_market_price WHERE UnitPrice > 0
 
+    WORLD_SEL_MMAP_CLOSED_AREAS,                // SELECT map, min_x, max_x, min_y, max_y, min_z, max_z FROM mmap_closed_area
+
     MAX_WORLDDATABASE_STATEMENTS
 };
 

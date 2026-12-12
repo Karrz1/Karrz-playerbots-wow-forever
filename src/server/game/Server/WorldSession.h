@@ -1448,6 +1448,7 @@ class TC_GAME_API WorldSession
         void HandleSetFactionInactiveOpcode(WorldPackets::Character::SetFactionInactive& packet);
 
         void HandleUpdateAccountData(WorldPackets::ClientConfig::UserClientUpdateAccountData& packet);
+        bool TryHandleMisnumberedAccountData(WorldPacket const& packet);
         void HandleRequestAccountData(WorldPackets::ClientConfig::RequestAccountData& request);
         void HandleSetAdvancedCombatLogging(WorldPackets::ClientConfig::SetAdvancedCombatLogging& setAdvancedCombatLogging);
         void HandleSetActionButtonOpcode(WorldPackets::Spells::SetActionButton& packet);
@@ -2161,6 +2162,7 @@ class TC_GAME_API WorldSession
         std::atomic<bool> forceExit;
         bool _motdPending = false;          // MOTD due once the client's loading screen after the login is gone
         uint8 _pendingCampfireRestStandState = 0;   // a sit state whose camp rest waits for a seat move to land (0 = none)
+        uint32 _barberApplyMs = 0;          // game time (ms) of the last accepted barber shop apply; the client sends one per model
 
         std::unique_ptr<boost::circular_buffer<std::pair<int64, uint32>>> _timeSyncClockDeltaQueue; // first member: clockDelta. Second member: latency of the packet exchange that was used to compute that clockDelta.
         int64 _timeSyncClockDelta;

@@ -1,0 +1,118 @@
+ForeverBots Panel — User Guide
+==============================
+Version 2.11.0 · WoW Forever / PlayerbotV2
+
+1. OPENING AND MOVING THE PANEL
+------------------------------
+Type /fbp to show or hide the panel. The minimap button uses left-click to toggle it, Shift-click to switch between the full
+panel and mini bar, and right-click to open settings. Drag the panel by its header. Use Lock to prevent accidental movement.
+Options → AddOns → ForeverBots Panel contains language, separate full-panel and mini-bar scales, visibility, lock, marker-bar
+and other settings. In combat, WoW may refuse to open its Options window; the addon then uses its own small settings window.
+
+2. HOW ORDERS REACH YOUR BOTS
+-----------------------------
+Orders and most group controls affect your bots in the party or raid. They are sent through the FBOTS addon-message channel,
+so they normally do not appear in chat and can be used in combat. If that channel is unavailable, the order may be placed in
+the chat box; press Enter to send it. Some server words must be sent as a party/raid chat line. If the client places one in chat,
+press Enter yourself.
+
+The BOT tab whispers its command to your current target. Target one of your own bots in the group first. TEAM actions such as
+Call Saved or Save Group use `.bot` commands and can also work when you are not grouped; when alone, the addon sends the line
+to yourself as the server expects. The server must run a compatible PlayerbotV2 version and recognise the order.
+
+Hover a button to see its help and, where available, the exact command. UI translations never translate the server command.
+
+3. THE SIX MAIN TABS
+--------------------
+ORDERS — Combat: Pull, Pull Back, Attack, Stop. Position: Follow, Stay, Hold, To Me. Regroup: Rally, Retreat, Resume, Flee,
+and Release after a wipe. Dungeon Lead lets your tank bot lead, pause, continue or stop leading. Ignore Target makes the bots
+leave your selected mob alone; Clear Ignore removes that instruction. Stance selects Defensive, Aggressive or Passive.
+
+UTILITY — Repair and Sell Junk send nearby bots to a suitable vendor; Sell Junk can walk to the vendor and sell when it arrives.
+Loot and Loot All change how bots handle loot. Quest buttons request quest status, accept offered quests, turn in completed
+quests, share a quest or abandon all quests on your bots. Abandon All asks first and does not abandon your own quests. Group
+Quests opens the combined quest view. Dungeon Finder lets you choose a role and dungeon, then queue, cancel, leave or fill
+missing group roles. Who, Stats, Gear and Summon provide bot information and movement. Altar, Brazier, Lever and Orb order
+nearby bots to use a matching object.
+
+GROUP — Choose a follow formation, spacing and follow distance. Positions lets you choose a shape, gap and which roles to
+place, then place them here, at your target or return them to following. Placed bots return to their positions after a fight.
+
+TANKS — Set the raid Main Tank, view or clear assignments, and assign a raid icon and role to your targeted bot. CC On / Off
+controls crowd control. Each CC type has its own allow/deny switch. For Boss Tactics, target the boss and select a plan such as
+Adds First, Boss First, No AoE or Tank Here; the server keeps supported plans per boss.
+
+BOT — These are whispers to the targeted group bot. Controls include mount, interrupt, CC, AoE, play style, healer focus, pet
+and stealth settings, crafting, vendor purchases, ready check and stats. Select the relevant NPC before Train, Buy Food,
+Buy Pots or Bandages. Gather On / Off affects the targeted bot; All On / All Off applies to the group through that bot.
+
+TEAM — Add a bot by class and role, choose its gear setup, fill a party, or use Raid Ready. Saved Bots actions call, save,
+unsave, list, dismiss and regear bots. Regear All rerolls equipment so bots do not all wear identical pieces; Equip Upgrades
+uses better items already in each bot's bags. Delete Target asks for confirmation.
+
+4. THE BOT WINDOW
+-----------------
+Open it from TEAM → Bot Window or /fbp bots. My Bots lets you search and filter the roster. Select a bot to see its overview,
+gear and bags, quests, class options and spec. The gear page lets you inspect items and equip a bag item by clicking it; use
+Upgrades, Sell Junk or Repair for the selected bot. Quest pages show the bot's quest log and available actions.
+
+Group Quests compares your quests with each bot's: green means complete, amber means in progress, red means the quest is not
+in that bot's log. Use the per-quest Share, Accept, Turn In, Use Item or Drop actions, or the group-wide buttons. Turn In All
+warns before handing in when some bots are not done. Alts lists other characters on your account: Log In brings an available
+character in as a bot; Log Out removes it. Characters currently being played from a real client cannot be taken over. Server
+limits apply.
+
+5. MINI BAR AND RAID MARKERS
+----------------------------
+Open the mini bar with /fbp mini or the mini-bar icon. Its five category icons open Combat, Movement, CC & Tactics, Quests &
+Loot and Team flyouts. Left-click an entry to run it; right-click to pin or unpin it. The gold name/star marks a favourite.
+The bar holds up to twelve favourites. Right-click a normal panel order to pin it too. Clicking outside a flyout closes it;
+clicking an entry runs the order without closing the flyout. Drag the bar by its grip; right-click the grip or use /fbp minilayout
+to switch horizontal/vertical layout. Key bindings are under Key Bindings → AddOns → ForeverBots Panel.
+
+The raid marker bar assigns one of eight raid icons to your target. Click an icon again or right-click it to clear; the X button
+clears the target's mark. Raid rules allow only the leader and assistants to set marks. Set it to off, with mini bar or always
+in settings, or use /fbp marks.
+
+6. USEFUL CHAT COMMANDS
+----------------------
+/fbp · /fbp bots · /fbp settings · /fbp mini · /fbp full · /fbp collapse
+/fbp lock | unlock · /fbp scale 0.6-1.5 · /fbp miniscale 0.6-2.0
+/fbp marks off|mini|always · /fbp minimap · /fbp echo on|off
+/fbp lang en|gb|de|es|mx|fr|it|br|ru|ko|cn|tw · /fbp reset · /fbp help
+
+The panel saves its layout and selected language. If an order is refused or does not behave as expected, check that you have
+your bots grouped, that you targeted a bot for BOT actions, and that your server version supports the command.
+
+7. FOREVERBOTS REMOTE: INVENTORY, EQUIPMENT, PROFESSIONS, CAMP
+--------------------------------------------------------------
+These parts need a server that runs ForeverBots Remote. They work for bots of your own account that are logged in as
+bots; saved bots that are not logged in are read only. The server checks every action and answers with a short reason if
+it refuses (offline, busy, too far, no banker and so on).
+
+INVENTORY (tab in the Bot Window) — Bags, Worn, Bank and Keys, with search, filter, gold and free slots. Click an item
+to pick it, then click another slot to move or swap it; right-click or Let Go drops the pick. Split asks for the amount,
+then click an empty slot. Equip puts a piece on or takes it off. Give hands it over in a trade window: to you (stand
+next to the bot) or to a bot of your group. Enchant opens a trade with you and puts the piece in the "will not be
+traded" slot; it never leaves the bot. A picked piece of gear is compared with what the bot wears. Moving to or from the
+bank needs a banker next to the bot.
+
+EQUIPMENT (sidebar) — every bot of yours that is logged in as a bot, alts too: class, level, item level and lowest
+durability, sortable by Name, Item level or Durability. On the right are the picked bot's bags with all Inventory
+actions. Show in My Bots opens it in the bot list.
+
+PROFESSIONS (sidebar) — your bots with their professions. Pick a bot to see its recipes: filter by profession, Craftable
+now and search; the colour shows the difficulty. A picked recipe lists reagents and tools; click a reagent to see which
+bot has it. Set the amount with - and + (Shift: 5). Plan shows what is missing and who could hand it over; Craft asks
+once, then the bot crafts. Hand-overs stay with you: pick the item on the giving bot's Inventory and use Give.
+
+CAMP (sidebar) — three tabs. Camp Manager shows your campfire and every camp feature with the bots that can place it
+(status, reason, missing reagents, distance). Place It Here sends the picked bot, or the nearest ready one, to where you
+stand to cast the game's own camp spell; Cancel stops it. Supplies: tick features, choose sets, reserve (1x-3x) and
+optional gold and stack limits, then Plan lists every material with its source (carried, hand-over, buy, gather, craft)
+and price. Buy sends bots to vendors on this map; Buy + Gather also lets them gather near nodes on the way; Stop ends
+the runs. Adventure shows a table of your bots with 9 checks (repair, food, drink, healing and mana potions, bandages,
+bag room, tools, camp): green is fine, yellow the bot fetches it itself, red only you can fix. Prepare for Adventure
+sends every bot with a yellow mark to the repair and trade vendors of this map and back; With plan purchases adds the
+buys of your last supply plan. The last answer and progress lines show under the tabs; finished steps also appear in the
+chat.

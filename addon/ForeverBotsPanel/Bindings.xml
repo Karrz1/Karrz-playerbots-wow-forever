@@ -1,0 +1,24 @@
+<Bindings>
+  <!-- ForeverBots Panel: Key Bindings -> AddOns. The names come from ForeverBotsPanel_Mini.lua (in the panel's language). -->
+  <Binding name="FBP_ATTACK" header="FBP" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:attack")</Binding>
+  <Binding name="FBP_PULL" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:pull")</Binding>
+  <Binding name="FBP_STOP" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:disengage")</Binding>
+  <Binding name="FBP_FOLLOW" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:follow")</Binding>
+  <Binding name="FBP_STAY" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:stay")</Binding>
+  <Binding name="FBP_RETREAT" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:fall back")</Binding>
+  <Binding name="FBP_COME" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("pin", "g:come")</Binding>
+  <Binding name="FBP_FAV1" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 1)</Binding>
+  <Binding name="FBP_FAV2" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 2)</Binding>
+  <Binding name="FBP_FAV3" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 3)</Binding>
+  <Binding name="FBP_FAV4" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 4)</Binding>
+  <Binding name="FBP_FAV5" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 5)</Binding>
+  <Binding name="FBP_FAV6" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 6)</Binding>
+  <Binding name="FBP_FAV7" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 7)</Binding>
+  <Binding name="FBP_FAV8" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 8)</Binding>
+  <Binding name="FBP_FAV9" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 9)</Binding>
+  <Binding name="FBP_FAV10" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 10)</Binding>
+  <Binding name="FBP_FAV11" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 11)</Binding>
+  <Binding name="FBP_FAV12" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("fav", 12)</Binding>
+  <Binding name="FBP_TOGGLE" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("toggle")</Binding>
+  <Binding name="FBP_MODE" category="ADDONS" runOnUp="false">ForeverBotsPanel_Key("mode")</Binding>
+</Bindings>

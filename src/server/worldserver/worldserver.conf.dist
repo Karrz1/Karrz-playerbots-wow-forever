@@ -2076,12 +2076,15 @@ Rate.Corpse.Decay.Looted = 0.5
 #    Rate.PetHappiness.Decay
 #        Description: Multiplier for the happiness hunter pets lose over time (vanilla:
 #                     670 points every 7.5 seconds, 1.5x that in combat).
+#                     0 turns happiness off: the client (PetHappinessEnabled = false) cannot
+#                     show it, so pets are held at full, get no happy or unhappy damage change,
+#                     lose nothing when they die and never lose loyalty for it.
 #        Range:       0-2
-#         Default:    1.0 - Classic 1.60 (blizzlike)
-#                     0.5 - WoW Forever tuning (half the vanilla decay)
-#                     0   - no happiness decay
+#         Default:    0   - happiness off (like the official realm)
+#                     1.0 - vanilla decay
+#                     0.5 - half the vanilla decay
 
-Rate.PetHappiness.Decay = 1.0
+Rate.PetHappiness.Decay = 0
 
 #
 #    Rate.Creature.Damage.Normal
@@ -5099,6 +5102,21 @@ Load.Locales = 1
 ###################################################################################################
 
 ###################################################################################################
+# TRANSMOG
+#
+#    Transmog.IgnoreLevelRequirement
+#        Description: Let players use a collected appearance before they reach the required level
+#                     of the item it comes from. Off keeps the official rule (below the item's level
+#                     the appearance can't be used).
+#        Default:     0 - (Disabled, as on the official realm)
+#                     1 - (Enabled, no level requirement for transmog)
+
+Transmog.IgnoreLevelRequirement = 0
+
+#
+###################################################################################################
+
+###################################################################################################
 # DEATH RECAP (deathcam)
 #
 #    Classic.Hardcore
@@ -5350,10 +5368,12 @@ Classic.SecuredBagSlotsForAll = 1
 #        Description: Vanilla creatures take their base health from the curve fit to sniffed official Forever creatures
 #                     (creature_classic_classlevelstats.health_forever) instead of the VMaNGOS curve. One curve for all
 #                     classes: against VMaNGOS at level 60, warrior-class mobs have 43% more health and mage-class 104% more.
-#        Default:     0 - (Disabled, VMaNGOS curve)
-#                     1 - (Enabled, Forever curve)
+#                     Matches live Forever exactly (checked 8 December 2026 on five level 35-41 mobs). Raids only when
+#                     Classic.CreatureHealth.Raids = 1.
+#        Default:     1 - (Enabled, Forever curve)
+#                     0 - (Disabled, VMaNGOS curve)
 
-Classic.ForeverCreatureHealth = 0
+Classic.ForeverCreatureHealth = 1
 
 #    Classic.ForeverKillXp
 #        Description: Mobs below the player's level give kill XP from the mob's own base (5 * mob level + 45) instead of the
@@ -5402,13 +5422,15 @@ Classic.Respawn.Level31to60Pct = 100
 #    Classic.CreatureHealth.RaiseFromLevel
 #    Classic.CreatureHealth.RaiseAt60Pct
 #    Classic.CreatureHealth.Raids
-#        Description: WoW Forever gave higher level creatures more health. Vanilla creatures above RaiseFromLevel get more
-#                     health, rising in a straight line to RaiseAt60Pct percent more at level 60 (defaults: +5% at 30,
-#                     +10% at 40, +20% at 60). Raids only when Classic.CreatureHealth.Raids = 1. RaiseAt60Pct = 0 = off.
-#        Default:     20 / 20 / 0
+#        Description: An older estimate of Forever's higher creature health, from before the Forever curve above was checked
+#                     against live; live has no such extra rise, so it is off. Vanilla creatures above RaiseFromLevel get
+#                     more health, rising in a straight line to RaiseAt60Pct percent more at level 60 (20 gives +5% at 30,
+#                     +10% at 40, +20% at 60). Raids only when Classic.CreatureHealth.Raids = 1, which also lets raids use
+#                     the Forever curve. RaiseAt60Pct = 0 = off.
+#        Default:     20 / 0 / 0
 
 Classic.CreatureHealth.RaiseFromLevel = 20
-Classic.CreatureHealth.RaiseAt60Pct = 20
+Classic.CreatureHealth.RaiseAt60Pct = 0
 Classic.CreatureHealth.Raids = 0
 
 #    Classic.EnemyDamage.OutdoorPct

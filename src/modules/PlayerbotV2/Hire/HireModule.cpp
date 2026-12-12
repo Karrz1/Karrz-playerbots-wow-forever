@@ -34,6 +34,7 @@ public:
 
     void SetLoaned(BotId bot, uint32 now_ms) override { HireMgr::Instance().SetLoaned(bot, now_ms); }
     bool IsLoaned(BotId bot) const override { return HireMgr::Instance().IsLoaned(bot); }
+    bool IsHired(BotId bot) const override { return HireMgr::Instance().RecordOf(bot).grade != Hire::Grade::None; }
     bool LoanSettled(BotId bot, uint32 now_ms) const override { return HireMgr::Instance().LoanSettled(bot, now_ms); }
     std::vector<BotId> LoanedBots() const override { return HireMgr::Instance().LoanedBots(); }
 

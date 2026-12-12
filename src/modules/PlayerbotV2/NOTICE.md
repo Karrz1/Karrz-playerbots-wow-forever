@@ -17,6 +17,8 @@ Public License version 2 (`COPYING` at the repository root), the same terms as T
 - **mod-playerbots** (AzerothCore, AGPL-3.0) was read as a reference for behaviour ideas
   (for example dungeon dispersal and fleeing rules). Its code was not copied; the logic was
   re-written here. Comments mark where an idea came from.
+- **TortoiseBots** by Sagiroth (AGPL-3.0) was read for the guild orders idea (a guild bot that gathers or makes an item for a
+  player of its guild). No code was copied; Fleet/GuildOrders and Bot/GuildOrder.h are written fresh for this engine.
 - **Vanilla encounter data and scripts** follow VMaNGOS (GPL-2.0), as do the Classic ports
   already in `src/server/scripts/Custom/Classic`.
 - **SimulationCraft (simc)** (GPL-3.0) action lists and talent loadouts were used as
@@ -42,6 +44,13 @@ from others keeps its original licence, as listed here:
   follows.
 - **Forever Combat Nameplates:** the add-on `Addon/ForeverCombatNameplates` was contributed to WoW Forever with permission to
   use it as the project's own work, so it is licensed GPL-2.0-or-later like the rest of our own work (`COPYING` in its folder).
+- **ForeverBot Creator:** `Creator/`, created by Tempritscher (OxideGer) for WoW Forever, GPL-2.0-or-later like the rest
+  of our own work.
+- **Polestar guide data (GPL-3.0):** `sql/custom/world/2026_12_08_70_world_scoon_polestar_guides.sql` at the repository root is
+  generated from Polestar's own levelling guides (https://github.com/fitzforge/polestar, 0xFitz and the Polestar contributors) and
+  keeps their licence, GPL-3.0 (`tools/polestar/LICENSE-GPL-3.0.txt`, source in `tools/polestar/README.md`). It is data the server
+  reads at run time; the guide follower code (`Bot/Guide/`, `Bot/States/Rules/GuideRules.cpp`, `tools/polestar/*.py`,
+  `Addon/ForeverBots/ForeverBots_Self.lua`) is scoon's own (Chicken Nugget Scoon), GPL-2.0-or-later like his other contributions.
 - **Ours from the start:** the add-ons `Addon/ForeverBots` and `Addon/ForeverDots`, `Commands/`,
   the rest of `Api/`, and every file not named above that was added for WoW Forever.
 

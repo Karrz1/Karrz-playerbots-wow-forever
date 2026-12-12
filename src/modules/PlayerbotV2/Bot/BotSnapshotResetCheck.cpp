@@ -59,6 +59,7 @@ void FillEverything(BotSnapshot& s)
     s.auction.buyable_listings.push_back({});
     s.auction.buyable_commodities.push_back({});
     s.auction.at_house_id = 7;
+    s.auction.upgrade_listings.push_back({});
 
     s.combat.victim = s.guid;
     s.combat.attackers.push_back({});
@@ -167,6 +168,8 @@ void FillEverything(BotSnapshot& s)
 
     s.archetype.archetype_id = 1;
     s.craft_orders.want_spell_id = 1;
+    s.fishing.cast_spell = 7620;
+    s.fishing.water = true;
 }
 
 #define PB_RESET_CHECK(cond, what)                                              \
@@ -218,6 +221,7 @@ bool VerifyResetClearsAll()
     PB_RESET_CHECK(s.auction.buyable_listings.empty(), "auction.buyable_listings");
     PB_RESET_CHECK(s.auction.buyable_commodities.empty(), "auction.buyable_commodities");
     PB_RESET_CHECK(s.auction.at_house_id == 0, "auction.at_house_id");
+    PB_RESET_CHECK(s.auction.upgrade_listings.empty(), "auction.upgrade_listings");
 
     PB_RESET_CHECK(s.combat.victim == ObjectGuid::Empty, "combat.victim");
     PB_RESET_CHECK(s.combat.attackers.empty(), "combat.attackers");
@@ -319,6 +323,7 @@ bool VerifyResetClearsAll()
 
     PB_RESET_CHECK(s.archetype.archetype_id == 0, "archetype");
     PB_RESET_CHECK(s.craft_orders.want_spell_id == 0, "craft_orders");
+    PB_RESET_CHECK(s.fishing.cast_spell == 0 && !s.fishing.water, "fishing");
 
     TC_LOG_INFO("server.loading",
         "[PlayerbotV2] BotSnapshot::reset_for_reuse() completeness check passed.");

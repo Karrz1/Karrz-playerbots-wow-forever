@@ -5,6 +5,9 @@
 // behavior — pricing bands, undercut tolerance, level gate, lockouts.
 
 #include "Bot/IdleRule.h"
+#include "Bot/States/Rules/AhUpgradeCount.h"
+#include "Bot/AhLive.h"
+#include "AuctionHouseBotVanilla.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
@@ -14,13 +17,31 @@
 #include "Util/ConfigReader.h"
 #include "UnitDefines.h"     // UNIT_NPC_FLAG_AUCTIONEER
 #include "ItemTemplate.h"
+#include "Log.h"
 #include "ObjectMgr.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace Playerbot {
+
+namespace {
+std::atomic<std::uint64_t> g_ah_upgrades{0}, g_ah_upgrade_copper{0};
+std::atomic<std::uint64_t> g_ah_posts{0}, g_ah_posts_market{0}, g_ah_post_copper{0}, g_ah_buys{0}, g_ah_buy_copper{0}, g_ah_dear{0};
+std::atomic<std::uint64_t> g_ah_sell_trips{0};
+}
+void NoteAhSellTrip() { g_ah_sell_trips.fetch_add(1, std::memory_order_relaxed); }
+std::uint64_t AhUpgradesBought() { return g_ah_upgrades.load(std::memory_order_relaxed); }
+std::uint64_t AhUpgradesCopper() { return g_ah_upgrade_copper.load(std::memory_order_relaxed); }
+AhLiveCounts AhLiveCountsNow()
+{
+    return { g_ah_posts.load(std::memory_order_relaxed), g_ah_posts_market.load(std::memory_order_relaxed),
+             g_ah_post_copper.load(std::memory_order_relaxed), g_ah_buys.load(std::memory_order_relaxed),
+             g_ah_buy_copper.load(std::memory_order_relaxed), g_ah_dear.load(std::memory_order_relaxed),
+             g_ah_sell_trips.load(std::memory_order_relaxed) };
+}
 
 namespace {
 
@@ -95,6 +116,49 @@ bool IsStackable(uint32 entry)
 {
     ItemTemplate const* tmpl = sObjectMgr->GetItemTemplate(entry);
     return tmpl && tmpl->GetMaxStackSize() > 1;
+}
+
+// Playerbot.World.AhLikeLive: the live market price of one unit of `entry` (auctionhousebot_market_price, read by the core
+// auction house bot; 0 = none or the key is off), what a vendor pays for one, and the post's duration.
+uint64 LiveMarket(uint32 entry)
+{
+    if (!V2::AhLive::Cfg().enabled) return 0;
+    ItemTemplate const* tmpl = sObjectMgr->GetItemTemplate(entry);
+    return tmpl ? AuctionBotVanilla::MarketUnitPrice(tmpl) : 0;
+}
+
+uint64 VendorUnit(uint32 entry)
+{
+    ItemTemplate const* tmpl = sObjectMgr->GetItemTemplate(entry);
+    return tmpl ? uint64(tmpl->GetSellPrice()) : 0;
+}
+
+// A buy the live market would not pay: counted for the [world_ah] line and skipped.
+bool TooDear(uint32 entry, uint64 unit_price)
+{
+    if (!V2::AhLive::Cfg().enabled) return false;
+    if (V2::AhLive::BuyOk(LiveMarket(entry), unit_price, V2::AhLive::Cfg().buy_max_pct)) return false;
+    g_ah_dear.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void CountBuy(uint64 copper)
+{
+    g_ah_buys.fetch_add(1, std::memory_order_relaxed);
+    g_ah_buy_copper.fetch_add(copper, std::memory_order_relaxed);
+}
+
+void CountPost(uint64 copper, bool market)
+{
+    g_ah_posts.fetch_add(1, std::memory_order_relaxed);
+    if (market) g_ah_posts_market.fetch_add(1, std::memory_order_relaxed);
+    g_ah_post_copper.fetch_add(copper, std::memory_order_relaxed);
+}
+
+// Live sellers keep a handful of auctions up, not the whole bag.
+bool AtListingCap(BotSnapshotView const& s)
+{
+    return V2::AhLive::Cfg().enabled && s.raw().auction.auctions_owned.size() >= V2::AhLive::Cfg().max_listings;
 }
 
 NearbyUnit const* InRangeAuctioneer(BotSnapshotView const& s)
@@ -179,6 +243,7 @@ bool PostSurplusGate(BotSnapshotView const& s, BotAI&, GroupSnapshotView const&,
     if (s.has_actionable_quest()) return false;
     if (s.level() < 25 || s.raw().movement.is_mounted) return false;
     if (s.raw().inventory.bag_items.empty()) return false;
+    if (AtListingCap(s)) return false;
     return InRangeAuctioneer(s) != nullptr;
 }
 
@@ -234,11 +299,25 @@ bool PostSurplusFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
         unit_price = ApplyDynamicSellPrice(ai, it.entry, unit_price,
                                            /*floor*/ TradeGoodUnitFloor(it.quality), econ_tg);
 
+        // AhLikeLive: priced off the live market (match the lowest sane listing, else the market price), live durations.
+        uint32 run_minutes = 24 * 60;
+        uint64 const market_tg = LiveMarket(it.entry);
+        if (V2::AhLive::Cfg().enabled)
+        {
+            uint64 lowest = 0;
+            for (auto const& comp : s.raw().auction.ah_competing_buyout)
+                if (comp.item_entry == it.entry) { lowest = comp.lowest_buyout; break; }
+            if (uint64 const ask = V2::AhLive::AskPrice(market_tg, lowest, VendorUnit(it.entry), float(ai.rng().unit())))
+                unit_price = ask;
+            run_minutes = V2::AhLive::PostMinutes(float(ai.rng().unit()));
+        }
+
         // Stackable goods go through the commodity path (API::
         // auction_sell_commodity, the core's CMSG_AUCTION_SELL_COMMODITY):
         // the whole bag stack at the per-unit ask, buyout only.
         emit.emit(AuctionIntent{AuctionSellCommodityIntent{
-            npc->guid, it.guid, uint32(it.count), unit_price, /*run_time_minutes=*/24 * 60}});
+            npc->guid, it.guid, uint32(it.count), unit_price, run_minutes}});
+        CountPost(unit_price * uint64(it.count), market_tg != 0);
         ai.note_action_retry(BotAI::ActionKind::AhPostItem, ah_key, now_ms);
         ai.note_item_listed(it.entry, now_ms);   // dynamic-pricing memory
         ai.set_last_rule_fired("idle:ah_post_surplus");
@@ -292,9 +371,25 @@ bool PostSurplusFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
         RecordPriorListingOutcome(s, ai, it.entry);
         buyout = ApplyDynamicSellPrice(ai, it.entry, buyout, gear_floor, econ_gear);
 
-        const uint64 min_bid = (buyout * 80) / 100;
+        // AhLikeLive: the live market price and the live mix of 2 / 8 / 24 h posts.
+        uint32 run_minutes = 24 * 60;
+        uint64 const market_gear = LiveMarket(it.entry);
+        if (V2::AhLive::Cfg().enabled)
+        {
+            uint64 lowest = 0;
+            for (auto const& comp : s.raw().auction.ah_competing_buyout)
+                if (comp.item_entry == it.entry) { lowest = comp.lowest_buyout; break; }
+            if (uint64 const ask = V2::AhLive::AskPrice(market_gear, lowest, VendorUnit(it.entry), float(ai.rng().unit())))
+                buyout = ask;
+            run_minutes = V2::AhLive::PostMinutes(float(ai.rng().unit()));
+        }
+
+        uint64 min_bid = (buyout * 80) / 100;
+        min_bid -= (min_bid % 100);
+        if (min_bid < 100) min_bid = 100;
         emit.emit(AuctionIntent{AuctionSellItemIntent{
-            npc->guid, it.guid, min_bid, buyout, /*run_time_minutes=*/24 * 60}});
+            npc->guid, it.guid, min_bid, buyout, run_minutes}});
+        CountPost(buyout, market_gear != 0);
         ai.note_action_retry(BotAI::ActionKind::AhPostItem, ah_key, now_ms);
         ai.note_item_listed(it.entry, now_ms);   // dynamic-pricing memory
         ai.set_last_rule_fired("idle:ah_post_surplus");
@@ -421,6 +516,7 @@ bool BuyReagentsFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
             const uint64 unit  = bl.buyout / uint64(stack);
             if (unit > bl.fair_value_ceiling) continue;     // over fair value — skip
         }
+        if (TooDear(bl.item_entry, bl.buyout / uint64(bl.stack > 0 ? bl.stack : 1u))) continue;   // AhLikeLive: over the market
         if (bl.buyout > per_buy_cap) continue;              // out of single-buy budget
         if (bl.buyout > spendable) continue;                // can't afford at all
 
@@ -452,6 +548,7 @@ bool BuyReagentsFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
         // re-priced UP since the scan can't overspend (#4B-1 Part 3 cleanup).
         if (emit.ah_buyout(npc->guid, bl.auction_id, bl.buyout))
         {
+            CountBuy(bl.buyout);
             ai.set_last_rule_fired("idle:ah_buy_reagents");
             return true;   // one buy per fire — paces spending, respects budget
         }
@@ -473,6 +570,7 @@ bool BuyReagentsFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
         // commodity listing is skipped instead of draining the bot's gold.
         if (bc.fair_value_ceiling != 0 && bc.unit_price > bc.fair_value_ceiling)
             continue;
+        if (TooDear(bc.item_entry, bc.unit_price)) continue;   // AhLikeLive: over the market
         if (bc.unit_price > spendable) continue;            // can't afford even one unit
         if (bc.unit_price > per_buy_cap) continue;          // one unit blows the single-buy budget
 
@@ -506,8 +604,60 @@ bool BuyReagentsFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
 
         if (emit.ah_buy_commodity(npc->guid, bc.item_entry, qty, max_total))
         {
+            CountBuy(base_total);
             ai.set_last_rule_fired("idle:ah_buy_reagents");
             return true;   // one buy per fire — paces spending, respects budget
+        }
+    }
+    return false;
+}
+
+// ---------- idle:ah_buy_upgrade ----------
+// A free world bot at an auctioneer buys a gear piece that is clearly better than what it wears (the builder's house scan, see
+// AuctionState::upgrade_listings), with gold above its repair reserve and within its econ profile's single-buy share. One piece
+// per fire; the auction mail brings it, idle:mail_drain takes it at a mailbox and idle:equip_upgrade puts it on. A slot the bot
+// just bought for is left alone for kAhUpgradeSlotHoldMs so it doesn't buy twice while the first piece is still in the post.
+// Its own switch (Economy.BuyUpgrades), apart from BotAuctions: buying what the core AuctionHouseBot and players post is what
+// a player does, and needs no bot selling.
+bool BuyUpgradeGate(BotSnapshotView const& s, BotAI&, GroupSnapshotView const&, uint32)
+{
+    if (!Services::Config().economy_buy_upgrades()) return false;
+    if (s.upgrade_listings().empty()) return false;
+    if (s.raw().movement.is_mounted) return false;
+    if (uint64(s.gold()) <= GoldReserveFor(s, s.archetype_econ_profile())) return false;
+    return InRangeAuctioneer(s) != nullptr;
+}
+
+bool BuyUpgradeFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    NearbyUnit const* npc = InRangeAuctioneer(s);
+    if (!npc) return false;
+    const uint8  econ      = s.archetype_econ_profile();
+    const uint64 reserve   = GoldReserveFor(s, econ);
+    const uint64 spendable = uint64(s.gold()) > reserve ? uint64(s.gold()) - reserve : 0;
+    if (spendable == 0) return false;
+    // A gear piece is a bigger buy than a reagent: Hoarders spend a quarter of what they can spare on one, the others half.
+    const uint64 per_buy_cap = econ == kEconHoarder ? spendable / 4 : spendable / 2;
+    for (auto const& u : s.upgrade_listings())
+    {
+        if (u.auction_id == 0 || u.buyout == 0 || u.buyout > per_buy_cap) continue;
+        if (TooDear(u.item_entry, u.buyout)) continue;   // AhLikeLive: a live player would not pay that
+        if (u.slot >= s.raw().inventory.equipped.size()) continue;
+        if (ai.ah_upgrade_slot_held(u.slot, now_ms)) continue;
+        // A piece a player chose for the bot (a trade or "equip <item>") stays on.
+        if (ai.worn_is_kept(u.slot, s.equipped(u.slot).entry)) continue;
+        if (ai.action_recently_tried(BotAI::ActionKind::AhBuyout, u.auction_id, now_ms)) continue;
+        if (s.bag_free_slots() == 0) return false;   // the mail could not be emptied, and the piece would rot in the post
+        if (emit.ah_buyout(npc->guid, u.auction_id, u.buyout))
+        {
+            ai.note_ah_upgrade_bought(u.slot, now_ms);
+            g_ah_upgrades.fetch_add(1, std::memory_order_relaxed);
+            g_ah_upgrade_copper.fetch_add(u.buyout, std::memory_order_relaxed);
+            CountBuy(u.buyout);
+            ai.set_last_rule_fired("idle:ah_buy_upgrade");
+            TC_LOG_INFO("playerbot.v2", "[ah_upgrade] {} L{} buys item {} for slot {} at {}c (+{}%)",
+                s.name(), uint32(s.level()), u.item_entry, uint32(u.slot), u.buyout, uint32(u.gain_pct));
+            return true;
         }
     }
     return false;
@@ -551,6 +701,17 @@ void RegisterAuctionRules(IdleRuleRegistry& r)
         rule.priority = 445;
         rule.gate     = &BuyReagentsGate;
         rule.fire     = &BuyReagentsFire;
+        rule.min_interval_ms = 10000;
+        r.register_rule(std::move(rule));
+    }
+    {
+        // Gear upgrades just below the reagent buys: a bot at the auction house restocks its craft first, then looks for a
+        // better piece. 10 s gate-throttle like the other AH rules.
+        IdleRule rule;
+        rule.name     = "idle:ah_buy_upgrade";
+        rule.priority = 444;
+        rule.gate     = &BuyUpgradeGate;
+        rule.fire     = &BuyUpgradeFire;
         rule.min_interval_ms = 10000;
         r.register_rule(std::move(rule));
     }

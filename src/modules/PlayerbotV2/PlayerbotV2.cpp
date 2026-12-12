@@ -34,6 +34,7 @@
 #include "Fleet/BotCoordinationBus.h"
 #include "Fleet/CraftOrderBoard.h"
 #include "Fleet/PlayerCraftOrders.h"
+#include "Fleet/GuildOrders.h"
 #include "Fleet/BotQueueFiller.h"
 #include "Fleet/PickupGroups.h"     // the bots' own pickup groups break up at the end of their life
 #include "Fleet/JunkQuestResolver.h"
@@ -106,6 +107,7 @@
 #include "Diagnostics/PerfCounters.h"
 #include "Diagnostics/DamageParity.h"
 #include "Diagnostics/ScenarioRunner.h"
+#include "Diagnostics/LiveMap.h"
 #include "Util/ConfigReader.h"
 #include "World/WorldMetadata.h"
 #include "Fleet/BotIdentityRegistry.h"
@@ -152,6 +154,7 @@
 #include <cctype>
 #include <string_view>
 #include "Bot/DeathCause.h"
+#include "Creator/BotCreatorService.h"
 
 #if !TRINITY_PLAYERBOT_V2
 #error "PlayerbotV2 module compiled without TRINITY_PLAYERBOT_V2 defined; CMake misconfiguration"
@@ -558,6 +561,8 @@ WorldLocation FindCapitalRescuePos(bool alliance)
 void GlobalStuckRescue(Player* p, BotAI* ai)
 {
     if (!p || !ai) return;
+    // Not a self bot: a player on a real client is never teleported by the bot logic.
+    if (!p->GetSession() || !p->GetSession()->IsBot()) return;
     if (!p->IsInWorld()) return;
     if (p->IsBeingTeleported()) return;
     if (p->IsFlying() || p->IsFalling()) return;
@@ -994,6 +999,10 @@ void Module::Init()
     // client when such a bot came into view). Before any bot logs in.
     BotCharacterFactory::RepairAppearances();
 
+    // ForeverBot Creator: its switches and the cooldowns still running (Creator/README.md). After the migrations above,
+    // which made its tables.
+    Creator::Service().Init(migrations.applied_versions(MigrationTarget::Characters).contains(Creator::kRequiredMigration));
+
     // Load operator-curated world knowledge (roads, cities, danger zones,
     // hubs, vendors, mailboxes, innkeepers, crossroads). Populated via
     // `.playerbot meta add` GM commands during play; consumed by snapshot
@@ -1056,7 +1065,8 @@ void Module::Init()
 // that's nowhere near where it was (the follow_recall spam in the logs). Only
 // a group that contains a human is allowed to persist. And once that human has
 // been logged out for more than 30 minutes, the group is disbanded too — the
-// bots would otherwise follow an absent leader forever.
+// bots would otherwise follow an absent leader forever. The exception is a
+// group whose bots are all somebody's companions: they wait for their owner.
 //
 // Two entry points:
 //   * on_shutdown=true  (Module::Shutdown): disband every pure-bot group so
@@ -1172,6 +1182,17 @@ namespace
                 g_group_humans_offline_since.erase(gid);   // reset the AFK timer
                 continue;
             }
+            // Companions only: the party stays together, or a player who was away for longer than that would come back to none.
+            bool const has_world_bot = std::ranges::any_of(group->GetMemberSlots(), [](Group::MemberSlot const& slot)
+            {
+                BotId const id = slot.guid.GetCounter();
+                return Services::Lifecycle().is_bot(id) && Services::Owners().GetOwner(id).account_id == 0;
+            });
+            if (!has_world_bot)
+            {
+                g_group_humans_offline_since.erase(gid);
+                continue;
+            }
             // All humans offline — start / check the 30-min disband timer.
             auto it = g_group_humans_offline_since.find(gid);
             if (it == g_group_humans_offline_since.end())
@@ -1228,6 +1249,7 @@ void Module::Shutdown()
     // Stop the chat model's worker thread (cancels a request in flight), and the bot bridge's writer (marks the stop as clean).
     BotChatModel::Shutdown();
     BotBridge::Shutdown();
+    ::Playerbot::Diagnostics::LiveMap::Shutdown();
 
     WorldSession::SetAutomatedAccountCheck(nullptr);
     // Stop threads first; then tear down state.
@@ -1850,6 +1872,7 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
     static TickId      next_tick    = 1;
     total += diff;
     BotLanguage::Update();   // the login queries for the players' client language
+    Creator::Service().Update();   // ForeverBot Creator: the database answers of its writes (new companions, renames, looks)
     BotCommandParser::TickRaidResets();   // "raid reset": close the emptied instances, then clear the locks
     {
         static std::chrono::milliseconds last_hint_check{0};
@@ -1897,6 +1920,7 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
     ::Playerbot::Diagnostics::Scenario::Tick(std::uint32_t(diff.count()));   // bot scenario tests (.playerbot scenario)
     BotChatModel::DeliverReplies(GameTime::GetGameTimeMS());               // Playerbot.ChatModel replies that came back
     BotBridge::Update(GameTime::GetGameTimeMS());                          // Playerbot.Bridge: events out, replies in (off: returns at once)
+    ::Playerbot::Diagnostics::LiveMap::Update(GameTime::GetGameTimeMS());  // Playerbot.LiveMap: livemap.json for the launcher's Map tab
 
     // [cast_state] (playtest, WSG start room 2026-10-11: a healer stood with the casting animation on while casting nothing). Twice a
     // second, every bot in a battleground: a line when the spell it is casting changes (spell id, generic or channel, 0 = none), and a
@@ -2405,6 +2429,14 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
             // tier-throttle gate below. World-thread (mutates packet state).
             if (p)
                 DriveTeleportAck(p);
+            // A swimming bot checks its water at every frame (UpdateSwimState keeps its own half-second step), not at its tier's
+            // cadence: a bot that walked out of a lake kept the swimming state, and with it the swim speed of its moves, for up to
+            // a few hundred ms more at Cruise, longer when the build budget held it (row 677). Only bots flagged as swimming: a few.
+            if (p && p->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING) && Services::SessionMgr().IsHeadless(p->GetGUID()))
+                ::Playerbot::BotMovement::UpdateSwimState(p);
+            // A travel jump that landed runs the rest of its route at once, not at the next tier tick (no stand after the jump).
+            if (p)
+                ::Playerbot::BotMovement::FinishTravelJump(p);
             // Per-bot tier-driven snapshot cadence gate. Mutates the per-bot
             // deadline inside TickScheduler (world-thread-only), so it runs
             // here in the serial selection pass, never on a worker.
@@ -2424,7 +2456,11 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
                 // Deep water: the swimming flag and the swim depth a player's client would give it (Api/BotSwim.h). Headless bots
                 // only: a client moves its own player.
                 if (Services::SessionMgr().IsHeadless(p->GetGUID()))
+                {
                     ::Playerbot::BotMovement::UpdateSwimState(p);
+                    // Now and then a jump along its own route, at the rate live players jump (Playerbot.World.TravelJumpsPerMinute).
+                    ::Playerbot::BotMovement::UpdateTravelJump(p);
+                }
                 // Resolve the bot's bot logic ONCE here on the world thread (registry
                 // quiescent under for_each's shared_lock) and thread it through
                 // the BuiltSlot. Build workers MUST NOT call Registry().ai()
@@ -2991,6 +3027,7 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
         if (Services::Initialized())
         {
             ::Playerbot::V2::PlayerCraftOrders::Tick(GameTime::GetGameTimeMS());
+            ::Playerbot::V2::GuildOrders::Tick(GameTime::GetGameTimeMS());   // "order <item> x20" from a guild member
             BotCommandParser::TickVendorRuns(GameTime::GetGameTimeMS());   // "sell junk": sells on arrival
         }
     }
@@ -3731,9 +3768,10 @@ void Module::OnPlayerLogin(Player* p)
         uint8 const orders = Services::Owners().GetOwner(id).account_id != 0 ? s.owner_orders : uint8(0);
         ai->set_loot_all((orders & OwnerRegistry::kOwnerOrderLootAll) != 0);
         ai->set_gather_ordered((orders & OwnerRegistry::kOwnerOrderGather) != 0);
+        ai->set_owner_stance(BotAI::OwnerStance((orders & OwnerRegistry::kOwnerOrderStance) >> OwnerRegistry::kOwnerOrderStanceShift));
         if (orders)
-            TC_LOG_INFO("playerbot.v2", "[owner_orders] {} back with its stored orders: loot all {}, gather {}", p->GetName(),
-                ai->loot_all() ? "on" : "off", ai->gather_ordered() ? "on" : "off");
+            TC_LOG_INFO("playerbot.v2", "[owner_orders] {} back with its stored orders: loot all {}, gather {}, stance {}", p->GetName(),
+                ai->loot_all() ? "on" : "off", ai->gather_ordered() ? "on" : "off", uint32(ai->ordered_stance()));
 
         // The role the owner gave a companion lives in the bot logic and the Classic virtual spec, both memory only: pin it
         // again so a relog (or a restart) does not hand the bot's role back to a talent inference.
@@ -3860,7 +3898,8 @@ void Module::OnLevelUp(Player* p, uint8 new_level)
     // class quest abilities and weapon skills, as the setup pipeline does for a bot it levels. Without this a questing bot
     // only trains when it happens to stand beside a trainer with a gold in its bag and keeps rank 1 for dozens of levels.
     // Talents follow by themselves: idle:apply_context_talents is keyed on the level and spends the new point along the build.
-    if (!Services::Registry().has(p->GetGUID().GetCounter()))
+    // Not a self bot: what the character of a player on a real client learns is up to the player.
+    if (!p->GetSession() || !p->GetSession()->IsBot() || !Services::Registry().has(p->GetGUID().GetCounter()))
         return;
     ::Playerbot::API api(p);
     api.purge_foreign_class_spells();
@@ -4049,9 +4088,14 @@ void Module::OnDeath(Unit* victim, Unit* killer)
     if (tap.empty()) return;
     auto& reg = Services::Registry();
     const ObjectGuid corpse_guid = c->GetGUID();
+    std::vector<BotId> queued;
+    Group const* tap_group = nullptr;
     for (ObjectGuid const& guid : tap)
     {
         if (!guid.IsPlayer()) continue;
+        if (!tap_group)
+            if (Player const* tp = ObjectAccessor::FindPlayer(guid))
+                tap_group = tp->GetGroup();
         const BotId id = guid.GetCounter();
         if (!reg.has(id)) continue;
         // Queue the corpse onto the bot's pending-loot list. State_Idle
@@ -4059,6 +4103,28 @@ void Module::OnDeath(Unit* victim, Unit* killer)
         // tick; the entry is popped on success. The push helper is mutex-
         // protected since the bot worker drains concurrently.
         reg.push_loot(id, corpse_guid);
+        queued.push_back(id);
+    }
+    // A group with a player in it: the corpse is queued for the group's bots near it as well, tap or not. The group's loot rules may
+    // hand it to one of them (the round-robin looter, Loot::FillLoot, chosen after this hook runs), and until that looter has opened
+    // and closed it nobody else can take the gold and the grey items, so the corpse could not be skinned either (Mansen, Discord
+    // 8 Dec). The bot's loot drain hands such a corpse to the player (LootDrainFire); every other bot drops it from its queue.
+    if (tap_group)
+    {
+        bool with_player = false;
+        for (GroupReference const& ref : tap_group->GetMembers())
+            if (Player const* m = ref.GetSource(); m && !reg.has(m->GetGUID().GetCounter()))
+            { with_player = true; break; }
+        if (with_player)
+            for (GroupReference const& ref : tap_group->GetMembers())
+            {
+                Player const* m = ref.GetSource();
+                if (!m) continue;
+                BotId const id = m->GetGUID().GetCounter();
+                if (!reg.has(id) || std::find(queued.begin(), queued.end(), id) != queued.end()) continue;
+                if (!m->IsInMap(c) || !m->IsWithinDistInMap(c, 60.0f)) continue;
+                reg.push_loot(id, corpse_guid);
+            }
     }
 }
 
@@ -4179,8 +4245,8 @@ void Module::OnGroupMemberJoined(Group* /*g*/, Player* p)
     if (!initialized_) return;
     // A bot in a group rides when its leader does, so it has to hold the riding and mount spell its level allows. Companions get them in
     // their upkeep; a world bot a player invited had them only from the gear pass, if that had come round. learn_riding_free is
-    // idempotent and level-gated (nothing below 40).
-    if (p && Services::Registry().has(p->GetGUID().GetCounter()))
+    // idempotent and level-gated (nothing below 40). A self bot's riding is up to its player.
+    if (p && p->GetSession() && p->GetSession()->IsBot() && Services::Registry().has(p->GetGUID().GetCounter()))
         if (uint32 const changed = ::Playerbot::API(p).learn_riding_free())
             TC_LOG_INFO("playerbot.v2", "[mount] {} joined a group: riding and mount brought up to level {} ({} change(s))", p->GetName(),
                         uint32(p->GetLevel()), changed);

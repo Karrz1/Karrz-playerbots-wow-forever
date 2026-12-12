@@ -189,11 +189,31 @@ uint8 PickFromClassWeights(std::vector<ClassWeight> const& v)
     return 0;
 }
 
+// A vanilla realm draws its races as live players are seen on Forever (14 sniffs, 12-11: 5,827 players, per mille of each
+// faction). Horde: undead 378, orc 293, tauren 141, troll 124, Skyborne 70. Alliance (717 seen): night elf 425, human 272,
+// dwarf 147, gnome 94, Skyborne 64.
+constexpr std::array<RaceWeight, 5> kVanillaAllianceRaces = { {
+    { RACE_NIGHTELF, 425 }, { RACE_HUMAN, 272 }, { RACE_DWARF, 147 }, { RACE_GNOME, 94 }, { Fleet::Skyborne::kRaceAlliance, 64 },
+} };
+constexpr std::array<RaceWeight, 5> kVanillaHordeRaces = { {
+    { RACE_UNDEAD_PLAYER, 378 }, { RACE_ORC, 293 }, { RACE_TAUREN, 141 }, { RACE_TROLL, 124 }, { Fleet::Skyborne::kRaceHorde, 70 },
+} };
+
 // Faction-bias for race weights. Some races (Dracthyr) split — picked here
 // after the faction is chosen.
 uint8 PickRace(Faction f)
 {
     std::vector<RaceWeight> v;
+    if (::Playerbot::IsVanillaRealm())
+    {
+        if (f == Faction::Alliance)
+            v.assign(kVanillaAllianceRaces.begin(), kVanillaAllianceRaces.end());
+        else
+            v.assign(kVanillaHordeRaces.begin(), kVanillaHordeRaces.end());
+        std::erase_if(v, [](RaceWeight const& rw) { return !IsRaceOnRealm(rw.race); });
+        if (!v.empty())
+            return PickFromRaceWeights(v);
+    }
     if (f == Faction::Alliance)
     {
         // Build Alliance set + Dracthyr_Alliance bolt-on.

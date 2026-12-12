@@ -31,6 +31,7 @@
 #include "OutclassedGear.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotRegistry.h"
+#include "Fleet/GuildOrders.h"
 #include "Player.h"
 #include "Corpse.h"
 #include "Log.h"
@@ -94,6 +95,7 @@
 #include "Language.h"
 #include "PartyPackets.h"
 #include "GameObject.h"
+#include "SpellPackets.h"   // OpenItem: a bot opens a clam, a sack or a picked lockbox through the session handler
 #include "GameObjectAI.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
@@ -369,7 +371,7 @@ namespace {
     void StandForMove(Player* p)
     {
         UnitStandStateType const st = p->GetStandState();
-        if (st == UNIT_STAND_STATE_SIT || st == UNIT_STAND_STATE_KNEEL)
+        if (st == UNIT_STAND_STATE_SIT || st == UNIT_STAND_STATE_KNEEL || st == UNIT_STAND_STATE_SLEEP)   // sleep: Playerbot.World.LiveIdle
             p->SetStandState(UNIT_STAND_STATE_STAND);
     }
 
@@ -394,11 +396,8 @@ namespace {
     // first node can lie behind the bot, and sent at once that turned city bots back and forth (0.1.31, Stormwind, undone in 76287b12).
     void LaunchRouteSpline(Player* p, std::vector<G3D::Vector3>&& pts, bool run)
     {
-        p->GetMotionMaster()->LaunchMoveSpline([pts = std::move(pts), run](Movement::MoveSplineInit& init)
-        {
-            init.MovebyPath(pts);
-            init.SetWalk(!run);
-        }, 0, MOTION_PRIORITY_NORMAL, WAYPOINT_MOTION_TYPE);
+        // BotMovement::LaunchRoute: the same spline; it also knows the route for the travel jumps (Playerbot.World.TravelJumpsPerMinute)
+        ::Playerbot::BotMovement::LaunchRoute(p, std::move(pts), run);
     }
 
     void MoveAlongRoute(Player* p, WaypointPath const& route, bool run, bool navmesh_points = false)
@@ -460,6 +459,76 @@ namespace {
         if (pts.size() < 2)
             return;
         LaunchRouteSpline(p, std::move(pts), run);
+    }
+
+    // Whether (x, y, z) lies more than a yard under the surface of a liquid: not dry footing, whatever the navmesh calls the polygon
+    // there (a pool's bed can carry walkable ground polygons).
+    bool UnderLiquid(Player const* p, float x, float y, float z)
+    {
+        Map* m = p->GetMap();
+        if (!m)
+            return false;
+        LiquidData liq{};
+        ZLiquidStatus const zs = m->GetLiquidStatus(p->GetPhaseShift(), x, y, z, map_liquidHeaderTypeFlags::AllLiquids, &liq,
+            std::max(p->GetCollisionHeight(), DEFAULT_COLLISION_HEIGHT));
+        return zs != LIQUID_MAP_NO_WATER && z < liq.level - 1.0f;
+    }
+
+    // A bot in the water whose own path finds no way or stops at once: Detour starts a path on the polygon nearest the bot's height,
+    // and a swimming bot (a yard or two under the surface) can lie nearer to a scrap of walkable polygons on the bed than to the water
+    // layer over it. Deadmines (row 660, deadmines_rhahkzor on dev, 10 Dec): after a fight the tank swam in a pool 2.6 y deep at
+    // (-128.5,-430.2,53.2); the bed there is an island of six walkable polygons (z 52.1-52.6) linked only to each other, the water
+    // polygons at the surface (54.5) are linked to the floor. From the tank's height every path started on the island and ended 1.4 y
+    // off; from the surface over it the path to Rhahk'Zor went on (110 y), and the group stood 120 s. The path from the surface over the
+    // bot is tried and, when it goes on to the goal, sent as one spline from where the bot is. False when the bot is not under the
+    // surface of water or no full path starts there either.
+    bool PathFromWaterSurface(Player* p, float x, float y, float z, bool run)
+    {
+        Map* m = p->GetMap();
+        if (!m || !p->IsAlive() || p->GetTransport() || p->IsFlying())
+            return false;
+        float const px = p->GetPositionX(), py = p->GetPositionY(), pz = p->GetPositionZ();
+        LiquidData liq{};
+        ZLiquidStatus const zs = m->GetLiquidStatus(p->GetPhaseShift(), px, py, pz,
+            map_liquidHeaderTypeFlags::Water | map_liquidHeaderTypeFlags::Ocean, &liq,
+            std::max(p->GetCollisionHeight(), DEFAULT_COLLISION_HEIGHT));
+        // At the surface already (within half a yard), the bot's own path was the surface's.
+        if (zs == LIQUID_MAP_NO_WATER || pz > liq.level - 0.5f)
+            return false;
+        PathGenerator surf(p);
+        if (!::Playerbot::BotMovement::SehSafeCalculatePathFrom(surf, px, py, liq.level, x, y, z))
+            return false;
+        if (surf.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE | PATHFIND_FARFROMPOLY_START))
+            return false;
+        constexpr size_t kMaxSplinePoints = 60;   // as MoveAlongRoute: the rule sends the move again from the cut
+        std::vector<G3D::Vector3> pts;
+        pts.emplace_back(px, py, pz);   // MoveSplineInit puts the bot's own place over point 0
+        for (G3D::Vector3 const& v : surf.GetPath())
+        {
+            if ((v - pts.back()).squaredLength() < 0.2f * 0.2f)
+                continue;
+            pts.push_back(v);
+            if (pts.size() > kMaxSplinePoints)
+                break;
+        }
+        if (pts.size() < 2)
+            return false;
+        static std::mutex s_surfLogMx;
+        static std::unordered_map<uint64, uint32> s_surfLogAt;
+        {
+            uint32 const now = GameTime::GetGameTimeMS();
+            std::lock_guard<std::mutex> lk(s_surfLogMx);
+            uint32& at = s_surfLogAt[p->GetGUID().GetCounter()];
+            if (at == 0 || now - at >= 5000u)
+            {
+                at = now ? now : 1u;
+                TC_LOG_INFO("playerbot.v2", "[water_surface_path] {} at ({:.1f},{:.1f},{:.1f}), {:.1f} y under the water: from the surface "
+                            "({:.1f}) the path to ({:.1f},{:.1f},{:.1f}) goes on ({} points)", p->GetName(), px, py, pz, liq.level - pz,
+                            liq.level, x, y, z, pts.size());
+            }
+        }
+        LaunchRouteSpline(p, std::move(pts), run);
+        return true;
     }
 
     inline uint64 PathDestKey(uint32 map_id, float x, float y, float z)
@@ -1092,6 +1161,34 @@ uint32 CastBlockedByOwnState(Player* p, SpellInfo const* info)
 }
 }
 
+namespace
+{
+// Every item and the money of an open loot into the bot's bags: a bot has no client to click them. Used for chests, herb and ore
+// nodes, the fishing bobber (TakeGameObjectLoot) and picked pockets.
+void TakeAllLoot(Player* p, Loot* loot)
+{
+    if (loot->isLooted() && loot->items.empty() && loot->gold == 0)
+        return;
+    ObjectGuid lootOwnerGuid = loot->GetOwnerGUID();
+    for (uint8 slot = 0; slot < loot->items.size(); ++slot)
+    {
+        // Same FFA fix as API::loot_corpse: chests are FFA, so a looted item's state lives in the per-player ffaItem, not the
+        // shared it->is_looted; without checking it the bot re-loots the chest every tick and the GO never reaches
+        // GO_JUST_DEACTIVATED.
+        NotNormalLootItem* ffaItem = nullptr;
+        LootItem* it = loot->LootItemInSlot(slot, p, &ffaItem);
+        if (!it || it->is_looted || it->is_blocked) continue;
+        if (ffaItem && ffaItem->is_looted) continue;
+        p->StoreLootItem(lootOwnerGuid, slot, loot);
+    }
+    if (loot->gold > 0)
+    {
+        p->ModifyMoney(loot->gold);
+        loot->gold = 0;
+    }
+}
+} // namespace
+
 Result API::cast_spell(uint32 spell_id, ObjectGuid target, bool exact_rank)
 {
     if (!p_) return Result::Other;
@@ -1118,6 +1215,16 @@ Result API::cast_spell(uint32 spell_id, ObjectGuid target, bool exact_rank)
     uint32 const requested_id = spell_id;
     if (!exact_rank || !p_->HasSpell(spell_id))
         spell_id = HighestKnownRank(p_, spell_id);
+    // Fishing throws the bobber straight ahead: a player turns to the water first, so does the bot (idle:fishing only casts where
+    // the builder found water).
+    if (IsFishingCast(spell_id))
+    {
+        float angle = 0.f;
+        if (!FishingWaterAngle(p_, spell_id, angle))
+            return Result::InvalidTarget;
+        p_->SetFacingTo(angle);
+        p_->Relocate(p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ(), angle);
+    }
     // [cast_rank] (playtest, 2026-10-08: confirm every damage spell goes out at the top known rank): per bot and requested spell, at most one
     // line a minute, "requested -> cast".
     {
@@ -1374,7 +1481,8 @@ Result API::cast_spell(uint32 spell_id, ObjectGuid target, bool exact_rank)
     // A bot that drank or sat and now casts stands up first, as a client does when its player casts (the drink aura ends on the
     // cast, the sitting pose did not: the owner saw the priest heal kneeling). Food / drink spells themselves sit the bot, so they are
     // left alone. [stand_state] logs each change, at most one line per bot per 5 s.
-    if (p_->GetStandState() == UNIT_STAND_STATE_SIT || p_->GetStandState() == UNIT_STAND_STATE_KNEEL)
+    if (p_->GetStandState() == UNIT_STAND_STATE_SIT || p_->GetStandState() == UNIT_STAND_STATE_KNEEL
+        || p_->GetStandState() == UNIT_STAND_STATE_SLEEP)
         if (!info->HasAura(SPELL_AURA_MOD_POWER_REGEN) && !info->HasAura(SPELL_AURA_MOD_REGEN))
         {
             static std::unordered_map<uint64, uint32> s_stand_log;
@@ -1384,7 +1492,7 @@ Result API::cast_spell(uint32 spell_id, ObjectGuid target, bool exact_rank)
             {
                 last = now_ms ? now_ms : 1u;
                 TC_LOG_INFO("playerbot.v2", "[stand_state] {} stands up (was {}) to cast {}", p_->GetName(),
-                            p_->GetStandState() == UNIT_STAND_STATE_KNEEL ? "kneeling" : "sitting", spell_id);
+                            p_->GetStandState() == UNIT_STAND_STATE_KNEEL ? "kneeling" : p_->GetStandState() == UNIT_STAND_STATE_SLEEP ? "lying down" : "sitting", spell_id);
             }
             p_->SetStandState(UNIT_STAND_STATE_STAND);
         }
@@ -1414,6 +1522,20 @@ Result API::cast_spell(uint32 spell_id, ObjectGuid target, bool exact_rank)
     {
         LogCastWhileMoving(p_, "casts", spell_id);
         Diagnostics::Parity::NoteCast(p_, spell_id);
+        // Pick Pocket opened the mob's pockets (Spell::EffectPickPocket, the cast is instant): take what is in them, as a player clicks
+        // the loot window, and close it so the rogue can open on the mob.
+        if (info && info->HasEffect(SPELL_EFFECT_PICKPOCKET) && tu)
+            if (Creature* mark = tu->ToCreature(); mark && mark->m_loot && mark->m_loot->loot_type == LOOT_PICKPOCKETING)
+            {
+                Loot* loot = mark->m_loot.get();
+                uint64 const gold = loot->gold;
+                std::size_t const items = loot->items.size();
+                TakeAllLoot(p_, loot);
+                if (WorldSession* sess = p_->GetSession(); sess && p_->GetLootByWorldObjectGUID(mark->GetGUID()))
+                    sess->DoLootRelease(loot);
+                TC_LOG_INFO("playerbot.v2", "[pickpocket] {} picks {} ({}): {} copper, {} item(s)", p_->GetName(), mark->GetName(),
+                            mark->GetEntry(), gold, items);
+            }
     }
     if (sr != SPELL_CAST_OK)
     {
@@ -1624,7 +1746,23 @@ bool API::follow_drop_acted() const
     return it != s_followDropActive.end() && GameTime::GetGameTimeMS() < it->second;
 }
 
-Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop, bool follow_drop)
+// [path_fail] pacing: one line per bot every 15 s (21,800 an hour on a 500-bot run, stress3fix 12-09). The lines of the same
+// failure (the outcome line and the Incomplete detail) are written together; the skipped ones also skip the poly probes the
+// line runs, which cost more than the write. Map threads call this side by side, hence the lock.
+static bool PathFailLogDue(uint64 bot_guid)
+{
+    static std::mutex mx;
+    static std::unordered_map<uint64, uint32> last_ms;
+    uint32 const now = GameTime::GetGameTimeMS();
+    std::lock_guard<std::mutex> lock(mx);
+    uint32& at = last_ms[bot_guid];
+    if (at != 0 && now - at < 15000u)
+        return false;
+    at = now ? now : 1u;
+    return true;
+}
+
+Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop, bool follow_drop, float max_walk)
 {
     if (!p_) return Result::Other;
     if (p_->IsAlive())
@@ -2250,6 +2388,33 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
     // straddle the __try (PathGenerator's destructor lands after this).
     bool path_ok = SehSafeCalculatePath(path, x, y, z);
     PathType pt = path.GetPathType();
+    // A short step asked with a walking limit (max_walk, see the header): a path that goes the long way round is not that step, and
+    // neither is a spot behind a wall (no line of sight from the bot to where the path ends), whatever way the navmesh found to it.
+    if (max_walk > 0.f && path_ok && !(pt & PATHFIND_NOPATH))
+    {
+        Movement::PointsArray const& walk = path.GetPath();
+        float walk_len = 0.f;
+        for (size_t i = 1; i < walk.size(); ++i)
+            walk_len += (walk[i] - walk[i - 1]).length();
+        // Seen at the path's end, where the bot will stand (IsWithinLOS adds the bot's height at both ends), not at the asked point: the
+        // asked z is often the bot's own, inside a slope or a step, and a path that stops short of the spot never goes there.
+        G3D::Vector3 const end = walk.empty() ? G3D::Vector3(x, y, z) : walk.back();
+        bool const behind_wall = !p_->IsWithinLOS(end.x, end.y, end.z);   // every model counts: cell bars are a wall for this
+        if (behind_wall || walk_len > max_walk)
+        {
+            thread_local std::unordered_map<uint64, uint32> s_detourLogAt;   // log throttle only (map threads)
+            uint32 const dnow = GameTime::GetGameTimeMS();
+            uint32& dat = s_detourLogAt[p_->GetGUID().GetCounter()];
+            if (dat == 0 || dnow - dat >= 5000u)
+            {
+                dat = dnow ? dnow : 1u;
+                TC_LOG_INFO("playerbot.v2", "[move_detour] {} refused a step to ({:.1f},{:.1f},{:.1f}): {}, {:.1f} y straight, {:.1f} y walking "
+                            "(limit {:.1f} y)", p_->GetName(), x, y, z, behind_wall ? "behind a wall" : "the long way round",
+                            p_->GetExactDist(x, y, z), walk_len, max_walk);
+            }
+            return Result::Locked;
+        }
+    }
     // Outcome enum mirrors PerfCounters::PathOutcome Ã¢Â€Â” order:
     // 0=Ok, 1=NoPath, 2=FarFromPolyStart, 3=FarFromPolyEnd, 4=Incomplete, 5=Short.
     // Per-failure diagnostic. We already counter-aggregate via
@@ -2260,7 +2425,11 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
     // and the outcome. Only fires on FAILURE outcomes so the success
     // hot path stays silent. Even on a busy fleet that's <100 lines
     // per minute.
+    bool path_fail_logged = false;
     auto log_path_fail = [&](char const* outcome) {
+        if (!PathFailLogDue(p_->GetGUID().GetCounter()))
+            return;
+        path_fail_logged = true;
         Map* mm = p_->GetMap();
         bool src_water = false;
         // Classify the destination through the shared water gate so the
@@ -2558,6 +2727,8 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
         // recovery never engaged on the first attempts.
         if (TrySwimLeg(x, y, z, run))
             return Result::Ok;
+        if (PathFromWaterSurface(p_, x, y, z, run))
+            return Result::Ok;
         Map* const wmap = p_->GetMap();
         const bool src_in_liquid = wmap && wmap->GetLiquidStatus(
             p_->GetPhaseShift(), p_->GetPositionX(), p_->GetPositionY(),
@@ -2597,7 +2768,9 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
             // One yard, not three: a bot in lava two or three yards off the bank is exactly the one that must step out. Ragnaros 2026-10-13
             // 650994ea: a healer stood 85 s in the magma at the platform's edge, 2.8 y from the dry point its raid order named, hurt every
             // second and healed back by the others, and did not move once.
-            if (navpt && exd2 > 1.0f * 1.0f)
+            // Dry footing only: a walkable polygon on the bed of the water the bot is in is no exit (row 660: the tank was sent to the
+            // bed 1 y under it 74 times and lifted back to the surface each time).
+            if (navpt && exd2 > 1.0f * 1.0f && !UnderLiquid(p_, exit_pt.GetPositionX(), exit_pt.GetPositionY(), exit_pt.GetPositionZ()))
             {
                 p_->GetMotionMaster()->MovePoint(
                     0, exit_pt.GetPositionX(), exit_pt.GetPositionY(),
@@ -2851,9 +3024,10 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
         if (forward_progress < kMinForwardProgressYards)
         {
             log_path_fail("Incomplete");
-            TC_LOG_INFO("playerbot.v2",
-                "[path_fail] {} Incomplete forward_progress={:.1f}y (cur_to_dst={:.1f} end_to_dst={:.1f})",
-                p_->GetName(), forward_progress, cur_to_dst, end_to_dst);
+            if (path_fail_logged)
+                TC_LOG_INFO("playerbot.v2",
+                    "[path_fail] {} Incomplete forward_progress={:.1f}y (cur_to_dst={:.1f} end_to_dst={:.1f})",
+                    p_->GetName(), forward_progress, cur_to_dst, end_to_dst);
         }
 
         if (forward_progress < kMinForwardProgressYards)
@@ -2898,6 +3072,8 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
             // the bed 9 y below; the path stopped at the surface above them, and the mage stood there 45 s while the group moved on).
             if (TrySwimLeg(x, y, z, run))
                 return Result::Ok;
+            if (PathFromWaterSurface(p_, x, y, z, run))
+                return Result::Ok;
             {
                 Map* const nwmap = p_->GetMap();
                 const bool ns_in_liquid = nwmap && nwmap->GetLiquidStatus(
@@ -2916,7 +3092,8 @@ Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop,
                         const float nexdz = nexit.GetPositionZ() - p_->GetPositionZ();
                         // 3D (incl. vertical) Ã¢Â€Â” the dock/pier exit can be almost
                         // straight up (small XY, large Z); XY-only rejected it.
-                        if (nexdx * nexdx + nexdy * nexdy + nexdz * nexdz > 3.0f * 3.0f)
+                        if (nexdx * nexdx + nexdy * nexdy + nexdz * nexdz > 3.0f * 3.0f &&
+                            !UnderLiquid(p_, nexit.GetPositionX(), nexit.GetPositionY(), nexit.GetPositionZ()))   // dry footing only
                         {
                             p_->GetMotionMaster()->MovePoint(
                                 0, nexit.GetPositionX(), nexit.GetPositionY(),
@@ -3829,6 +4006,12 @@ Result API::start_attack(ObjectGuid target, uint8 avoid_school_mask)
     if (tu == p_) return Result::InvalidTarget;
     if (!tu->IsAlive()) return Result::InvalidTarget;
 
+    // Combat chase bypasses move_to. A target on shore cannot be followed
+    // while the passenger coordinates are relative to a scheduled ship.
+    if (TransportBase const* ship = p_->GetTransport();
+        ship && ship->GetTransportGUID().IsMOTransport() && tu->GetTransport() != ship)
+        return Result::ServerRefused;
+
     // Friendly-fire gate. Unit::Attack() itself never validates hostility Ã¢Â€Â”
     // it happily arms the swing timer against a groupmate Ã¢Â€Â” and the spell
     // engine only rejects at cast time (BAD_TARGETS), so a friendly victim
@@ -3842,6 +4025,28 @@ Result API::start_attack(ObjectGuid target, uint8 avoid_school_mask)
     {
         if (p_->GetVictim() == tu)
         {
+            // [victim_trace]: the bot's own victim turned unattackable (evading, immune, feigned). Once per 3 s per bot.
+            static std::mutex sDropLogMutex;
+            static std::unordered_map<uint64, uint32> sDropLog;
+            uint32 const now = getMSTime();
+            bool log_now = false;
+            {
+                std::lock_guard<std::mutex> lock(sDropLogMutex);
+                if (sDropLog.size() > 4096)
+                    sDropLog.clear();
+                uint32& last = sDropLog[p_->GetGUID().GetCounter()];
+                if (!last || now - last > 3000u)
+                {
+                    last = now;
+                    log_now = true;
+                }
+            }
+            if (log_now)
+            {
+                Creature const* c = tu->ToCreature();
+                TC_LOG_INFO("playerbot.v2", "[victim_trace] {} stops {} (entry {}) in start_attack: not a valid attack target (evading {} unit flags 0x{:X})",
+                            p_->GetName(), tu->GetGUID().ToString(), tu->GetEntry(), int(c && c->IsEvadingAttacks()), uint32(*tu->m_unitData->Flags));
+            }
             p_->AttackStop();
             p_->SetSelection(ObjectGuid::Empty);
         }
@@ -4386,6 +4591,62 @@ Result API::cancel_cast()
     return Result::Ok;
 }
 
+namespace
+{
+    // Wet: no footing at the point but water over the bot's head (or no floor at all), measured from the floor under the leader's
+    // height (a dock's planks, a jetty, the ground). The point's own z is not used: the core's allowed z for a unit that can swim is
+    // the water's surface, where the liquid status reads "water walk", not "in water", so a slot off the end of the Western Strand
+    // dock passed as dry and the bot walked to the sea bed 20 y under it (dockfollow r4, Ormel, "[ground] move_to z hint=6.3
+    // ground=-14.1").
+    bool FollowPointWet(Player const* bot, Unit const* leader, float x, float y)
+    {
+        float const floor = leader->GetMapHeight(x, y, leader->GetPositionZ() + 2.0f);
+        if (floor <= INVALID_HEIGHT)
+            return true;
+        ZLiquidStatus const st = leader->GetMap()->GetLiquidStatus(leader->GetPhaseShift(), x, y, floor, {}, nullptr, bot->GetCollisionHeight());
+        return (st & LIQUID_MAP_UNDER_WATER) != 0;
+    }
+}
+
+// The follow angle (relative to the leader's facing, 0 = in front, pi = behind) whose point is not in the water, for a leader on dry
+// footing; the angle asked for when it is dry, when the leader is in the water himself, or when no candidate is dry. A changed angle
+// logs [follow_dry] once a minute per bot.
+float API::DryFollowAngle(Unit const* leader, float& distance, float angle_radians) const
+{
+    if (!p_ || !leader || leader->GetMap() != p_->GetMap() || leader->IsInWater() || leader->IsFlying())
+        return angle_radians;
+    auto wet = [&](float dist, float rel)
+    {
+        // the point as the formation slot and the follow place it: dist from the leader at rel from his facing
+        float const a = leader->ToAbsoluteAngle(rel);
+        return FollowPointWet(p_, leader, leader->GetPositionX() + dist * std::cos(a), leader->GetPositionY() + dist * std::sin(a));
+    };
+    if (!wet(distance, angle_radians))
+        return angle_radians;
+    float const asked_distance = distance;
+    float const tries[] = { float(M_PI), float(M_PI) - 0.6f, float(M_PI) + 0.6f, 0.0f };
+    for (float const d : { distance, std::max(1.0f, distance * 0.5f) })
+        for (float const rel : tries)
+        {
+            float const a = Position::NormalizeOrientation(rel);
+            if (wet(d, a))
+                continue;
+            distance = d;
+            thread_local std::unordered_map<uint64, uint32> s_dryLogMs;
+            uint32 const now_ms = GameTime::GetGameTimeMS();
+            uint32& last = s_dryLogMs[p_->GetGUID().GetCounter()];
+            if (!last || now_ms - last >= 60000u)
+            {
+                last = now_ms;
+                TC_LOG_INFO("playerbot.v2", "[follow_dry] {} follows {} at {:.1f} y, angle {:.2f} (asked {:.1f} y, {:.2f}: in the water) at ({:.1f},{:.1f},{:.1f}) map {}",
+                            p_->GetName(), leader->GetName(), d, a, asked_distance, angle_radians, leader->GetPositionX(),
+                            leader->GetPositionY(), leader->GetPositionZ(), leader->GetMapId());
+            }
+            return a;
+        }
+    return angle_radians;
+}
+
 Result API::follow(ObjectGuid leader, float distance, float angle_radians)
 {
     if (!p_) return Result::Other;
@@ -4401,6 +4662,11 @@ Result API::follow(ObjectGuid leader, float distance, float angle_radians)
     // (relative_angle, tolerance) ctor; the tolerance is how much the
     // bot may deviate before re-aligning. ~0.5 rad keeps the slot
     // visually stable without re-pathing every yard.
+    // A slot in the water beside a leader on dry footing (a dock, a jetty, a bridge, a lake shore) is not taken: the follow point there
+    // put four of six party bots into the water beside the Shen'dar Village dock (Zephras Isle, Discord 10 Dec, row 651) and the rest ran
+    // to and fro on the planks. The first dry point of: the slot asked for, behind the leader, either back corner, in front of him,
+    // then the same at half the distance. A leader who swims himself keeps the slot asked for.
+    angle_radians = DryFollowAngle(target, distance, angle_radians);
     ChaseAngle const angle(angle_radians, 0.5f);
 
     // Idempotent re-follow. Rules (ingroup:follow_recall, escort/off-tank
@@ -4426,6 +4692,27 @@ Result API::follow(ObjectGuid leader, float distance, float angle_radians)
 
     p_->GetMotionMaster()->MoveFollow(target, distance, angle);
     return Result::Ok;
+}
+
+Result API::formation_slot_walk(ObjectGuid leader, float distance, float angle_radians, float& angle_out, float& distance_out)
+{
+    angle_out = angle_radians;
+    distance_out = distance;
+    if (!p_) return Result::Other;
+    if (!p_->IsAlive()) return Result::Locked;
+    if (leader.IsEmpty() || leader == p_->GetGUID()) return Result::InvalidTarget;
+    Unit* target = ObjectAccessor::GetUnit(*p_, leader);
+    if (!target || target->GetMap() != p_->GetMap()) return Result::InvalidTarget;
+
+    // A slot past the edge of a dock or a jetty: the walk went to the sea bed under it (move_to finds the ground under the owner's
+    // height, 20+ y down off the Western Strand dock), the bot swam to the shore, and the formation's stuck fallback and the slot walk
+    // took turns from there (dockfollow r3, row 651). The same dry choice as the follow.
+    float const dry_angle = DryFollowAngle(target, distance, angle_radians);
+    angle_out = dry_angle;
+    distance_out = distance;
+    float const a = target->GetOrientation() + dry_angle;
+    return move_to(target->GetPositionX() + distance * std::cos(a), target->GetPositionY() + distance * std::sin(a), target->GetPositionZ(),
+                   /*run*/ true);
 }
 
 char const* API::MountDisplayProblem(uint32 spell_id, uint32* display_out)
@@ -5287,8 +5574,31 @@ Result API::release_corpse()
     }
     TC_LOG_DEBUG("playerbot.api", "[API::release_corpse] {} releasing Ã¢Â€Â” BuildPlayerRepop + RepopAtGraveyard from ({:.1f},{:.1f},{:.1f})",
         p_->GetName(), p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ());
+    // A teleport still in progress refuses the repop's teleport (Player::TeleportTo answers false while the teleport state is not
+    // NotTeleporting), and the ghost is left standing on its own corpse: issue #15, 2026-12-06, 430 releases on dev in a day, every
+    // one "reached its corpse (0y)" two seconds later and back on its feet in the fight that killed it. Release once the teleport has
+    // landed; State_Dead asks again 4 s later while the bot is no ghost.
+    if (p_->GetTeleportState() != TeleportState::NotTeleporting)
+    {
+        TC_LOG_INFO("playerbot.v2", "[release] {} release held: a teleport is in progress (state {}) at ({:.1f},{:.1f},{:.1f}) map {}",
+            p_->GetName(), uint32(p_->GetTeleportState()), p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ(), p_->GetMapId());
+        return Result::NotReady;
+    }
+    float const rel_x = p_->GetPositionX(), rel_y = p_->GetPositionY(), rel_z = p_->GetPositionZ();
     p_->BuildPlayerRepop();
     p_->RepopAtGraveyard();
+    {
+        // Where the release sends the ghost: the teleport destination while it waits for its ack, else where it stands now.
+        Position const dest = p_->IsBeingTeleportedNear() ? Position(p_->GetTeleportDest().Location) : p_->GetPosition();
+        float const moved = std::sqrt((dest.GetPositionX() - rel_x) * (dest.GetPositionX() - rel_x) +
+                                      (dest.GetPositionY() - rel_y) * (dest.GetPositionY() - rel_y));
+        TC_LOG_INFO("playerbot.v2", "[release] {} released at ({:.1f},{:.1f},{:.1f}) map {}: ghost {}, sent {:.0f} y to ({:.1f},{:.1f},{:.1f}) "
+            "map {}, teleport state {}, corpse {}",
+            p_->GetName(), rel_x, rel_y, rel_z, p_->GetMapId(), int(p_->HasPlayerFlag(PLAYER_FLAGS_GHOST)), moved,
+            dest.GetPositionX(), dest.GetPositionY(), dest.GetPositionZ(),
+            p_->IsBeingTeleportedFar() ? int32(p_->GetTeleportDest().Location.GetMapId()) : int32(p_->GetMapId()),
+            uint32(p_->GetTeleportState()), int(p_->HasCorpse()));
+    }
     TC_LOG_DEBUG("playerbot.api", "[API::release_corpse] {} after release Ã¢Â€Â” alive={} hasCorpse={} pos=({:.1f},{:.1f},{:.1f})",
         p_->GetName(), p_->IsAlive(), p_->HasCorpse(),
         p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ());
@@ -5465,10 +5775,24 @@ Result API::spirit_resurrect()
     }
     // Ensure the bot has released first; the spirit-healer flow assumes the
     // ghost has already reached a graveyard. release_corpse is idempotent.
+    // Not while a teleport is still in progress: the repop's teleport would be refused and the bot stood up again where it died, in
+    // the fight that killed it (issue #15, dev 2026-12-06: Bonradak revived on the same spot of Stranglethorn and died every 6 s).
+    if (p_->GetTeleportState() != TeleportState::NotTeleporting)
+    {
+        TC_LOG_INFO("playerbot.v2", "[release] {} spirit resurrect held: a teleport is in progress (state {}) at ({:.1f},{:.1f},{:.1f}) map {}",
+            p_->GetName(), uint32(p_->GetTeleportState()), p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ(), p_->GetMapId());
+        return Result::NotReady;
+    }
     if (!p_->HasPlayerFlag(PLAYER_FLAGS_GHOST))
     {
+        float const rel_x = p_->GetPositionX(), rel_y = p_->GetPositionY();
         p_->BuildPlayerRepop();
         p_->RepopAtGraveyard();
+        Position const dest = p_->IsBeingTeleportedNear() ? Position(p_->GetTeleportDest().Location) : p_->GetPosition();
+        TC_LOG_INFO("playerbot.v2", "[release] {} spirit resurrect from ({:.1f},{:.1f}) map {}: sent {:.0f} y to the graveyard, teleport state {}",
+            p_->GetName(), rel_x, rel_y, p_->GetMapId(),
+            std::sqrt((dest.GetPositionX() - rel_x) * (dest.GetPositionX() - rel_x) + (dest.GetPositionY() - rel_y) * (dest.GetPositionY() - rel_y)),
+            uint32(p_->GetTeleportState()));
     }
     p_->ResurrectPlayer(0.5f, /*applySickness*/ true);
     p_->DurabilityLossAll(0.25f, true);
@@ -6476,6 +6800,7 @@ Result API::sell_item_by_slot(ObjectGuid npc, uint8 bag, uint8 slot, uint8 count
     if (!vendor) return Result::InvalidTarget;
     Item* item = p_->GetItemByPos(bag, slot);
     if (!item) return Result::InvalidTarget;
+    if (::Playerbot::V2::GuildOrders::Holds(p_->GetGUID().GetCounter(), item->GetEntry())) return Result::Locked;   // kept for a guild order
     const uint32 amount = (count == 0) ? item->GetCount() : std::min<uint32>(count, item->GetCount());
     auto sell = p_->SellItemToVendor(item, amount);
     if (!sell) return Result::ServerRefused;
@@ -6767,6 +7092,7 @@ static bool BotOutclassedBagGear(Player* p, Item* it, ItemTemplate const* tmpl)
 static bool IsBagRot(Player* p, Item* it, ItemTemplate const* tmpl, bool bags_tight)
 {
     if (!p || !it || !tmpl || it->IsNotEmptyBag()) return false;
+    if (::Playerbot::V2::GuildOrders::Holds(p->GetGUID().GetCounter(), tmpl->GetId())) return false;   // kept for a guild order
     const uint32 quality = tmpl->GetQuality();
     if (quality == ITEM_QUALITY_POOR)
     {
@@ -7206,7 +7532,33 @@ Result API::use_item_by_slot(uint8 bag, uint8 slot, ObjectGuid target)
 {
     if (!p_) return Result::Other;
     if (!p_->IsAlive()) return Result::Locked;
-    return UseItemImpl(p_, p_->GetItemByPos(bag, slot), target);
+    Item* item = p_->GetItemByPos(bag, slot);
+    // An item with loot inside (a clam, a sack, a picked lockbox) opens like a player's right-click (CMSG_OPEN_ITEM through the
+    // session's own handler, which checks the lock and rolls the loot); the bot then takes the loot and closes it, which destroys the
+    // emptied item (DoLootRelease, LOOT_ITEM).
+    if (item && item->GetTemplate() && item->GetTemplate()->HasFlag(ITEM_FLAG_HAS_LOOT) && !item->IsWrapped())
+    {
+        WorldSession* sess = p_->GetSession();
+        if (!sess) return Result::Other;
+        if (item->GetTemplate()->GetLockID() && item->IsLocked()) return Result::Locked;
+        uint32 const entry = item->GetEntry();
+        WorldPackets::Spells::OpenItem open{ WorldPacket(CMSG_OPEN_ITEM) };
+        open.Slot = bag;
+        open.PackSlot = slot;
+        sess->HandleOpenItemOpcode(open);
+        Item* opened = p_->GetItemByPos(bag, slot);
+        if (!opened || opened->GetEntry() != entry || !opened->m_loot)
+            return Result::ServerRefused;
+        Loot* loot = opened->m_loot.get();
+        uint64 const gold = loot->gold;
+        std::size_t const items = loot->items.size();
+        TakeAllLoot(p_, loot);
+        if (p_->GetLootByWorldObjectGUID(opened->GetGUID()))
+            sess->DoLootRelease(loot);
+        TC_LOG_INFO("playerbot.v2", "[open_item] {} opens item {}: {} copper, {} item(s)", p_->GetName(), entry, gold, items);
+        return Result::Ok;
+    }
+    return UseItemImpl(p_, item, target);
 }
 
 Result API::loot_corpse(ObjectGuid corpse, bool quest_items_only)
@@ -7216,10 +7568,21 @@ Result API::loot_corpse(ObjectGuid corpse, bool quest_items_only)
     Creature* c = ObjectAccessor::GetCreature(*p_, corpse);
     if (!c || !c->IsInWorld() || c->IsAlive()) return Result::InvalidTarget;
     constexpr float kLootRange = 11.0f;   // matches AELootCreatureCheck::LootDistance
-    if (p_->GetDistance(c) > kLootRange) return Result::OutOfRange;
 
     Loot* loot = c->GetLootForPlayer(p_);
     if (!loot) return Result::InvalidTarget;
+    // A bot a player leads that is the corpse's round-robin looter, with nothing of its own on it: it closes the loot as a player who
+    // looks and takes nothing does, so the player may loot it all and skin it (WorldSession::DoLootRelease clears the round-robin
+    // looter and tells the group). From any distance: the release does not need the bot at the corpse.
+    if (quest_items_only && !loot->isLooted() && loot->roundRobinPlayer == p_->GetGUID() && p_->GetDistance(c) > kLootRange)
+    {
+        if (WorldSession* sess = p_->GetSession())
+            sess->DoLootRelease(loot);
+        TC_LOG_INFO("playerbot.v2", "[loot_handover] {} corpse={} entry={} round-robin loot left to the group ({:.0f} y away)", p_->GetName(),
+                    corpse.GetCounter(), c->GetEntry(), p_->GetDistance(c));
+        return Result::Ok;
+    }
+    if (p_->GetDistance(c) > kLootRange) return Result::OutOfRange;
     if (loot->isLooted() && loot->items.empty() && loot->gold == 0)
         return Result::InvalidTarget;
 
@@ -7485,26 +7848,7 @@ void TakeGameObjectLoot(Player* p, GameObject* obj, ObjectGuid go_guid)
     Loot* loot = obj->GetLootForPlayer(p);
     if (!loot)
         return;
-    if (!loot->isLooted() || !loot->items.empty() || loot->gold != 0)
-    {
-        ObjectGuid lootOwnerGuid = loot->GetOwnerGUID();
-        for (uint8 slot = 0; slot < loot->items.size(); ++slot)
-        {
-            // Same FFA fix as API::loot_corpse: chests are FFA, so a looted item's state lives in the per-player ffaItem, not the
-            // shared it->is_looted; without checking it the bot re-loots the chest every tick and the GO never reaches
-            // GO_JUST_DEACTIVATED.
-            NotNormalLootItem* ffaItem = nullptr;
-            LootItem* it = loot->LootItemInSlot(slot, p, &ffaItem);
-            if (!it || it->is_looted || it->is_blocked) continue;
-            if (ffaItem && ffaItem->is_looted) continue;
-            p->StoreLootItem(lootOwnerGuid, slot, loot);
-        }
-        if (loot->gold > 0)
-        {
-            p->ModifyMoney(loot->gold);
-            loot->gold = 0;
-        }
-    }
+    TakeAllLoot(p, loot);
     // The real release, as API::loot_corpse does: SendLootRelease alone is only a packet, so a looted chest or quest object
     // stayed opened (GO_ACTIVATED) and never despawned or respawned; every player who clicked it later got an empty window
     // (Discord 2026-10-27).
@@ -7780,6 +8124,24 @@ Result API::use_game_object(ObjectGuid go_guid)
             return Result::Ok;
         }
     }
+    // The bot's own fishing bobber (idle:fishing): a player clicks it when it splashes, from the bank where they cast it. Use takes the
+    // catch roll and opens the loot (GameObject::Use, FISHINGNODE); the bot has no client to take it, so the catch goes to the bags here.
+    if (Map* fmap = p_->GetMap())
+        if (GameObject* bobber = fmap->GetGameObject(go_guid);
+            bobber && bobber->GetGoType() == GAMEOBJECT_TYPE_FISHINGNODE && bobber->GetOwnerGUID() == p_->GetGUID())
+        {
+            if (bobber->getLootState() != GO_READY)
+                return Result::NotReady;
+            bobber->Use(p_);
+            if (p_->GetLootGUID() == go_guid)
+            {
+                TakeGameObjectLoot(p_, bobber, go_guid);
+                TC_LOG_INFO("playerbot.v2", "[fishing] {} reeled in a catch", p_->GetName());
+            }
+            else
+                TC_LOG_INFO("playerbot.v2", "[fishing] {} reeled in nothing", p_->GetName());
+            return Result::Ok;
+        }
     GameObject* obj = p_->GetGameObjectIfCanInteractWith(go_guid);
     // [bg_use_diag] TEMP Ã¢Â€Â” verify BG flag/node use (pickup vs cap).
     if (Map* dmap2 = p_->GetMap())
@@ -8589,9 +8951,81 @@ bool IsItemRenderableInSlot(uint32 itemId, uint8 slot)
         TransmogMgr::GetDefaultItemModifiedAppearance(itemId) != nullptr;
 }
 
+bool IsFishingCast(uint32 spell_id)
+{
+    SpellInfo const* si = spell_id ? sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE) : nullptr;
+    if (!si)
+        return false;
+    for (SpellEffectInfo const& eff : si->GetEffects())
+        if (eff.TargetA.GetTarget() == TARGET_DEST_CASTER_FISHING || eff.TargetB.GetTarget() == TARGET_DEST_CASTER_FISHING)
+            return true;
+    return false;
+}
+
+uint32 KnownFishingCast(Player const* p)
+{
+    if (!p)
+        return 0;
+    for (auto const& [spell_id, ps] : p->GetSpellMap())
+        if (ps.state != PLAYERSPELL_REMOVED && ps.active && !ps.disabled && IsFishingCast(spell_id))
+            return spell_id;
+    return 0;
+}
+
+bool FishingWaterAngle(Player const* p, uint32 spell_id, float& angle)
+{
+    SpellInfo const* si = p && p->IsInWorld() ? sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE) : nullptr;
+    Map* map = p ? p->GetMap() : nullptr;
+    if (!si || !map)
+        return false;
+    float const px = p->GetPositionX(), py = p->GetPositionY(), pz = p->GetPositionZ();
+    if (map->GetLiquidStatus(p->GetPhaseShift(), px, py, pz, {}, nullptr, p->GetCollisionHeight()) != LIQUID_MAP_NO_WATER)
+        return false;   // already in the water: fish from the bank
+    auto [min_d, max_d] = si->GetMinMaxRange(true);
+    if (max_d <= 0.f)
+        return false;
+    min_d = std::max(min_d, 1.0f);
+    float const spread = float(M_PI) * 17.5f / 180.f;
+    // The facing nearest the one the bot has first, so a bot already at the water turns as little as it can.
+    float const start = p->GetOrientation();
+    for (int step = 0; step < 16; ++step)
+    {
+        float const turn = float((step + 1) / 2) * float(M_PI) / 8.f * (step % 2 ? 1.f : -1.f);
+        float const a = Position::NormalizeOrientation(start + turn);
+        bool all_wet = true;
+        for (float da : { -spread, 0.f, spread })
+        {
+            for (float d : { min_d, (min_d + max_d) * 0.5f, max_d })
+            {
+                float const x = px + std::cos(a + da) * d, y = py + std::sin(a + da) * d;
+                float const ground = p->GetMapHeight(x, y, pz);
+                LiquidData liquid;
+                if (map->GetLiquidStatus(p->GetPhaseShift(), x, y, pz, {}, &liquid, p->GetCollisionHeight()) == LIQUID_MAP_NO_WATER
+                    || liquid.level <= ground + 0.75f || std::fabs(liquid.level - pz) > 6.0f)
+                {
+                    all_wet = false;
+                    break;
+                }
+            }
+            if (!all_wet)
+                break;
+        }
+        if (all_wet)
+        {
+            angle = a;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsItemRenderableInSlot(Item const* item, Player const* owner, uint8 slot)
 {
     if (!item || !owner || !SlotReachesModel(slot))
+        return true;
+    // A libram, totem or idol in the ranged slot is never drawn, and the client data has no appearance for any of the 65 relics
+    // (ItemModifiedAppearance 12.x): the gear heal took every worn relic off into the bags, a player's own alt's too (Discord 12-10).
+    if (item->GetTemplate() && item->GetTemplate()->GetInventoryType() == INVTYPE_RELIC)
         return true;
     // Same pair Player::SetVisibleItemSlot sends; GetItemModifiedAppearance
     // falls back to modifier 0 itself.
@@ -10680,6 +11114,7 @@ Result API::auction_sell_item(ObjectGuid auctioneer, ObjectGuid item_guid,
 
     Item* item = p_->GetItemByGuid(item_guid);
     if (!item) return Result::NotKnown;
+    if (::Playerbot::V2::GuildOrders::Holds(p_->GetGUID().GetCounter(), item->GetEntry())) return Result::Locked;   // kept for a guild order
     if (item->GetTemplate()->GetMaxStackSize() > 1) return Result::Locked;   // commodity
     if (sAuctionMgr->GetAItem(item->GetGUID())) return Result::Locked;        // already in AH
     if (!item->CanBeTraded()) return Result::Locked;
@@ -10743,6 +11178,7 @@ Result API::auction_sell_commodity(ObjectGuid auctioneer, ObjectGuid item_guid,
     Item* item = p_->GetItemByGuid(item_guid);
     if (!item) return Result::NotKnown;
     if (item->GetTemplate()->GetMaxStackSize() == 1) return Result::Locked;   // single items use auction_sell_item
+    if (::Playerbot::V2::GuildOrders::Holds(p_->GetGUID().GetCounter(), item->GetEntry())) return Result::Locked;   // kept for a guild order
     if (sAuctionMgr->GetAItem(item->GetGUID()) || !item->CanBeTraded() || item->IsNotEmptyBag()
         || item->GetTemplate()->HasFlag(ITEM_FLAG_CONJURED) || *item->m_itemData->Expiration)
         return Result::Locked;

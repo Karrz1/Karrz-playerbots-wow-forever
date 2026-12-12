@@ -129,6 +129,15 @@ public:
     // isolation. The sell side (idle:ah_post_surplus, dynamic pricing) is
     // unaffected by this toggle. (PlayerbotV2.Economy.BuyEnabled) HR-yes.
     bool   economy_buy_enabled() const { return economy_buy_enabled_; }
+    bool   economy_buy_upgrades() const { return economy_buy_upgrades_; }
+    bool   world_mount_long_walks() const { return world_mount_long_walks_; }
+    // Playerbot.World.Fishing / FishingShare: free world bots that like fishing (FishingShare percent of them) fish now and then where
+    // they stand at water (idle:fishing).
+    bool   world_fishing() const { return world_fishing_; }
+    uint32 world_fishing_share() const { return world_fishing_share_; }
+    // Playerbot.World.QuestParties: a free world bot holding an open group quest invites a free bot near it, of its level, to a
+    // pickup group for it (idle:quest_party_invite); the group's quest share hands the quest on.
+    bool   world_quest_parties() const { return world_quest_parties_; }
 
     // Bot-as-player auction behaviour (idle:ah_post_surplus, idle:ah_cancel_undercut,
     // idle:ah_buy_reagents, idle:rpg_ah_trip). Off by default: the core AuctionHouseBot
@@ -464,6 +473,7 @@ public:
     std::vector<LfgActivityMap> const& lfg_activity_maps() const { return lfg_activity_maps_; }
     uint32 lfg_bot_groups_max()         const { return lfg_bot_groups_max_; }
     uint32 lfg_bot_groups_max_bots()    const { return lfg_bot_groups_max_bots_; }
+    bool   lfg_bot_groups_login_offline() const { return lfg_bot_groups_login_offline_; }
     uint32 lfg_bot_groups_category()    const { return lfg_bot_groups_category_; }
     uint32 lfg_bot_groups_min_seconds() const { return lfg_bot_groups_min_seconds_; }
     uint32 lfg_bot_groups_max_seconds() const { return lfg_bot_groups_max_seconds_; }
@@ -650,6 +660,11 @@ private:
     bool   random_personality_  = true;
     bool   archetype_enabled_   = true;
     bool   economy_buy_enabled_ = true;
+    bool   economy_buy_upgrades_ = true;
+    bool   world_mount_long_walks_ = false;   // Playerbot.World.MountLongWalks
+    bool   world_fishing_ = false;
+    uint32 world_fishing_share_ = 25;
+    bool   world_quest_parties_ = false;
     bool   economy_bot_auctions_enabled_ = false;
     bool   classic_class_supplies_ = true;
     uint32 economy_max_reagent_vendor_multiple_ = 15;
@@ -752,6 +767,7 @@ private:
     std::vector<LfgActivityMap> lfg_activity_maps_;
     uint32 lfg_bot_groups_max_              = 6;
     uint32 lfg_bot_groups_max_bots_         = 60;
+    bool   lfg_bot_groups_login_offline_    = false;   // Playerbot.Lfg.BotGroups.LoginOffline
     uint32 lfg_bot_groups_category_         = 2;
     uint32 lfg_bot_groups_min_seconds_      = 300;
     uint32 lfg_bot_groups_max_seconds_      = 1200;

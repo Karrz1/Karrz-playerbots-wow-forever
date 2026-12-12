@@ -165,6 +165,26 @@ void ChatPacketSender::operator()(Player const* player) const
     if (EmotePacket)
         player->SendDirectMessage(EmotePacket->GetRawPacket());
 
+    // A creature line with no player target (a broadcast, or the creature itself as target) still has its $n/$c/$r/$g:
+    // the client fills those from the packet's target, so a self-target line read the speaker's own name and race.
+    // Fill them for each listener instead. A line aimed at a player was filled once from that player in the constructor,
+    // and everyone nearby sees that player's name, as on live.
+    if (IsCreatureChat(Type) && Sender && !Sender->IsPlayer() && !Object::ToPlayer(Receiver) && Text.find('$') != std::string::npos)
+    {
+        std::string text = FillInPlayerTokens(Text, player, Locale);
+        if (!(Language == LANG_UNIVERSAL || Language == LANG_ADDON || Language == LANG_ADDON_LOGGED || player->CanUnderstandLanguage(Language)))
+        {
+            LocaleConstant const loc = player->GetSession() ? player->GetSession()->GetSessionDbcLocale() : DEFAULT_LOCALE;
+            text = sLanguageMgr->Translate(text, Language, loc);
+        }
+
+        WorldPackets::Chat::Chat packet;
+        packet.Initialize(Type, Language, Sender, Receiver, text, AchievementId, "", Locale);
+        packet.Write();
+        player->SendDirectMessage(packet.GetRawPacket());
+        return;
+    }
+
     if (Language == LANG_UNIVERSAL || Language == LANG_ADDON || Language == LANG_ADDON_LOGGED || player->CanUnderstandLanguage(Language))
     {
         player->SendDirectMessage(UntranslatedPacket.GetRawPacket());

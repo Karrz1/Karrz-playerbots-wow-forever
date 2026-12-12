@@ -18,6 +18,7 @@
 #include "tc_catch2.h"
 
 #include "../../src/modules/PlayerbotV2/Bot/RecoverRules.h"
+#include "../../src/modules/PlayerbotV2/Bot/Dungeon/LeadManaWait.h"
 
 using namespace Playerbot::Classic;
 
@@ -73,4 +74,33 @@ TEST_CASE("RecoverRules: the player leading the bot is looked at every tick for 
     t.note(0, 0.f, 0.f, 9500);                         // no player leads it: unknown, taken as still
     CHECK(t.since_moved_ms(9500) == ~0u);
     CHECK(SinceLeaderMovedMs(500u, 9000u) == 500u);    // the more recent of the two trackers wins
+}
+
+// Bug 648 (VempirE, 2026-12-10): under "lead on" the tank pulled on while the bot healer and the casters were low or still drinking.
+TEST_CASE("RecoverRules: the leading tank waits for a low bot or anyone drinking, not for a player who is not drinking", "[ClassicRecoverRules]")
+{
+    using namespace Playerbot::Classic;
+    CHECK(LedMemberHoldsPull(true, kLedDrinkBelowManaPct - 1, false));    // a low bot caster or healer: it sits down when the tank stops
+    CHECK_FALSE(LedMemberHoldsPull(true, kLedDrinkBelowManaPct, false));  // at the mark its drink starts at: no wait (GitHub #23)
+    CHECK(LedMemberHoldsPull(true, 80, true));                            // a bot still drinking: let it finish
+    CHECK_FALSE(LedMemberHoldsPull(true, kLedDrinkDoneManaPct, true));    // its drink is done
+    CHECK_FALSE(LedMemberHoldsPull(false, 10, false));                    // a player who is not drinking (a dry player healer: kLedTrashHealerManaPct)
+    CHECK(LedMemberHoldsPull(false, 40, true));                           // a player who sat down to drink is waited for
+    CHECK_FALSE(LedMemberHoldsPull(true, -1, true));                      // no mana at all (a warrior or rogue eating)
+    CHECK(kLedTrashHealerManaPct < kLedDrinkBelowManaPct);                // the player healer's mark is the lower one
+    CHECK(kLedDpsDrinkHoldCapMs >= 36000u);                                // one drink from empty to kLedDrinkDoneManaPct (dev, 10 Dec)
+}
+
+TEST_CASE("LeadManaWait: the tank's hold for mana is seen by its group while the gate keeps noting it, and ends a few seconds after (bug 648)",
+          "[recoverrules]")
+{
+    using namespace Playerbot;
+    uint64 const group = 0xC0FFEEull, other = 0xBEEFull;
+    CHECK_FALSE(LeadManaWait::Holding(group, 1000));
+    LeadManaWait::Note(group, 1000);
+    CHECK(LeadManaWait::Holding(group, 1000));
+    CHECK(LeadManaWait::Holding(group, 1000 + LeadManaWait::kFreshMs));
+    CHECK_FALSE(LeadManaWait::Holding(other, 1000));                          // another group's tank
+    CHECK_FALSE(LeadManaWait::Holding(group, 1001 + LeadManaWait::kFreshMs)); // the gate stopped noting: the hold ended
+    CHECK_FALSE(LeadManaWait::Holding(group, 1000));                          // and the note is gone
 }

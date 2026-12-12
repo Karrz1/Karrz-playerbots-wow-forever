@@ -1,0 +1,33 @@
+## Interface: 16001
+## Title: ForeverBots Panel |cff9fd4ffv2.11.0|r
+## Notes: Movable bot orders panel for ForeverBots / PlayerbotV2 in 12 languages. |n/fbp — show/hide; minimap button — settings, mini bar.
+## Notes-deDE: Verschiebbares Befehlspanel für ForeverBots / PlayerbotV2 in 12 Sprachen. |n/fbp – anzeigen/verstecken; Minimap-Button – Einstellungen, Mini-Leiste.
+## Notes-esES: Panel de órdenes movible para ForeverBots / PlayerbotV2 en 12 idiomas. |n/fbp: mostrar/ocultar; botón del minimapa: ajustes, mini barra.
+## Notes-esMX: Panel de órdenes movible para ForeverBots / PlayerbotV2 en 12 idiomas. |n/fbp: mostrar/ocultar; botón del minimapa: ajustes, mini barra.
+## Notes-frFR: Panneau d'ordres déplaçable pour ForeverBots / PlayerbotV2 en 12 langues. |n/fbp : afficher/masquer ; bouton de la minicarte : réglages, mini barre.
+## Notes-itIT: Pannello ordini spostabile per ForeverBots / PlayerbotV2 in 12 lingue. |n/fbp: mostra/nascondi; pulsante della minimappa: impostazioni, mini barra.
+## Notes-koKR: ForeverBots / PlayerbotV2용 이동 가능한 명령 패널(12개 언어). |n/fbp: 표시/숨김, 미니맵 버튼: 설정, 미니 바.
+## Notes-ptBR: Painel de ordens móvel para ForeverBots / PlayerbotV2 em 12 idiomas. |n/fbp: mostrar/ocultar; botão do minimapa: configurações, mini barra.
+## Notes-ruRU: Перемещаемая панель приказов для ForeverBots / PlayerbotV2 на 12 языках. |n/fbp — показать/скрыть, кнопка у миникарты — настройки, мини-полоса.
+## Notes-zhCN: ForeverBots / PlayerbotV2 的可移动命令面板,支持12种语言。|n/fbp 显示/隐藏,小地图按钮:设置、迷你条。
+## Notes-zhTW: ForeverBots / PlayerbotV2 的可移動命令面板,支援12種語言。|n/fbp 顯示/隱藏,小地圖按鈕:設定、迷你條。
+## Author: Tempritscher
+## X-Credits: Tempritscher
+## X-Discord: https://discord.gg/QJBM6tR3E4
+## Version: 2.11.0
+## SavedVariables: ForeverBotsPanelDB, FBPanelENDB
+
+ForeverBotsPanel_Locales.lua
+ForeverBotsPanel_Net.lua
+ForeverBotsPanel_Remote.lua
+ForeverBotsPanel_Team.lua
+ForeverBotsPanel_Manager.lua
+ForeverBotsPanel_Recruit.lua
+ForeverBotsPanel_Inventory.lua
+ForeverBotsPanel_Equipment.lua
+ForeverBotsPanel_Professions.lua
+ForeverBotsPanel_Camp.lua
+ForeverBotsPanel_Creator.lua
+ForeverBotsPanel.lua
+ForeverBotsPanel_Shortcuts.lua
+ForeverBotsPanel_Mini.lua

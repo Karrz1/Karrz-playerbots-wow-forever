@@ -16,6 +16,7 @@
 #include "../Services.h"
 #include "OwnerRegistry.h"
 #include "../Bot/ClassTables.h"   // IsVanillaRealm, role -> spec
+#include "../Creator/CreatorProfessions.h"   // the primary professions table (skill, Apprentice spell, tool, starter recipe)
 #include "PlayerbotAPI.h"         // trainer spells / weapon skills / riding / talents
 #include "Player.h"
 #include "Item.h"
@@ -618,7 +619,32 @@ bool BotSetupPipeline::DoLearnProfessions(Player* bot)
         case CLASS_EVOKER:        pick_idx = 4; break;  // Herb + Inscription
         default:                  pick_idx = 0; break;
     }
-    ProfPair const& pair = kPairs[pick_idx];
+    // A bot that already has primary professions keeps them: the ones a player picked in the Creator (learned at
+    // creation, skill 1) or learned at a trainer. Up to two of them are raised here; a free slot is filled from the
+    // class pairing, so a bot never ends up with more than two primaries.
+    ProfPair pair = kPairs[pick_idx];
+    {
+        std::vector<uint16> own;
+        for (::Playerbot::V2::Creator::PrimaryProfession const& p : ::Playerbot::V2::Creator::kPrimaryProfessions)
+            if (own.size() < ::Playerbot::V2::Creator::kMaxPrimaryProfessions && bot->GetPureMaxSkillValue(p.skill) > 0)
+                own.push_back(p.skill);
+        if (!own.empty())
+        {
+            for (uint16 const fill : { kPairs[pick_idx].gather_skill, kPairs[pick_idx].craft_skill })
+                if (fill && own.size() < ::Playerbot::V2::Creator::kMaxPrimaryProfessions
+                    && std::find(own.begin(), own.end(), fill) == own.end())
+                    own.push_back(fill);
+            auto spell_of = [](uint16 skill)
+            {
+                auto const* p = ::Playerbot::V2::Creator::FindPrimaryProfession(skill);
+                return p ? p->apprentice : 0u;
+            };
+            pair.gather_skill = own[0];
+            pair.gather_apprentice = spell_of(own[0]);
+            pair.craft_skill = own.size() > 1 ? own[1] : uint16(0);
+            pair.craft_apprentice = own.size() > 1 ? spell_of(own[1]) : 0u;
+        }
+    }
 
     auto grant_skill = [&](uint16 skill_id, uint32 spell_id)
     {
@@ -658,10 +684,10 @@ bool BotSetupPipeline::DoLearnProfessions(Player* bot)
         if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, 1) == EQUIP_ERR_OK)
             bot->StoreNewItem(dest, entry, true);
     };
-    if (pair.gather_skill == 186) grant_tool(2901);   // Mining Pick
-    if (pair.craft_skill  == 164) grant_tool(5956);   // Blacksmith Hammer
-    if (pair.craft_skill  == 202) grant_tool(6219);   // Arclight Spanner
-    if (pair.gather_skill == 393) grant_tool(7005);   // Skinning Knife
+    // Mining Pick, Blacksmith Hammer, Arclight Spanner, Skinning Knife: from the professions table, for either slot.
+    for (uint16 const skill : { pair.gather_skill, pair.craft_skill })
+        if (auto const* p = ::Playerbot::V2::Creator::FindPrimaryProfession(skill); p && p->tool)
+            grant_tool(p->tool);
 
     // One real starter recipe per station craft so a station visit casts for
     // real (idle:town_errand CraftUse) — the trainer teaches the rest.
@@ -670,10 +696,10 @@ bool BotSetupPipeline::DoLearnProfessions(Player* bot)
         if (sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE) && !bot->HasSpell(spell_id))
             bot->LearnSpell(spell_id, /*dependent=*/false);
     };
-    if (pair.craft_skill  == 164) grant_recipe(2660);   // Rough Sharpening Stone
-    if (pair.craft_skill  == 202) grant_recipe(3918);   // Rough Blasting Powder
-    if (pair.gather_skill == 186) grant_recipe(2657);   // Smelt Copper
-    if (pair.craft_skill  == 197) grant_recipe(2963);   // Bolt of Linen Cloth
+    // Rough Sharpening Stone, Rough Blasting Powder, Smelt Copper, Bolt of Linen Cloth: from the table, for either slot.
+    for (uint16 const skill : { pair.gather_skill, pair.craft_skill })
+        if (auto const* p = ::Playerbot::V2::Creator::FindPrimaryProfession(skill); p && p->starterRecipe)
+            grant_recipe(p->starterRecipe);
 
     // Secondaries — every bot gets Cooking + Fishing, regardless of class
     // pick. First Aid (skill 129) was removed in BfA 8.0, so it's not
@@ -681,8 +707,10 @@ bool BotSetupPipeline::DoLearnProfessions(Player* bot)
     // ranks: Cooking 2550, Fishing 7732.
     grant_skill(/*Cooking*/  185, 2550);
     // Basic Campfire comes with Cooking; the campfire show (idle:campfire) needs it, and a bot that got the skill by SetSkill alone may not have it.
-    if (!bot->HasSpell(818) && sSpellMgr->GetSpellInfo(818, DIFFICULTY_NONE))
-        bot->LearnSpell(818, /*dependent=*/false);
+    // Live Forever players light the camping Basic Campfire (1307227, from the Cooking trainer); 818 is the old one.
+    for (uint32 const campfire : { 1307227u, 818u })
+        if (!bot->HasSpell(campfire) && sSpellMgr->GetSpellInfo(campfire, DIFFICULTY_NONE))
+            bot->LearnSpell(campfire, /*dependent=*/false);
     grant_skill(/*Fishing*/  356, 7732);
     grant_tool(6256);                               // Fishing Pole
     grant_recipe(8604);                             // Herb Baked Egg

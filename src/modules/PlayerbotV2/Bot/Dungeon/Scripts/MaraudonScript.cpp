@@ -35,7 +35,7 @@ public:
             21808,  // Landslide
             // Noxxion
             21687,  // Toxic Volley
-            22916,  // Uppercut
+            10966,  // Uppercut
             // Classic spell ids from the VMaNGOS spell_template / converted mob casts
             21067,   // Poison Bolt
             11922,   // Entangling Roots

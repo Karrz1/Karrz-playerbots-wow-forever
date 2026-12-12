@@ -1,0 +1,122 @@
+ForeverBots Panel — Guía de uso
+===============================
+Versión 2.11.0 · WoW Forever / PlayerbotV2
+
+1. ABRIR Y MOVER EL PANEL
+-------------------------
+Escribe /fbp para mostrar u ocultar el panel. El botón del minimapa lo alterna con clic izquierdo, cambia entre el panel completo
+y la minibarra con Shift-clic y abre los ajustes con clic derecho. Arrastra el panel desde el encabezado. Activa Lock para impedir
+que se mueva por accidente. En Opciones → AddOns → ForeverBots Panel puedes cambiar el idioma, ajustar por separado el tamaño del
+panel y la minibarra, y configurar visibilidad, bloqueo y marcas. Durante el combate, WoW puede bloquear su ventana de opciones;
+en ese caso se abre la ventana pequeña de ajustes del addon.
+
+2. CÓMO LLEGAN LAS ÓRDENES A LOS BOTS
+-------------------------------------
+Orders y la mayoría de los controles de grupo afectan a tus bots de la party o banda. Se envían por el canal de addon FBOTS, así que
+normalmente no aparecen en el chat y se pueden usar en combate. Si el canal no está disponible, la orden puede quedar escrita en el
+cuadro de chat; pulsa Enter para enviarla. Algunas palabras del servidor deben enviarse como una línea de party o banda; si el cliente
+la coloca en el chat, pulsa Enter.
+
+La pestaña BOT susurra la orden a tu objetivo actual. Primero selecciona uno de tus bots que esté en el grupo. Las acciones de TEAM,
+como Call Saved o Save Group, usan comandos `.bot` y también pueden funcionar sin grupo; si estás solo, el addon te envía la línea a ti
+mismo, como espera el servidor. El servidor debe ejecutar una versión compatible de PlayerbotV2 y admitir esa orden.
+
+Pasa el cursor por encima de un botón para ver su explicación y, si está disponible, el comando exacto. La traducción de la interfaz
+nunca cambia la palabra que se envía al servidor.
+
+3. LAS SEIS PESTAÑAS PRINCIPALES
+-------------------------------
+ORDERS — Combate: Pull, Pull Back, Attack y Stop. Posición: Follow, Stay, Hold y To Me. Reagrupación: Rally, Retreat, Resume, Flee
+y Release después de un wipe. Dungeon Lead permite que tu bot tanque lidere, haga una pausa, continúe o deje de liderar. Ignore Target
+hace que los bots dejen en paz al enemigo seleccionado; Clear Ignore quita esa orden. Stance cambia entre Defensive, Aggressive y Passive.
+
+UTILITY — Repair y Sell Junk mandan a los bots a un vendedor adecuado. Con Sell Junk, pueden caminar hasta él y vender al llegar.
+Loot y Loot All controlan el comportamiento con el botín. Los botones de misión consultan el progreso, aceptan misiones disponibles,
+entregan las completadas, comparten o abandonan las misiones de tus bots. Abandon All pide confirmación y no abandona tus propias
+misiones. Group Quests abre el resumen conjunto. Dungeon Finder permite elegir rol y mazmorra, ponerse en cola, cancelar, salir o
+completar los roles que falten. Who, Stats, Gear y Summon muestran información o mueven bots. Altar, Brazier, Lever y Orb ordenan a los
+bots cercanos usar un objeto coincidente.
+
+GROUP — Elige formación, separación y distancia de seguimiento. En Positions selecciona una forma, separación y los roles que quieres
+colocar; después colócalos aquí, junto a tu objetivo o haz que vuelvan a seguirte. Tras un combate, los bots colocados regresan a su sitio.
+
+TANKS — Asigna al Main Tank, consulta o borra asignaciones y asigna una marca de banda y un rol al bot seleccionado. CC On / Off controla
+el control de masas; cada tipo tiene su propio interruptor. Para Boss Tactics, selecciona al jefe y elige un plan como Adds First,
+Boss First, No AoE o Tank Here. El servidor guarda los planes compatibles por jefe.
+
+BOT — Estas órdenes se envían por susurro al bot del grupo seleccionado. Incluyen montar, interrumpir, CC, AoE, estilo de combate,
+enfoque del sanador, ajustes de mascota y sigilo, fabricación, compras, ready check y estadísticas. Selecciona el NPC adecuado antes
+de Train, Buy Food, Buy Pots o Bandages. Gather On / Off afecta al bot seleccionado; All On / All Off aplica la opción al grupo a través
+de ese bot.
+
+TEAM — Añade bots por clase y rol, elige su equipo, completa la party o usa Raid Ready. Saved Bots permite invocar, guardar, quitar de
+la lista, listar, despedir y reequipar. Regear All vuelve a sortear el equipo para que los bots no lleven piezas idénticas. Equip Upgrades
+usa las piezas mejores que ya están en las bolsas de cada bot. Delete Target pide confirmación.
+
+4. VENTANA DE BOTS
+------------------
+Ábrela desde TEAM → Bot Window o con /fbp bots. My Bots permite buscar y filtrar la lista. Selecciona un bot para consultar resumen,
+equipo y bolsas, misiones, opciones de clase y especialización. En Gear, haz clic en un objeto de la bolsa para equipárselo; Upgrades,
+Sell Junk y Repair se aplican al bot seleccionado.
+
+Group Quests compara tus misiones con las de cada bot: verde significa completada, ámbar en progreso y rojo que no está en su registro.
+Cada misión ofrece Share, Accept, Turn In, Use Item y Drop, además de acciones para todo el grupo. Turn In All avisa si faltan bots por
+completarla. Alts muestra otros personajes de tu cuenta: Log In trae un personaje disponible como bot; Log Out lo retira. No se puede
+tomar el control de un personaje que alguien esté jugando desde un cliente normal. Se aplican los límites del servidor.
+
+5. MINIBARRA Y MARCAS DE BANDA
+------------------------------
+Abre la minibarra con /fbp mini o su icono. Sus cinco categorías —Combat, Movement, CC & Tactics, Quests & Loot y Team— abren menús.
+Clic izquierdo ejecuta una orden; clic derecho la fija o la quita. El nombre/estrella dorado indica un favorito. Hay hasta doce espacios.
+También puedes fijar órdenes del panel con clic derecho. Un clic fuera del menú lo cierra; al pulsar una orden, esta se ejecuta y el menú
+permanece abierto. Arrastra desde el asa; clic derecho en el asa o /fbp minilayout cambia entre horizontal y vertical. Las teclas se
+configuran en Asignación de teclas → AddOns → ForeverBots Panel.
+
+La barra de marcas coloca uno de los ocho iconos de banda en tu objetivo. Vuelve a pulsar el icono o haz clic derecho para quitarlo; X
+borra la marca del objetivo. En banda, solo el líder y los asistentes pueden marcar. En ajustes o con /fbp marks elige desactivado,
+junto a la minibarra o siempre visible.
+
+6. COMANDOS DE CHAT ÚTILES
+--------------------------
+/fbp · /fbp bots · /fbp settings · /fbp mini · /fbp full · /fbp collapse
+/fbp lock | unlock · /fbp scale 0.6-1.5 · /fbp miniscale 0.6-2.0
+/fbp marks off|mini|always · /fbp minimap · /fbp echo on|off
+/fbp lang en|gb|de|es|mx|fr|it|br|ru|ko|cn|tw · /fbp reset · /fbp help
+
+El panel guarda la distribución y el idioma. Si se rechaza una orden o no hace lo esperado, comprueba que tus bots estén en el grupo,
+que tengas seleccionado un bot para las acciones de BOT y que el servidor admita el comando.
+
+7. FOREVERBOTS REMOTE: INVENTARIO, EQUIPO, PROFESIONES, CAMPAMENTO
+------------------------------------------------------------------
+Estas partes necesitan un servidor con ForeverBots Remote. Sirven para los bots de tu cuenta conectados como bot; los
+bots guardados que no están conectados solo se leen. El servidor comprueba cada acción y, si la rechaza, da un motivo
+breve (desconectado, ocupado, demasiado lejos, sin banquero, etc.).
+
+INVENTARIO (pestaña de la Ventana de bots) — Bolsas, Puesto, Banco y Llaves, con búsqueda, filtro, oro y huecos libres.
+Haz clic en un objeto para elegirlo y en otro hueco para moverlo o intercambiarlo; clic derecho o Soltar deshace la
+elección. Dividir pide la cantidad; luego haz clic en un hueco vacío. Equipar pone o quita una pieza. Dar la entrega en
+una ventana de comercio: a ti (ponte junto al bot) o a un bot de tu grupo. Encantar abre un comercio contigo y pone la
+pieza en la casilla "no se comerciará"; nunca sale del bot. Una pieza de equipo elegida se compara con la que lleva el
+bot. Para mover al banco o desde él hace falta un banquero junto al bot.
+
+EQUIPO (barra lateral) — todos tus bots conectados como bot, también los alters: clase, nivel, nivel de objeto y la
+durabilidad más baja, ordenables por Nombre, Nivel de objeto o Durabilidad. A la derecha, las bolsas del bot elegido con
+todas las acciones del Inventario. Mostrar en Mis bots lo abre en la lista de bots.
+
+PROFESIONES (barra lateral) — tus bots con sus profesiones. Elige un bot para ver sus recetas: filtro por profesión,
+Fabricable ahora y búsqueda; el color indica la dificultad. Una receta elegida muestra componentes y herramientas; haz
+clic en un componente para ver qué bot lo tiene. Ajusta la cantidad con - y + (Mayús: 5). Planificar muestra lo que
+falta y quién podría darlo; Fabricar pregunta una vez y el bot fabrica. Las entregas las haces tú: elige el objeto en el
+Inventario del bot que lo da y usa Dar.
+
+CAMPAMENTO (barra lateral) — tres pestañas. Gestor del campamento muestra tu hoguera y cada elemento del campamento con
+los bots que pueden colocarlo (estado, motivo, componentes que faltan, distancia). Colocar aquí envía al bot elegido, o
+al más cercano que esté listo, a donde estás para lanzar el hechizo de campamento del juego; Cancelar lo detiene.
+Suministros: marca elementos, elige juegos, reserva (1x-3x) y, si quieres, límites de oro y de montones; luego
+Planificar lista cada material con su origen (llevado, entrega, comprar, recolectar, fabricar) y precio. Comprar envía
+bots a vendedores de este mapa; Comprar + Recolectar además recolecta junto a nodos cercanos por el camino; Parar
+termina los recorridos. Aventura muestra una tabla de tus bots con 9 comprobaciones (reparación, comida, bebida,
+pociones de sanación y maná, vendas, espacio en bolsas, herramientas, campamento): verde está bien, amarillo lo busca el
+bot, rojo solo lo puedes resolver tú. Preparar aventura envía a cada bot con marca amarilla a los vendedores de
+reparación y comercio de este mapa y de vuelta; Con compras del plan añade las compras de tu último plan de suministros.
+La última respuesta y el progreso aparecen bajo las pestañas; los pasos terminados también salen en el chat.

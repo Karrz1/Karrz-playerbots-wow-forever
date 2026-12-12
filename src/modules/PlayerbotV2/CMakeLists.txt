@@ -172,6 +172,15 @@ CollectAndAddSourceFiles(playerbot-v2-api ${CMAKE_CURRENT_SOURCE_DIR}/Api)
 playerbot_v2_configure_sublib(playerbot-v2-api)
 
 # ---------------------------------------------------------------------------
+# Sub-library: Creator - the ForeverBot Creator (by Tempritscher / OxideGer): players make, rename and restyle their own
+# permanent companions (`.bot create`, `.bot rename`, ...; Playerbot.Creator.* in playerbot.conf, off by default). See
+# Creator/README.md.
+# ---------------------------------------------------------------------------
+add_library(playerbot-v2-creator STATIC)
+CollectAndAddSourceFiles(playerbot-v2-creator ${CMAKE_CURRENT_SOURCE_DIR}/Creator)
+playerbot_v2_configure_sublib(playerbot-v2-creator)
+
+# ---------------------------------------------------------------------------
 # Sub-library: Hire — hired bots: the Sellsword Captains, Veteran Recruiters and black-market brokers, their prices, upkeep,
 # grade gear and health (Playerbot.Hire.* in playerbot.conf). The rest of the module asks it only through HireHooks.h, so it can
 # be left out (-DPLAYERBOT_V2_HIRE=0): companions are then always free and the broker NPCs have no script. See Hire/README.md.
@@ -246,6 +255,7 @@ set(PLAYERBOT_V2_SUBLIBS
   playerbot-v2-diagnostics
   playerbot-v2-util
   playerbot-v2-api
+  playerbot-v2-creator
   playerbot-v2-core
 )
 if(PLAYERBOT_V2_HIRE)

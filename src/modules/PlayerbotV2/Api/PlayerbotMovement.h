@@ -28,6 +28,8 @@
 #include "PathLiquid.h"
 
 #include <cstddef>
+#include <vector>
+#include <G3D/Vector3.h>
 
 class Map;
 class Player;
@@ -90,6 +92,11 @@ float GroundZ(Player* p, float x, float y, float zHint, char const* where, bool*
 // GroundZ without the [ground] log and without touching `out` on a miss: the highest surface at or 3 y above zHint, searched 40 y down.
 // For callers that sample many points (the follow-drop ray walk); false when there is none.
 bool ProbeGround(Player* p, float x, float y, float zHint, float& out);
+
+// The bot stands on a dungeon's terrain grid with a model's floor 1.5-8 y over its head: under the floor of a room (Shadowfang Keep,
+// bug 652: under Rethilgore's room at z 77.2, the floor at 81.18). `floorZ` = that floor. For the scenario check (Diagnostics/
+// ScenarioMonitor.h under_floor); a cave or a bridge over the grid can read the same, so it is no movement rule.
+bool UnderModelFloor(Player* p, float& floorZ);
 
 // Snap target (tx,ty,tz) to the nearest WALKABLE navmesh polygon point as
 // seen from `p` (its map / instance / phase), searching a box of half-extents
@@ -213,16 +220,30 @@ bool SettleToGround(Player* p, float minGap = 2.0f, float maxGap = 30.0f);
 
 // The test SettleToGround makes, without moving anything: true when the bot stands still `minGap`..`maxGap` yards above the ground
 // under it, with `ground` set to that ground. Same exclusions (moving, flying, swimming or deep water, vehicle / transport / taxi).
+// In a dungeon the terrain grid under a gap in a floor model is no ground to fall to (the floor beside the gap is, or nothing).
 bool HoverGap(Player* p, float minGap, float maxGap, float& ground);
 
 // Deep water at (x, y) for this bot (see Api/BotSwim.h): water (not magma or slime) over a floor more than the bot's height under the
 // surface, asked from in it and not from a bridge or a deck above it. True with `swimZ` = where the bot floats, its head out.
-bool SwimLevel(Player* p, float x, float y, float zHint, float& swimZ);
+// `keepMargin`: water this much shallower than the bot's height still counts (a bot already swimming keeps swimming until the floor
+// comes clearly closer, Swim::kSwimExitMargin).
+bool SwimLevel(Player* p, float x, float y, float zHint, float& swimZ, float keepMargin = 0.0f);
 
 // A headless bot in deep water swims as a player's client would make it: the swimming flag on (swim animation and swim speed for
 // every viewer), off again on land, and a bot standing still in deep water floats at its swim z, not on the floor and not on top of
 // the water. World thread, once per bot per world tick (throttled inside). Leaves a client-driven player alone.
 void UpdateSwimState(Player* p);
+
+// Travel jumps (Playerbot.World.TravelJumpsPerMinute, 0 = off). Real players on live jump about three times per minute of running
+// (14 captures, 1714 players, LIVE-BEHAVIOUR-1211); a bot ran its whole road flat. A headless bot running a route spline
+// (LaunchRoute) now and then jumps the next stretch of its own path: a straight, level, dry piece of the route it was already on,
+// so it lands where it would have run anyway, and the rest of the route goes on from there the moment it lands.
+// LaunchRoute: the bot runs `pts` (its own place first) as one spline, motion type WAYPOINT; a route asked for while a jump is in
+// the air is kept and run on landing instead. UpdateTravelJump: maybe jump (tier cadence). FinishTravelJump: every frame: the kept
+// route starts on landing. World thread only.
+void LaunchRoute(Player* p, std::vector<G3D::Vector3>&& pts, bool run);
+void UpdateTravelJump(Player* p);
+void FinishTravelJump(Player* p);
 
 // Per-point liquid classification for the routing layer. Mirrors the WoW
 // client's per-cell + depth liquid model:

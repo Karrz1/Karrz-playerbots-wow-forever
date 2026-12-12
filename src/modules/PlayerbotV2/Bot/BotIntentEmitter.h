@@ -7,9 +7,11 @@
 #include "SelfControl.h"
 #include "ObjectGuid.h"
 #include "GameTime.h"
+#include <source_location>
 #include <string>
 #include <utility>
 #include <type_traits>
+#include <source_location>
 
 namespace Playerbot {
 
@@ -114,9 +116,9 @@ public:
     // saturating the intent executor and stalling the world thread.
     // Under the raid school rule the intent carries the target's avoided
     // schools, so the API holds the swing / Auto Shot / wand (see below).
-    bool start_attack(ObjectGuid target);
-    bool stop_attack(bool clear_ghost_combat = false)
-    { return emit(StopAttackIntent{clear_ghost_combat}); }
+    // `where` names the emitting line for the [victim_trace] log (the rule that picked or dropped the target); callers leave it out.
+    bool start_attack(ObjectGuid target, std::source_location where = std::source_location::current());
+    bool stop_attack(bool clear_ghost_combat = false, std::source_location where = std::source_location::current());
     // Raid school rule: on a target that avoids a school the pet deals
     // damage in (its melee = physical, its autocast damage spells), pet_attack
     // calls the pet off instead (react passive + follow, once per change) and
@@ -133,7 +135,8 @@ public:
     // direct=true = straight MovePoint spline, no pathfinding (committed
     // traversal-link crossings only — see MoveToIntent).
     // follow_drop=true: a pathed move toward the owner that takes the ledge when his floor is only reachable by a drop or a jump (API::move_to).
-    bool move_to(float x, float y, float z, bool run = true, bool direct = false, bool drop = false, bool follow_drop = false);
+    // max_walk > 0: a short step the bot takes only if the walk there is at most that long (API::move_to refuses a longer path).
+    bool move_to(float x, float y, float z, bool run = true, bool direct = false, bool drop = false, bool follow_drop = false, float max_walk = 0.f);
     // A move_to to ~(x,y,z) was already emitted in the last 1.5 s (the one move_to dedups, returning false). That is a move under way,
     // not a refusal: callers that count false results as path refusals ask this first.
     bool move_already_emitted(float x, float y, float z) const;
@@ -173,8 +176,9 @@ public:
     // clear_generators=true tears down stale MotionMaster generators (not just
     // the active spline) — see StopMovementIntent. Use it when a movement
     // target may have outlived its validity (e.g. on a cross-map teleport).
-    bool stop_movement(bool clear_generators = false)
-    { return emit(StopMovementIntent{clear_generators}); }
+    // The caller's file and line go with the stop, so the [move_churn] log can name the code that halts a walking bot.
+    bool stop_movement(bool clear_generators = false, std::source_location const site = std::source_location::current())
+    { return emit(StopMovementIntent{clear_generators, site.file_name(), site.line()}); }
     bool jump(float forward = 7.0f) { return emit(JumpIntent{forward}); }
     bool near_teleport_to(float x, float y, float z, float o = 0.0f, bool navmesh_point = false)
     { return emit(NearTeleportToIntent{x, y, z, o, navmesh_point}); }
@@ -188,6 +192,10 @@ public:
     bool hearth() { return emit(HearthIntent{}); }
     bool follow(ObjectGuid leader, float distance, float angle_radians = 0.0f)
     { return emit(FollowIntent{leader, distance, angle_radians}); }
+    // An owner formation's slot while the owner stands: one walk to it, or to a dry spot next to the owner when the slot is in the
+    // water beside a dock or a jetty (BotAI::dry_slot_for keeps the spot taken, so the rule knows where the bot is going).
+    bool formation_slot(ObjectGuid leader, float distance, float angle_radians)
+    { return emit(FollowIntent{leader, distance, angle_radians, /*slot_walk*/ true}); }
 
     bool say(std::string text) { return emit(ChatIntent{PartyChatIntent{std::move(text)}}); }
     bool raid_say(std::string text) { return emit(ChatIntent{RaidChatIntent{std::move(text)}}); }
@@ -589,6 +597,8 @@ private:
     uint8 pet_hold_mask(ObjectGuid target) const;
     // Calls the pet off `target` (passive + follow) unless already held there.
     bool hold_pet(ObjectGuid target, uint8 mask);
+    // [victim_trace]: which line starts or stops the attack while the bot fights (see BotIntentEmitter.cpp).
+    void trace_victim(char const* what, ObjectGuid target, std::source_location const& where) const;
 
     IntentQueue* queue_;
     BotId        bot_id_;

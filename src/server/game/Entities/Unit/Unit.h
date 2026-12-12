@@ -1499,9 +1499,9 @@ class TC_GAME_API Unit : public WorldObject
         void FinishSpell(CurrentSpellTypes spellType, SpellCastResult result = SPELL_CAST_OK);
 
         void CancelAutoRepeatSpell();
-        // Classic 1.60: whether Auto Shot (75) may take a shot now as far as the wind-up goes: it is already on and the unit has stood
-        // still for half a second (players only; ClassicAutoShot.h)
-        bool IsClassicAutoShotWindupDone() const;
+        // Classic 1.60: whether Auto Shot (75) or a wand's Shoot (5019) may take a shot now as far as the wind-up goes: it is already on
+        // and the unit has stood still for half a second (players only; ClassicAutoShot.h)
+        bool IsClassicAutoShotWindupDone(uint32 spellId) const;
 
         // set withDelayed to true to account delayed spells as cast
         // delayed+channeled spells are always accounted as cast

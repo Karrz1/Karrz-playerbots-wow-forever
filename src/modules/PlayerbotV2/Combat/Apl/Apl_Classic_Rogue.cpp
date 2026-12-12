@@ -8,7 +8,8 @@
 // type 4 (same as the retail Outlaw rotation).
 //
 // Openers: on a target nobody is fighting yet the rogue stealths, Saps a
-// humanoid standing next to it, then opens with Ambush (behind, dagger),
+// humanoid standing next to it, picks the target's pockets (a humanoid with
+// something in them), then opens with Ambush (behind, dagger),
 // Cheap Shot, or Garrote (behind, before Cheap Shot is learned). Backstab
 // replaces Sinister Strike when behind the target with a dagger; Mutilate (when learned, dagger) replaces both up to 3 combo points. "Behind"
 // is read from the target's facing in the snapshot. Poisons are kept up out
@@ -59,6 +60,7 @@ constexpr uint32 RIPOSTE         = 14251;   // Combat talent, reactive (after a 
 constexpr uint32 HEMORRHAGE      = 16511;   // Subtlety talent
 constexpr uint32 STEALTH         = 1784;
 constexpr uint32 SAP             = 6770;
+constexpr uint32 PICK_POCKET     = 921;
 constexpr uint32 CHEAP_SHOT      = 1833;
 constexpr uint32 AMBUSH          = 8676;    // dagger, from behind
 constexpr uint32 GARROTE         = 703;     // from behind
@@ -166,6 +168,17 @@ bool ShouldSap(ApPredicateContext const& ctx)
         && !SapTarget(ctx).IsEmpty();
 }
 void DoSap(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(SAP, SapTarget(ctx)); }
+
+// Pick Pocket the target before opening on it, as a rogue does: a humanoid with something in its pockets (not picked since its last
+// refill), from stealth and in reach, before anybody fights it. Does not break stealth; the API takes the pockets' loot.
+bool ShouldPickPocket(ApPredicateContext const& ctx)
+{
+    NearbyUnit const* v = ctx.bot.victim_info();
+    return Stealthed(ctx) && !ctx.bot.in_combat() && v && v->hp > 0 && v->victim.IsEmpty() && !v->is_player && v->has_pockets
+        && v->creature_type == CREATURE_TYPE_HUMANOID && !(v->is_dungeon_boss || v->is_boss_rank) && ctx.bot.knows_spell(PICK_POCKET)
+        && Ready(ctx, PICK_POCKET) && ctx.bot.victim_in_spell_range(PICK_POCKET);
+}
+void DoPickPocket(ApPredicateContext const& ctx, BotIntentEmitter& e) { e.cast(PICK_POCKET, ctx.bot.victim()); }
 
 bool ShouldAmbush(ApPredicateContext const& ctx)
 {
@@ -376,6 +389,7 @@ ApRule const kRules[] = {
     { ShouldKidneyInterrupt, DoKidneyInterrupt, "classic_rogue:kidney_interrupt" },
     { ShouldStealth,        DoStealth,        "classic_rogue:stealth" },
     { ShouldSap,            DoSap,            "classic_rogue:sap" },
+    { ShouldPickPocket,     DoPickPocket,     "classic_rogue:pick_pocket" },
     { ShouldAmbush,         DoAmbush,         "classic_rogue:ambush" },
     { ShouldCheapShot,      DoCheapShot,      "classic_rogue:cheap_shot" },
     { ShouldGarrote,        DoGarrote,        "classic_rogue:garrote" },

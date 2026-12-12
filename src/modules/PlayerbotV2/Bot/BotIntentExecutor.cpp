@@ -40,6 +40,9 @@
 #include "GameTime.h"
 #include "Log.h"
 #include "Bot/DrainOrder.h"
+#include "Diagnostics/MoveChurn.h"   // [move_churn]: bots that start and stop their moves far too often
+#include "MoveSpline.h"
+#include "MotionMaster.h"
 #include "Bot/Quest/CompanionQuest.h"
 #include "Bot/Quest/QuestRefusal.h"
 #include "Bot/ReactionTiming.h"
@@ -345,7 +348,7 @@ struct IntentVisitor
     Result operator()(GroundTargetSpellIntent const& i) { return api.cast_spell_at_position(i.spell_id, i.x, i.y, i.z); }
     Result operator()(MoveToIntent const& i)
     {
-        Result const r = api.move_to(i.x, i.y, i.z, i.run, i.direct, i.drop, i.follow_drop);
+        Result const r = api.move_to(i.x, i.y, i.z, i.run, i.direct, i.drop, i.follow_drop, i.max_walk);
         if (r == Result::Ok)
             if (Player const* bp = api.player())
                 ReactionTiming::Instance().OnMove(bp->GetGUID().GetCounter(), GameTime::GetGameTimeMS());
@@ -378,7 +381,32 @@ struct IntentVisitor
     Result operator()(NearTeleportToIntent const& i)   { return api.near_teleport_to(i.x, i.y, i.z, i.o, i.navmesh_point); }
     Result operator()(CancelAuraIntent const& i)       { return api.cancel_aura(i.spell_id); }
     Result operator()(CancelCastIntent const&)         { return api.cancel_cast(); }
-    Result operator()(FollowIntent const& i)           { return api.follow(i.leader, i.distance, i.angle_radians); }
+    Result operator()(FollowIntent const& i)
+    {
+        if (!i.slot_walk)
+            return api.follow(i.leader, i.distance, i.angle_radians);
+        // Owner-formation slot walk (State_InGroup): the slot taken, when it is not the one asked for (it was in the water), is noted
+        // so the bot's tick holds at it.
+        float angle = i.angle_radians, distance = i.distance;
+        Result const r = api.formation_slot_walk(i.leader, i.distance, i.angle_radians, angle, distance);
+        if (r == Result::Ok)
+            if (Player const* bp = api.player())
+            {
+                uint32 const now_ms = GameTime::GetGameTimeMS();
+                ReactionTiming::Instance().OnMove(bp->GetGUID().GetCounter(), now_ms);
+                if (bot_ai && (std::fabs(angle - i.angle_radians) > 0.01f || std::fabs(distance - i.distance) > 0.1f))
+                    if (Unit const* leader = ObjectAccessor::GetUnit(*bp, i.leader))
+                    {
+                        BotAI::DrySlot s;
+                        s.asked_angle = i.angle_radians; s.asked_distance = i.distance;
+                        s.angle = angle; s.distance = distance;
+                        s.leader_x = leader->GetPositionX(); s.leader_y = leader->GetPositionY(); s.leader_o = leader->GetOrientation();
+                        s.until_ms = now_ms + BotAI::kDrySlotMs;
+                        bot_ai->note_dry_slot(s);
+                    }
+            }
+        return r;
+    }
     Result operator()(DismountIntent const&)           { return api.dismount(); }
     Result operator()(MountIntent const& i)            { return api.mount(i.mount_id); }
     // PartyChat / Whisper bundled into ChatIntent.
@@ -808,6 +836,26 @@ size_t V2::Module::DrainIntents()
     //     and a typical 1-3 intents per tick from a healthy bot, the cap
     //     only bites when a backlog has built up; the next world tick
     //     drains the rest.
+    // [move_churn], once a minute: the bots out of combat whose character got 30+ new move splines (paths or stops) in that minute,
+    // and what launched them (Diagnostics/MoveChurn.h). A walking player sends a handful; 165 a minute is the stutter seen in town.
+    static Diagnostics::MoveChurn::Tracker s_churn;
+    {
+        static uint32 s_churn_flush_ms = 0;
+        uint32 const now_ms = GameTime::GetGameTimeMS();
+        if (!s_churn_flush_ms)
+            s_churn_flush_ms = now_ms;
+        else if (now_ms - s_churn_flush_ms >= 60000u)
+        {
+            uint32 const window_ms = now_ms - s_churn_flush_ms;
+            s_churn_flush_ms = now_ms;
+            for (Diagnostics::MoveChurn::BotReport const& r : s_churn.Flush(/*min_splines*/ 30, /*max_bots*/ 12, /*max_sources*/ 4))
+            {
+                Player const* cp = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(r.bot));
+                TC_LOG_INFO("playerbot.v2", "[move_churn] {} zone={} splines={} stops={} in {} s: {}", cp ? cp->GetName() : std::to_string(r.bot),
+                            cp ? cp->GetZoneId() : 0u, r.splines, r.stops, window_ms / 1000u, Diagnostics::MoveChurn::SourcesText(r.top));
+            }
+        }
+    }
     constexpr size_t kIntentBudgetPerWorldTick = 4096;
     constexpr size_t kIntentBudgetPerBotPerTick = 64;
     size_t executed = 0;
@@ -857,6 +905,16 @@ size_t V2::Module::DrainIntents()
         }
         API api(p);
         NoteCcOnset(p);
+        // A spline id that changed since this bot's last drain, with no intent of ours in between: its motion generator re-planned
+        // (a follow or chase re-paths as its target moves).
+        {
+            uint32& seen = s_churn.LastSeen(id);
+            uint32 const sid = p->movespline->GetId();
+            if (seen && sid != seen && !p->IsInCombat())
+                s_churn.Note(id, std::string("generator:") + std::to_string(uint32(p->GetMotionMaster()->GetCurrentMovementGeneratorType())) +
+                                     Diagnostics::MoveChurn::LengthTag(p->movespline->Finalized(), p->movespline->Duration()),
+                             p->movespline->Finalized());
+        }
         Intent intent;
         size_t bot_executed = 0;
         const uint32_t drain_now_ms = GameTime::GetGameTimeMS();
@@ -883,9 +941,25 @@ size_t V2::Module::DrainIntents()
                 break;  // stop draining this bot this tick to avoid loop
             }
             const auto intent_t0 = std::chrono::steady_clock::now();
+            uint32 const churn_sid0 = p->movespline->GetId();
             try
             {
                 Result r = std::visit(IntentVisitor{api, entry.ai.get()}, intent.body);
+                // [move_churn]: this intent launched a new spline (a path, or a stop) on the character.
+                if (p->movespline->GetId() != churn_sid0 && !p->IsInCombat())
+                {
+                    // A stop names the code that asked for it: the bot's last rule is often an older one (a stop emitted by code that
+                    // sets no rule was put on ingroup:share_quest, 9 Dec).
+                    if (auto const* stop = std::get_if<StopMovementIntent>(&intent.body); stop && stop->site_file)
+                        s_churn.Note(id, Diagnostics::MoveChurn::SiteLabel("stop@", stop->site_file, stop->site_line), true);
+                    else
+                    {
+                        char const* rule = entry.ai ? entry.ai->last_rule_fired() : nullptr;
+                        s_churn.Note(id, std::string(rule && *rule ? rule : "-") + "/" + IntentKindName(intent.body.index()) +
+                                             Diagnostics::MoveChurn::LengthTag(p->movespline->Finalized(), p->movespline->Duration()),
+                                     p->movespline->Finalized());
+                    }
+                }
                 // A full instance is not a failed port to retry at once: the rejoin rule waits and asks again.
                 if (r == Result::ServerRefused && api.last_instance_full_map() != 0 && entry.ai)
                     entry.ai->note_instance_full(api.last_instance_full_map(), GameTime::GetGameTimeMS());
@@ -1127,6 +1201,7 @@ size_t V2::Module::DrainIntents()
             ++executed;
             ++bot_executed;
         }
+        s_churn.LastSeen(id) = p->movespline->GetId();   // what this bot's own intents left; a later change is its generator's
         if (bot_executed > 0)
         {
             const uint32 batch_us = static_cast<uint32>(std::chrono::duration_cast<std::chrono::microseconds>(

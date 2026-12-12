@@ -33,6 +33,7 @@
 #include "Bot/BotSnapshotBuilder.h"
 #include "Bot/Raid/RaidIncoming.h"
 #include "Bot/Raid/RaidManaLedger.h"
+#include "Fleet/BotPopulationManager.h"   // NoteCompanionLoot
 #include "WorldSession.h"
 #include <algorithm>
 #include <atomic>
@@ -415,6 +416,8 @@ public:
     void OnLootItem(Player* player, Item* item) override
     {
         Module::instance().OnItemLooted(player, item->GetEntry());
+        // A companion's own loot is never swapped by the live gear re-roll (`.bot regear`).
+        ::Playerbot::V2::Fleet::BotPopulationManager::NoteCompanionLoot(player, item);
     }
 
     // A real player (or the group they lead) joined a battleground queue: bots fill the free slots.

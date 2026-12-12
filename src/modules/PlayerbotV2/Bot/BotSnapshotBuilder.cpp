@@ -1,4 +1,5 @@
 ﻿#include "BotSnapshotBuilder.h"
+#include "Guide/GuideFollower.h"   // Polestar guide follower (Scoon's Polestar patch)
 #include "BotRegistry.h"
 #include "CreatureGroups.h"   // FormationMgr: a mob's formation and its assist flags
 #include "GroupControl.h"
@@ -88,6 +89,7 @@
 #include "ObjectAccessor.h"
 #include "TradeData.h"
 #include "ObjectMgr.h"
+#include "StringFormat.h"
 #include "TaxiPathGraph.h"
 #include "PlayerbotMovement.h"   // BotMovement::NearestNavPoint (water-escape dry footing)
 #include "Transport.h"
@@ -105,14 +107,53 @@
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
+#include "BotItemScorer.h"   // ClassMayWear: no need roll on another class's tier piece
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <map>
 #include <mutex>
 #include <limits>
 #include <shared_mutex>
 #include <unordered_map>
 
 namespace Playerbot {
+
+// Scoon's Polestar patch: a self bot ('.playerbot self on', a real game client) leading its own group of bots picks the group's
+// quests, so its grey quests are grey as a solo bot's are (a level 60 self bot led a raid of bots back to starter quests 2026-11-30).
+static bool SelfBotLeadsItsGroup(Player const* p)
+{
+    Group const* grp = p ? p->GetGroup() : nullptr;
+    return grp && grp->GetLeaderGUID() == p->GetGUID() && p->GetSession() && !p->GetSession()->IsBot();
+}
+
+// Scoon's Polestar patch: a classic zone fits a level when the level is within its 1.12 range -2/+3 (as QuestHub::IsAppropriateFor).
+static bool SelfZoneFitsLevel(uint32 zone, uint8 level)
+{
+    uint8 lo = 0, hi = 0;
+    if (!::Playerbot::V2::World::VanillaZoneLevelRange(zone, lo, hi)) return false;
+    return int32(level) >= int32(lo) - 2 && int32(level) <= int32(hi) + 3;
+}
+
+// Scoon's Polestar patch: the self bot fields of the snapshot (BotSnapshot::self_*), and the self-bot session tick (stop guards,
+// counters for the summary). World thread.
+static void FillSelfBotState(Player const* p, BotSnapshot* snap)
+{
+    snap->self_bot  = p->GetSession() && !p->GetSession()->IsBot();
+    if (!snap->self_bot) return;
+    uint64 const guid = p->GetGUID().GetCounter();
+    ::Playerbot::Guide::SelfTick(const_cast<Player*>(p));
+    snap->self_roam = ::Playerbot::Guide::RoamEnabled(guid);
+    snap->self_zone_lock = snap->self_roam ? ::Playerbot::Guide::RoamZone(guid) : 0;
+    snap->self_leads_group = SelfBotLeadsItsGroup(p);
+    uint8 const level = uint8(p->GetLevel());
+    snap->self_zone_fits = SelfZoneFitsLevel(p->GetZoneId(), level);
+    uint32 home_zone = p->m_homebindAreaId;
+    if (AreaTableEntry const* a = sAreaTableStore.LookupEntry(home_zone))
+        if (a->ParentAreaID) home_zone = a->ParentAreaID;
+    snap->self_home_fits = ::Playerbot::V2::World::IsVanillaCapitalZone(home_zone) || SelfZoneFitsLevel(home_zone, level);
+}
+
 
 namespace {
 
@@ -197,6 +238,12 @@ std::shared_mutex                g_quest_unachievable_mtx;
 // check. (The matching SQL purge keys on the same structural condition.)
 static constexpr uint32 kBotQuestBlacklist[] = {
     55660,   // "Time Trials" — QuestSortID -22, zero-objective, no ender
+    // Mount Hyjal, Blackthorne Pact: their targets wear Blackthorne's Ward (no damage of any school) until the player uses the Staff
+    // of the Mountain on them, an item use no bot makes, so a bot on one only fights mobs it cannot hurt (54 bot deaths in 15
+    // minutes on dev, 2026-12-06).
+    92169,   // Paying Back the Pact: slay warded Pact members, and test the staff
+    92833,   // Ve'han's Fall: Ve'han 267182 wears the ward
+    93584,   // Cult Closure: needs the staff
 };
 inline bool IsExplicitlyBlacklistedQuest(uint32 quest_id)
 {
@@ -488,10 +535,25 @@ QuestImmutable BuildQuestImmutable(uint32 qid, Player const* p)
         if (qt->IsRepeatable())  fl |= 0x01;
         if (qt->IsDaily())       fl |= 0x02;
         if (qt->IsWeekly())      fl |= 0x04;
-        const uint32 qtype = qt->GetQuestType();
-        if (qtype == 81)         fl |= 0x08;   // dungeon
-        if (qtype == 88)         fl |= 0x10;   // raid
-        if (qtype == 41)         fl |= 0x20;   // group
+        // The kind is the quest's QuestInfoID (QUEST_INFO_*), not its QuestType (0-3: autocomplete / disabled / normal / task):
+        // reading QuestType here left the three bits always clear, so dungeon and raid quests were shared in open-world groups.
+        const uint32 info = qt->GetQuestInfoID();
+        if (info == QUEST_INFO_DUNGEON || info == QUEST_INFO_HEROIC)                                  fl |= 0x08;   // dungeon
+        if (info == QUEST_INFO_RAID || info == QUEST_INFO_RAID_10 || info == QUEST_INFO_RAID_25)      fl |= 0x10;   // raid
+        // Group: tagged so ("[Group]", or a suggested party size), or an open-world quest whose kill target is an elite (vanilla
+        // marks many of those only in the quest text).
+        if (!(fl & 0x18))
+        {
+            bool group = info == QUEST_INFO_GROUP || qt->GetSuggestedPlayers() >= 2;
+            for (auto const& obj : qt->Objectives)
+            {
+                if (group) break;
+                if (obj.Type != QUEST_OBJECTIVE_MONSTER || obj.ObjectID <= 0) continue;
+                if (CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(uint32(obj.ObjectID)))
+                    group = ct->Classification == CreatureClassifications::Elite || ct->Classification == CreatureClassifications::RareElite;
+            }
+            if (group)           fl |= 0x20;
+        }
         im.flags = fl;
         im.source_item_id = qt->GetSrcItemId();
 
@@ -575,6 +637,12 @@ QuestImmutable const& GetQuestImmutable(uint32 qid, Player const* p)
     auto [it, inserted] = g_quest_immutable_cache.try_emplace(key, std::move(built));
     return it->second;
 }
+
+// Auction house gear upgrades (idle:ah_buy_upgrade, the house scan in Build): a free world bot buys only from this level, only a
+// piece at least kAhUpgradeMargin better than the worn one, and never above kAhUpgradeVendorMult times its vendor sell price.
+constexpr uint8  kAhUpgradeMinLevel   = 10;
+constexpr float  kAhUpgradeMargin     = 0.10f;
+constexpr uint32 kAhUpgradeVendorMult = 20;
 
 // #4B-1(b): per-unit FAIR-VALUE CEILING for a buyable reagent. The buy-side
 // rule (idle:ah_buy_reagents) refuses any listing/commodity whose per-unit
@@ -1348,6 +1416,27 @@ inline uint64 BridgeGoalKey(uint32 toMap, float tx, float ty)
            (uint64((uint32(int32(ty)) >> 4) & 0x1FFFFF));
 }
 
+// [quest_offer_refused] summary: the per-offer lines are DEBUG now (176,000 an hour on a 500-bot run, stress2fix 12-09); every
+// 10 minutes one INFO line counts the refusals by reason.
+void NoteOfferRefused(char const* why, uint32 now_ms)
+{
+    static std::mutex mx;
+    static std::map<std::string, uint32> counts;
+    static uint32 since_ms = 0;
+    std::lock_guard<std::mutex> lock(mx);
+    ++counts[why];
+    if (since_ms == 0)
+        since_ms = now_ms ? now_ms : 1u;
+    if (now_ms - since_ms < 10u * 60u * 1000u)
+        return;
+    std::string text;
+    for (auto const& [reason, n] : counts)
+        text += Trinity::StringFormat("{}{}={}", text.empty() ? "" : " ", reason, n);
+    TC_LOG_INFO("playerbot.v2", "[quest_offer_refused] last 10 min by reason: {}", text);
+    counts.clear();
+    since_ms = now_ms ? now_ms : 1u;
+}
+
 bool GraphHasBridgeRoute(Player* p, BotAI* ai, uint32 toMap,
                          float tx, float ty, float tz)
 {
@@ -1363,6 +1452,10 @@ bool GraphHasBridgeRoute(Player* p, BotAI* ai, uint32 toMap,
     // stay latched (route legs are stable until the goal changes).
     constexpr uint32 kNegativeRetryMs = 3u * 60u * 1000u;
     const uint32 probe_now = GameTime::GetGameTimeMS();
+    // A goal decided lately (not the current one): take that decision back instead of probing again.
+    if (ai->reloc_bridge_goal_key() != goalKey && ai->restore_bridge_decision(goalKey) &&
+        (ai->reloc_bridge_has() || probe_now - ai->reloc_bridge_at_ms() < kNegativeRetryMs))
+        return ai->reloc_bridge_has();
     const bool negative_expired =
         ai->reloc_bridge_goal_key() == goalKey && !ai->reloc_bridge_has() &&
         (probe_now - ai->reloc_bridge_at_ms()) >= kNegativeRetryMs;
@@ -1410,15 +1503,24 @@ bool GraphHasBridgeRoute(Player* p, BotAI* ai, uint32 toMap,
                     legs.push_back(pl);
                 }
             }
-            TC_LOG_INFO("playerbot.v2",
-                "[bridge_probe] {} goal=({}:{:.0f},{:.0f}) route_ok={} legs={} has_bridge={} "
-                "from_attach={} to_attach={}",
-                p->GetName(), toMap, tx, ty, route.ok ? 1 : 0, route.legs.size(),
-                has_bridge ? 1 : 0, route.from_attach_count, route.to_attach_count);
+            // One line per bot per minute, saying how many probes it ran since the last one (292,000 lines an hour on a
+            // 500-bot run, stress2fix 12-09: a bot whose goal moves between 16 y cells re-probes on every move).
+            ++ai->bridge_probes_unlogged;
+            if (ai->bridge_probe_log_ms == 0 || probe_now - ai->bridge_probe_log_ms >= 60000u)
+            {
+                TC_LOG_INFO("playerbot.v2",
+                    "[bridge_probe] {} goal=({}:{:.0f},{:.0f}) route_ok={} legs={} has_bridge={} "
+                    "from_attach={} to_attach={} probes_this_minute={}",
+                    p->GetName(), toMap, tx, ty, route.ok ? 1 : 0, route.legs.size(),
+                    has_bridge ? 1 : 0, route.from_attach_count, route.to_attach_count, ai->bridge_probes_unlogged);
+                ai->bridge_probe_log_ms = probe_now ? probe_now : 1u;
+                ai->bridge_probes_unlogged = 0;
+            }
         }
         ai->set_reloc_bridge_decision(goalKey, has_bridge, probe_now);
         if (has_bridge)
             ai->set_reloc_bridge_legs(std::move(legs));
+        ai->remember_bridge_decision();
     }
     return ai->reloc_bridge_has();
 }
@@ -2021,6 +2123,17 @@ SnapRecyclePool& RecyclePool()
 
 } // anonymous
 
+// No school of damage hurts the unit right now (NearbyUnit::damage_immune): each school is immune, or its damage taken is cut to
+// nothing. The same reading as the raid brain's EnemySchoolMasks, all seven schools at once.
+static bool TakesNoDamage(Unit const* u)
+{
+    for (uint32 school = SPELL_SCHOOL_MASK_NORMAL; school <= SPELL_SCHOOL_MASK_ARCANE; school <<= 1)
+        if (!u->IsImmunedToDamage(SpellSchoolMask(school)) &&
+            u->GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_DAMAGE_PERCENT_TAKEN, school) > 0.0f)
+            return false;
+    return true;
+}
+
 // A boss that stands immune to players until one comes near: its SmartAI script makes it attackable on an out-of-combat
 // line-of-sight event (event 10, action 144 with 0). Ruins of Lordaeron's Rath'mael 250657 stands at his ritual like that and wakes
 // at 20 y; rol_full af61 (22 Nov) walked past him to The Baron and Bjork (boss_skipped), because every boss scan took him for
@@ -2125,6 +2238,9 @@ static void BuildDungeonScan(Player* p, BotAI* bot_ai, BotSnapshot& snap)
             continue;
         if (!p->IsValidAttackTarget(c))
             continue;
+        // A neutral creature is no next pack: the tank walks past it as the group does (idle:tank_pull_next, NearbyUnit::hostile).
+        if (!c->IsHostileTo(p))
+            continue;
         DE::ScanUnit su;
         su.guid = c->GetGUID();
         su.entry = c->GetEntry();
@@ -2133,6 +2249,195 @@ static void BuildDungeonScan(Player* p, BotAI* bot_ai, BotSnapshot& snap)
         de.scan_hostiles.push_back(su);
     }
 }
+
+// Known fishing water (idle:fishing_walk): the spawn points of the fishing pools (gameobject type FISHINGHOLE) mark water that holds
+// fish, whether the pool is up now or not. For each, the first time a bot looks for one near it, a spot on the shore 8-16 y away is
+// worked out (dry, on the navmesh) and kept. Builds of different maps run side by side, so the list is built once
+// (call_once) and the shore search runs under a lock; it is cached per pool, so the lock is held for real work only a
+// few times per pool for the life of the server.
+namespace FishWater {
+// A bot walks this far at most to fish. 150 y found no water for any bot in stress2fix (12-09: walk=0, no_water 44-104
+// bot-minutes per 10 min): the pools lie along coasts and lakes, rarely that close to where bots quest. 400 y is under half a
+// minute's run, still a stop on the way and not a trip.
+constexpr float kSpotYards = 400.0f;
+// Shores worked out so far: found / none, logged with the [fishing] index every 10 minutes by Nearest.
+std::atomic<uint32> g_shores_found{ 0 }, g_shores_none{ 0 };
+struct Hole { float x, y, z; uint8 state = 0; float sx = 0.f, sy = 0.f, sz = 0.f; };   // state 0 not looked at, 1 shore found, 2 none
+std::unordered_map<uint32, std::vector<Hole>>& Holes()
+{
+    static std::once_flag once;
+    static std::unordered_map<uint32, std::vector<Hole>> holes;
+    std::call_once(once, []() {
+        size_t n = 0;
+        for (auto const& [spawn_id, d] : sObjectMgr->GetAllGameObjectData())
+            if (GameObjectTemplate const* t = sObjectMgr->GetGameObjectTemplate(d.id); t && t->type == GAMEOBJECT_TYPE_FISHINGHOLE)
+            {
+                holes[d.mapId].push_back(Hole{ d.spawnPoint.GetPositionX(), d.spawnPoint.GetPositionY(), d.spawnPoint.GetPositionZ() });
+                ++n;
+            }
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} fishing pool spawns on {} maps mark the water bots walk to", n, holes.size());
+    });
+    return holes;
+}
+
+std::mutex& ShoreLock() { static std::mutex m; return m; }
+
+bool Shore(Player* p, Hole& h)
+{
+    if (h.state)
+        return h.state == 1;
+    Map* map = p->GetMap();
+    // The navmesh tile and the terrain under a pool 400 y off are only there while its grid is loaded: a search there would
+    // mark a good pool "no ground" for good. Left unsearched until a bot comes close enough for the grid to load.
+    if (!map->IsGridLoaded(h.x, h.y))
+        return false;
+    h.state = 2;
+    // Out from the pool to 34 y: a pool often lies out in a lake or off a beach, past 16 y from any ground (stress3fix 12-09:
+    // 75 of 154 pools had no shore within 16 y). Any water in front of the bot will do (idle:fishing casts at what it sees),
+    // so a shore within cast range of the lake is enough, not only one within reach of the pool itself.
+    for (float d : { 10.0f, 14.0f, 8.0f, 18.0f, 22.0f, 26.0f, 30.0f, 34.0f })
+        for (int k = 0; k < 16; ++k)
+        {
+            float const a = float(k) * float(M_PI) / 8.0f;
+            float const cx = h.x + std::cos(a) * d, cy = h.y + std::sin(a) * d;
+            float const gz = map->GetHeight(p->GetPhaseShift(), cx, cy, h.z + 10.0f, true, 30.0f);
+            if (gz <= INVALID_HEIGHT || gz < h.z - 2.0f || gz > h.z + 12.0f)
+                continue;
+            if (map->GetLiquidStatus(p->GetPhaseShift(), cx, cy, gz + 0.1f, {}) != LIQUID_MAP_NO_WATER)
+                continue;
+            Position nav;
+            if (!::Playerbot::BotMovement::NearestNavPoint(p, cx, cy, gz, 4.0f, 3.0f, nav))
+                continue;
+            h.state = 1;
+            h.sx = nav.GetPositionX(); h.sy = nav.GetPositionY(); h.sz = nav.GetPositionZ();
+            g_shores_found.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    g_shores_none.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+// The vendors that sell a fishing pole for gold, per map: the cheapest pole each sells. Built once from the creature spawns and
+// their vendor lists. A bot that likes fishing and has no pole buys one (idle:fishing_buy_pole), as a player does.
+struct PoleVendor { uint32 entry; uint32 faction; uint32 item; uint32 price; float x, y, z; };
+std::unordered_map<uint32, std::vector<PoleVendor>> const& PoleVendors()
+{
+    static std::once_flag once;
+    static std::unordered_map<uint32, std::vector<PoleVendor>> vendors;
+    std::call_once(once, []() {
+        std::unordered_map<uint32, std::pair<uint32, uint32>> pole_of;   // creature entry -> (item, price); item 0 = sells none
+        size_t n = 0;
+        for (auto const& [spawn_id, d] : sObjectMgr->GetAllCreatureData())
+        {
+            CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(d.id);
+            if (!ct || !(ct->npcflag & UNIT_NPC_FLAG_VENDOR))
+                continue;
+            auto it = pole_of.find(d.id);
+            if (it == pole_of.end())
+            {
+                std::pair<uint32, uint32> best{ 0, 0 };
+                if (VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(d.id))
+                    for (uint32 i = 0; i < items->GetItemCount(); ++i)
+                        if (VendorItem const* vi = items->GetItem(i); vi && vi->ExtendedCost == 0 && vi->PlayerConditionId == 0
+                            && ::Playerbot::V2::Gear::IsFishingPole(vi->item))
+                            if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(vi->item))
+                                if (best.first == 0 || t->GetBuyPrice() < best.second)
+                                    best = { vi->item, t->GetBuyPrice() };
+                it = pole_of.emplace(d.id, best).first;
+            }
+            if (it->second.first == 0)
+                continue;
+            vendors[d.mapId].push_back(PoleVendor{ d.id, ct->faction, it->second.first, it->second.second,
+                d.spawnPoint.GetPositionX(), d.spawnPoint.GetPositionY(), d.spawnPoint.GetPositionZ() });
+            ++n;
+        }
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} vendor spawns on {} maps sell a fishing pole", n, vendors.size());
+    });
+    return vendors;
+}
+
+constexpr float kPoleVendorYards = 800.0f;
+
+// The nearest vendor within kPoleVendorYards on `p`'s map that sells a pole and is not hostile to it.
+PoleVendor const* NearestPoleVendor(Player const* p)
+{
+    auto const& all = PoleVendors();
+    auto it = all.find(p->GetMapId());
+    if (it == all.end())
+        return nullptr;
+    FactionTemplateEntry const* mine = p->GetFactionTemplateEntry();
+    PoleVendor const* best = nullptr;
+    float best_d = kPoleVendorYards;
+    for (PoleVendor const& v : it->second)
+    {
+        float const d = std::hypot(v.x - p->GetPositionX(), v.y - p->GetPositionY());
+        if (d >= best_d)
+            continue;
+        FactionTemplateEntry const* theirs = sFactionTemplateStore.LookupEntry(v.faction);
+        if (!mine || !theirs || mine->IsHostileTo(theirs) || theirs->IsHostileTo(mine))
+            continue;
+        best = &v;
+        best_d = d;
+    }
+    return best;
+}
+
+bool HasFishingPole(Player const* p)
+{
+    if (Item const* mh = p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
+        if (::Playerbot::V2::Gear::IsFishingPole(mh->GetEntry()))
+            return true;
+    bool found = false;
+    p->ForEachItem(ItemSearchLocation::Inventory, [&found](Item* item)
+    {
+        if (::Playerbot::V2::Gear::IsFishingPole(item->GetEntry()))
+        {
+            found = true;
+            return ItemSearchCallbackResult::Stop;
+        }
+        return ItemSearchCallbackResult::Continue;
+    });
+    return found;
+}
+
+// The nearest shore within kSpotYards of `p`, false when none.
+bool Nearest(Player* p, float& x, float& y, float& z)
+{
+    auto& holes = Holes();
+    std::lock_guard<std::mutex> guard(ShoreLock());
+    static uint32 s_log_ms = 0;
+    if (uint32 const now = GameTime::GetGameTimeMS(); s_log_ms == 0 || now - s_log_ms >= 10u * 60u * 1000u)
+    {
+        if (s_log_ms != 0)
+            TC_LOG_INFO("playerbot.v2", "[fishing] shores by fishing pools so far: {} found, {} with no dry navmesh ground near",
+                g_shores_found.load(std::memory_order_relaxed), g_shores_none.load(std::memory_order_relaxed));
+        s_log_ms = now ? now : 1u;
+    }
+    auto it = holes.find(p->GetMapId());
+    if (it == holes.end())
+        return false;
+    float const px = p->GetPositionX(), py = p->GetPositionY();
+    std::vector<std::pair<float, Hole*>> near;
+    for (Hole& h : it->second)
+        if (float const d = std::hypot(h.x - px, h.y - py); d <= kSpotYards)
+            near.emplace_back(d, &h);
+    std::sort(near.begin(), near.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    int looked = 0;
+    for (auto const& [d, h] : near)
+    {
+        if (!h->state && !p->GetMap()->IsGridLoaded(h->x, h->y))
+            continue;   // not loaded: no answer yet (Shore)
+        if (!h->state && ++looked > 3)
+            break;   // at most three new shores worked out per scan
+        if (Shore(p, *h))
+        {
+            x = h->sx; y = h->sy; z = h->sz;
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace FishWater
 
 std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* bot_ai, SnapshotVer next_version, TickId tick)
 {
@@ -2162,6 +2467,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     snap->identity.xp            = p->GetXP();
     snap->identity.xp_for_level  = p->GetXPForNextLevel();
     snap->identity.rest_bonus_xp = static_cast<uint32>(p->GetRestMgr().GetRestBonus(REST_TYPE_XP));
+    snap->identity.in_rest_area  = p->HasPlayerFlag(PLAYER_FLAGS_RESTING);
     // PvP — honor track lives on m_activePlayerData (UpdateField), no
     // dedicated Player accessor in 12.0. The HK counters are uint32; honor
     // xp / level are uint32 as well.
@@ -2900,6 +3206,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         if (WorldSession const* sess = p->GetSession())
             snap->players_own_character = !Services::Accounts().is_pool_account(sess->GetAccountId());
         snap->plays_as_human = Scenario::PlaysAsHuman(p);
+        // Self bot (Scoon's Polestar patch): a registered bot played from a real game client. Its own questing is off until
+        // `.playerbot self quest on` (Guide::RoamEnabled).
+        FillSelfBotState(p, &*snap);
         if (uint64 const owner_low = Services::Owners().OwnerCharacter(snap->bot_id))
         {
             ObjectGuid owner_guid = ObjectGuid::Create<HighGuid::Player>(owner_low);
@@ -3455,6 +3764,20 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                               item->GetTemplate()->GetClass() == ITEM_CLASS_CONTAINER)
             ? static_cast<uint8>(std::min<uint32>(item->GetTemplate()->GetContainerSlots(), 255u))
             : 0u;
+        // Loot inside (a clam, a sack, a lockbox) and a lock still shut (Item::IsLocked: not picked yet). Wrapped gifts are left out:
+        // opening one runs an async character query the bot can't take the loot of.
+        if (ItemTemplate const* lt = item->GetTemplate(); lt && lt->HasFlag(ITEM_FLAG_HAS_LOOT) && !item->IsWrapped())
+        {
+            ii.openable = true;
+            ii.locked = lt->GetLockID() != 0 && item->IsLocked();
+            if (LockEntry const* lock = ii.locked ? sLockStore.LookupEntry(lt->GetLockID()) : nullptr)
+                for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+                    if (lock->Type[i] == LOCK_KEY_SKILL && SkillByLockType(LockType(lock->Index[i])) == SKILL_LOCKPICKING)
+                    {
+                        ii.lock_pick_skill = int16(lock->Skill[i]);
+                        break;
+                    }
+        }
         // Stat block — only meaningful for equippable items (equip_slot
         // 0..18). Skip the population for vendor trash / consumables to
         // keep snapshot construction cheap; the upgrade rule already gates
@@ -3872,6 +4195,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             if (it.quality == 0)       continue;   // skip POOR
             EquippedItem const& cur = snap->inventory.equipped[dst];
             uint32 const cur_entry = ::Playerbot::V2::Gear::IsFishingPole(cur.entry) ? 0u : cur.entry;   // a fishing pole is no weapon
+            // A player's own alt only fills empty slots from its bags (the auto-equip rules), so only those are pending.
+            if (snap->players_own_character && cur_entry != 0) continue;
             // A shield tank's shield over a weapon in the off hand is pending whatever the scores, as the rules wear it.
             if (::Playerbot::V2::Gear::ShieldGoesOnShieldTank(uint16(snap->identity.spec), dst, it.entry, cur_entry))
             {
@@ -3889,6 +4214,11 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                                             it.entry, cur_entry, eq[EQUIPMENT_SLOT_MAINHAND].entry, eq[EQUIPMENT_SLOT_OFFHAND].entry,
                                             snap->owner_guid.IsEmpty(), snap->guid.GetCounter()))
                     continue;
+            }
+            else if (int8 const sw = ::Playerbot::V2::Gear::SpellWeaponUpgrade(snap->identity.cls, uint16(snap->identity.spec), snap->identity.level,
+                                                                        dst, it.entry, cur_entry, snap->inventory.equipped[EQUIPMENT_SLOT_OFFHAND].entry); sw >= 0)
+            {
+                if (sw == 0) continue;   // a caster's weapon: the role score decides, as in the auto-equip rules
             }
             else if (cur_entry != 0 &&
                 EquipFitScore(it.stats, it.item_level, snap->stat_weights) *
@@ -4496,11 +4826,29 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     snap->combat.big_raid = false;
     snap->combat.raid_group = false;
     snap->combat.chase_nopath_target = ObjectGuid::Empty;
+    snap->combat.chase_detour_target = ObjectGuid::Empty;
+    snap->combat.chase_detour_walk = 0.f;
+    snap->combat.chase_detour_straight = 0.f;
     if (p->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
         if (auto const* chase = dynamic_cast<ChaseMovementGenerator const*>(p->GetMotionMaster()->GetCurrentMovementGenerator()))
-            if (chase->GetNoPathStreak() >= 2)
-                if (Unit const* ct = chase->GetTarget())
+            if (Unit const* ct = chase->GetTarget())
+            {
+                if (chase->GetNoPathStreak() >= 2)
                     snap->combat.chase_nopath_target = ct->GetGUID();
+                else
+                {
+                    // The last path built walks far more than the straight line: the target is behind a wall or a floor and the chase
+                    // goes round (sfk652 r8: Deathstalker Adamant 24 y off, 140 y walking through the uncleared hall).
+                    float const walk = chase->GetLastPathLength();
+                    float const straight = chase->GetLastStraightDist();
+                    if (straight > 0.f && walk > std::max(2.5f * straight, straight + 25.f))
+                    {
+                        snap->combat.chase_detour_target = ct->GetGUID();
+                        snap->combat.chase_detour_walk = walk;
+                        snap->combat.chase_detour_straight = straight;
+                    }
+                }
+            }
     if (Group const* tg = p->GetGroup())
     {
         snap->combat.big_raid = tg->GetMembersCount() > 15;
@@ -4744,6 +5092,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // Firewall Platters — encounter mechanics the bot can't kill).
             u.no_xp_kill = !ac->CanGiveExperience();
             u.is_pacified = ac->HasUnitFlag(UNIT_FLAG_PACIFIED);
+            u.damage_immune = TakesNoDamage(ac);
             // Uninteractible (NOT_SELECTABLE) attackers can never be acquired as a
             // victim (IsValidAttackTarget rejects them). Mark so the self-acquire
             // and the in-combat boss-advance treat them as un-fightable — the bot
@@ -5421,6 +5770,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 // HasUnitFlag check read false and the bot still engaged it. The
                 // template flag is the reliable signal for these static props.
                 u.is_pacified = c->HasUnitFlag(UNIT_FLAG_PACIFIED);
+                u.damage_immune = TakesNoDamage(c);
                 {
                     MovementGeneratorType const mt = c->GetMotionMaster()->GetCurrentMovementGeneratorType();
                     u.is_fleeing = mt == FLEEING_MOTION_TYPE || mt == TIMED_FLEEING_MOTION_TYPE || mt == ASSISTANCE_MOTION_TYPE;
@@ -5447,6 +5797,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 {
                     // CreatureType is uint8 in TC; Beast=1, etc.
                     u.creature_type = uint8(ct->type);
+                    u.has_pockets = c->CanGeneratePickPocketLoot() && c->GetCreatureDifficulty()
+                        && c->GetCreatureDifficulty()->PickPocketLootID != 0;
                     // Static props only: a unit that is hitting somebody is no prop. Pyroguard Emberseer is spawned with these flags
                     // and its script clears them on the live unit, so the template flags kept the attackable boss out of the
                     // raid tracker and the DPS stood idle (UBRS 20 Oct).
@@ -6144,6 +6496,11 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     // are turn-in-ready or only contain implicit objectives (LEARNSPELL,
     // MIN_REPUTATION, AREATRIGGER without coords, etc).
     {
+        // Polestar guide follower (Scoon's Polestar patch): the guide's current step, before the picker and the offer scan
+        // read it. Inactive (reset) for every character without `.playerbot self guide on`.
+        ::Playerbot::Guide::BuildView(p, snap->guide);
+        GuideView const& guide_view = snap->guide;
+        bool best_same_map_guide = false;   // the chosen same-map objective is one of the guide's focus quests
         // bot_ai is the build-target's pre-resolved bot logic (function parameter).
         const uint32 now_ms = GameTime::GetGameTimeMS();
         const uint32 bot_map = p->GetMapId();
@@ -6154,6 +6511,13 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         QuestObjectiveEntry best_any{};
         uint32 best_any_quest = 0;
         bool   best_any_set = false;
+        // The last resort after best_any: the first open objective whose quest POI is on ANOTHER open (not instanced) map. Taken
+        // only when the bot has nothing at all on its own map and no turn-in, so the travel pipeline (boat, zeppelin, flight)
+        // takes it to its quests instead of leaving it with no objective. stress2 (12-09): an L12 in Stormwind holding only
+        // Darkshore quests, an L55 in Silithus with only an Eastern Kingdoms one, logged [picker_none] every minute for 2 hours.
+        QuestObjectiveEntry best_far{};
+        uint32 best_far_quest = 0;
+        bool   best_far_set = false;
         QuestObjectiveEntry best_same_map{};
         uint32 best_same_map_quest = 0;
         bool   best_same_map_set = false;
@@ -6161,6 +6525,19 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         // the NEAREST local actionable objective (2026-06-20), not the first in scan
         // order — see the selection loop below.
         float  best_same_map_dist = std::numeric_limits<float>::max();
+        // A guide focus quest beats any other local objective; among equals the nearer one wins.
+        auto guide_better = [&](uint32 qid, float edge)
+        {
+            bool const gf = guide_view.active && guide_view.IsFocus(qid);
+            if (gf != best_same_map_guide) return gf;
+            return edge < best_same_map_dist;
+        };
+        // The local objective chosen on the last build (BotAI::picker_local_quest): its nearest objective this build, if it is still
+        // a candidate. It stays the choice unless the nearest is clearly nearer (see the selection below).
+        const uint32 sticky_quest = bot_ai ? bot_ai->picker_local_quest() : 0u;
+        QuestObjectiveEntry sticky_obj{};
+        bool   sticky_set = false;
+        float  sticky_dist = std::numeric_limits<float>::max();
         // Track best breadcrumb / DB2-criteria fallback. Two flavours:
         //
         //   a) Quest has NO `quest_objectives` rows at all (Time Trials
@@ -6254,8 +6631,16 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // even accept this quest at its current level, don't pursue it as the
             // active objective. Legit quests (bot meets the level) are unaffected.
             if (Quest const* lvlq = sObjectMgr->GetQuestTemplate(q.quest_id))
+            {
                 if (!const_cast<Player*>(p)->SatisfyQuestMinLevel(lvlq, false))
                     continue;
+                // Scoon's Polestar patch: strict level cap the other way. A grey quest (classic: no XP left in it) is not worth a trip:
+                // it is worked only when it is done and its zone is the one the character stands in (hand it in on the way past).
+                // A level 60 hearthed to the Valley of Trials and went after its old starter quests (2026-11-30).
+                if (QuestGreyForSoloBot(p, lvlq) &&
+                    !(q.state == 1 && lvlq->GetZoneOrSort() > 0 && uint32(lvlq->GetZoneOrSort()) == p->GetZoneId()))
+                    continue;
+            }
             // For state=1 (complete) quests, the nearest_quest_turnin
             // pathway in State_Idle takes over IF an ender NPC is
             // physically present nearby. When no ender is visible (e.g.
@@ -6355,8 +6740,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                         const float ddy = poiy - p->GetPositionY();
                         const float edge = std::sqrt(ddx * ddx + ddy * ddy);
                         constexpr float kFarObjective = 1500.0f;
-                        if (edge <= kFarObjective && edge < best_same_map_dist)
+                        if (edge <= kFarObjective && guide_better(q.quest_id, edge))
                         {
+                            best_same_map_guide = guide_view.active && guide_view.IsFocus(q.quest_id);
                             QuestObjectiveEntry synth{};
                             synth.id             = 0;
                             synth.quest_id       = q.quest_id;
@@ -6540,6 +6926,13 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                             best_any_quest = q.quest_id;
                             best_any_set = true;
                         }
+                        else if (!best_far_set && !quest_poi_map_unreachable && quest_poi_map >= 0 &&
+                                 uint32(quest_poi_map) != bot_map)
+                        {
+                            best_far = o;
+                            best_far_quest = q.quest_id;
+                            best_far_set = true;
+                        }
                         // Same-map test: the quest's POI map when it has POI
                         // (POI wins); a quest with NO POI at all (most vanilla
                         // quests) is local when the objective-location index has
@@ -6581,12 +6974,19 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                                     std::sqrt(ddx * ddx + ddy * ddy) - orad);
                             }
                             constexpr float kFarObjective = 1500.0f;  // ~one zone
-                            if (edge <= kFarObjective && edge < best_same_map_dist)
+                            if (edge <= kFarObjective && guide_better(q.quest_id, edge))
                             {
+                                best_same_map_guide = guide_view.active && guide_view.IsFocus(q.quest_id);
                                 best_same_map = o;
                                 best_same_map_quest = q.quest_id;
                                 best_same_map_set = true;
                                 best_same_map_dist = edge;
+                            }
+                            if (sticky_quest && q.quest_id == sticky_quest && edge <= kFarObjective && edge < sticky_dist)
+                            {
+                                sticky_obj = o;
+                                sticky_set = true;
+                                sticky_dist = edge;
                             }
                             // No early-exit: keep scanning ALL objectives/quests so a
                             // closer one later in the list can still win. A far
@@ -6628,6 +7028,19 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         // (observed: Durnan, bc_sm Q25986 ender 1168y chosen over best_same_map
         // Q26118 use-item 210y, so the sledgehammer never got used). Prefer the
         // turn-in only when it isn't dramatically farther than the near objective.
+        // HYSTERESIS: keep last build's local objective while it is still a candidate, unless the nearest one is clearly nearer
+        // (150 y, or a quarter of the kept one's distance when that is more). Straight-line distances of two objectives about as
+        // far away swap places as the bot's road bends, and re-picking every build sent it back and forth between them.
+        if (sticky_set && best_same_map_set && best_same_map_quest != sticky_quest)
+        {
+            const float margin = std::max(150.0f, sticky_dist * 0.25f);
+            if (best_same_map_dist > sticky_dist - margin)
+            {
+                best_same_map = sticky_obj;
+                best_same_map_quest = sticky_quest;
+                best_same_map_dist = sticky_dist;
+            }
+        }
         constexpr float kTurnInBiasYards = 250.0f;
         const bool prefer_turnin = best_breadcrumb_sm_set &&
             (!best_same_map_set ||
@@ -6681,6 +7094,16 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             snap->quest_log.current_objective = best_any;
             snap->quest_log.current_quest_id  = best_any_quest;
         }
+        else if (best_far_set)
+        {
+            // Nothing on this map and no turn-in: the quests are across the sea. Go there (travel pipeline, cross-map POI).
+            snap->quest_log.current_objective = best_far;
+            snap->quest_log.current_quest_id  = best_far_quest;
+        }
+
+        // Remember the local objective for the hysteresis above (0 when a turn-in, a far objective or nothing was chosen).
+        if (bot_ai)
+            bot_ai->set_picker_local_quest(!in_dungeon_run && !prefer_turnin && best_same_map_set ? best_same_map_quest : 0u);
 
         // DIAG [picker_choice]: a same-map objective was chosen WHILE a cross-map
         // breadcrumb (a completed quest's turn-in) was ALSO available — the exact
@@ -6772,12 +7195,15 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             }
             if (has_complete)
             {
+                char const* last_rule = bot_ai ? bot_ai->last_rule_fired() : nullptr;
                 TC_LOG_INFO("playerbot.v2",
-                    "[picker_none] {} quests={} flags[sm={} any={} bc_sm={} bc={}] bot_map={}",
+                    "[picker_none] {} quests={} flags[sm={} any={} bc_sm={} bc={} far={}] bot_map={} lvl={} zone={} at=({:.0f},{:.0f}) "
+                    "last_rule={}",
                     snap->identity.name, uint32(snap->quest_log.quests.size()),
                     best_same_map_set ? 1 : 0, best_any_set ? 1 : 0,
-                    best_breadcrumb_sm_set ? 1 : 0, best_breadcrumb_set ? 1 : 0,
-                    bot_map);
+                    best_breadcrumb_sm_set ? 1 : 0, best_breadcrumb_set ? 1 : 0, best_far_set ? 1 : 0,
+                    bot_map, uint32(p->GetLevel()), p->GetZoneId(), p->GetPositionX(), p->GetPositionY(),
+                    last_rule ? last_rule : "-");
                 for (auto const& dq : snap->quest_log.quests)
                 {
                     // Which of the picker's skip gates (in loop order) drops this quest.
@@ -6793,10 +7219,33 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                         skip = "turnin_blacklist";
                     else if (!QuestHasAnyEnder(dq.quest_id))
                         skip = "no_ender";
+                    else if (dqt && QuestGreyForSoloBot(p, dqt))
+                        skip = "grey";
                     TC_LOG_INFO("playerbot.v2",
-                        "[picker_none]   q{} state={} objs={} ender_resolved={} ender_map={} skip={}",
+                        "[picker_none]   q{} state={} objs={} ender_resolved={} ender_map={} ender_at=({:.0f},{:.0f},{:.0f}) skip={}",
                         dq.quest_id, uint32(dq.state), uint32(dq.objectives.size()),
-                        dq.ender_resolved ? 1 : 0, dq.ender_map_id, skip);
+                        dq.ender_resolved ? 1 : 0, dq.ender_map_id, dq.ender_x, dq.ender_y, dq.ender_z, skip);
+                    // An incomplete quest the gates above let through: what the objective loop made of each open objective.
+                    // bl = this bot gave the objective up for now; spawn_here = its target spawns on this map (best_any);
+                    // local = its POI or objective cluster is on this map (best_same_map, within 1500 y).
+                    if (dq.state == 0 && std::strcmp(skip, "none") == 0)
+                    {
+                        QuestPOIData const* dpoi = sObjectMgr->GetQuestPOIData(int32(dq.quest_id));
+                        int32 const dpoi_map = dpoi && !dpoi->Blobs.empty() ? dpoi->Blobs.front().MapID : -1;
+                        for (auto const& o : dq.objectives)
+                        {
+                            bool const odone = (o.amount > 0 && o.progress >= o.amount) || o.amount == 0;
+                            if (odone || (o.flags & 0x0004)) continue;
+                            bool const local = dpoi_map == int32(bot_map) ||
+                                (dpoi_map < 0 && QuestObjectiveHasClusterOnMap(dq.quest_id, o.id, bot_map).value_or(false));
+                            TC_LOG_INFO("playerbot.v2",
+                                "[picker_none]     o{} type={} flags={} {}/{} bl={} spawn_here={} local={} poi_map={}",
+                                o.id, uint32(o.type), uint32(o.flags), o.progress, o.amount,
+                                bot_ai && bot_ai->objective_blacklisted(dq.quest_id, o.id, now_ms) ? 1 : 0,
+                                ObjectiveHasSameMapSpawn(o, p->GetPositionX(), p->GetPositionY(), bot_map) ? 1 : 0,
+                                local ? 1 : 0, dpoi_map);
+                        }
+                    }
                 }
             }
         }
@@ -7057,6 +7506,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 u.o      = c->GetOrientation();
                 if (Unit const* v = c->GetVictim()) u.victim = v->GetGUID();
                 u.creature_type = uint8(c->GetCreatureType());
+                u.has_pockets = c->CanGeneratePickPocketLoot() && c->GetCreatureDifficulty()
+                    && c->GetCreatureDifficulty()->PickPocketLootID != 0;
                 snap->combat.nearby_enemies.push_back(u);
                 already_in_enemies.insert(c->GetGUID());
                 ++appended;
@@ -7220,7 +7671,13 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 const double n = double(matched->Points.size());
                 const float cx = float(sx / n);
                 const float cy = float(sy / n);
-                const float cz = float(sz / n);
+                float cz = float(sz / n);
+                // About a third of the quest_poi_points rows have no height (Z = 0), which puts the goal below or above the ground where no
+                // path leads. Near the goal, where the bot walks to it in one go (idle:pursue_quest_goal), the height of the ground is
+                // taken instead. Not farther out: that would load distant grids.
+                if (cz == 0.f && uint32(matched->MapID) == p->GetMapId() && p->GetExactDist2d(cx, cy) < 300.f)
+                    if (float const ground = p->GetMap()->GetGridHeight(p->GetPhaseShift(), cx, cy); ground > INVALID_HEIGHT)
+                        cz = ground;
                 float radius_sq = 0.f;
                 for (auto const& pt : matched->Points)
                 {
@@ -7229,10 +7686,26 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                     const float r2 = dx*dx + dy*dy;
                     if (r2 > radius_sq) radius_sq = r2;
                 }
+                // Points with no height (Z 0 on every point: the older quest_poi_points rows carry none) put the goal at z 0, under
+                // the ground, and no path reaches it: Stormwind 2026-12-06, 37 [pursue_stall] lines in a day toward (-8782,836) and
+                // (-8888,680), every path_fail with dst z 0.0 and the bots walking about the Trade District for 180 s each. The
+                // goal's height is the floor under the centre, looked for down from just above the bot when it is on that map (the
+                // floor it walks on, not a roof above it), else from the top of the map.
+                float goal_z = cz;
+                bool any_z = false;
+                for (auto const& pt : matched->Points)
+                    if (pt.Z != 0) { any_z = true; break; }
+                if (!any_z && p->GetMapId() == uint32(matched->MapID))
+                {
+                    float h = p->GetMap()->GetHeight(p->GetPhaseShift(), cx, cy, p->GetPositionZ() + 30.0f, true, 200.0f);
+                    if (h <= INVALID_HEIGHT)
+                        h = p->GetMap()->GetHeight(p->GetPhaseShift(), cx, cy, MAX_HEIGHT, true, MAX_HEIGHT * 2.0f);
+                    goal_z = h > INVALID_HEIGHT ? h : p->GetPositionZ();
+                }
                 snap->quest_log.current_objective_poi.map_id = uint32(matched->MapID);
                 snap->quest_log.current_objective_poi.x      = cx;
                 snap->quest_log.current_objective_poi.y      = cy;
-                snap->quest_log.current_objective_poi.z      = cz;
+                snap->quest_log.current_objective_poi.z      = goal_z;
                 snap->quest_log.current_objective_poi.radius = std::sqrt(radius_sq);
                 snap->quest_log.current_objective_poi.valid  = true;
             }
@@ -9136,9 +9609,12 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                     if (const_cast<Player*>(p)->GetSkillValue(reqSkill) == 0)
                     {
                         if (offer_bot_ai && !offer_bot_ai->cant_take_quest_recent(qid, offer_now_ms))
-                            TC_LOG_INFO("playerbot.v2",
+                        {
+                            NoteOfferRefused("need_profession", offer_now_ms);
+                            TC_LOG_DEBUG("playerbot.v2",
                                 "[quest_offer_refused] bot={} quest={} lvl={} why=need_profession skill={}",
                                 p->GetName(), qid, uint32(p->GetLevel()), reqSkill);
+                        }
                         if (offer_bot_ai)
                             offer_bot_ai->note_cant_take_quest(qid, offer_now_ms);
                         continue;
@@ -9207,7 +9683,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                         else if (!mp->SatisfyQuestSeasonal(q, false))             why = "seasonal_cd";
                         else if (!mp->SatisfyQuestExpansion(q, false))            why = "expansion";
                         else if (!mp->SatisfyQuestDependentQuests(q, false))      why = "dep_quests";
-                        TC_LOG_INFO("playerbot.v2",
+                        NoteOfferRefused(why, offer_now_ms);
+                        TC_LOG_DEBUG("playerbot.v2",
                             "[quest_offer_refused] bot={} quest={} lvl={} why={}",
                             p->GetName(), qid, uint32(p->GetLevel()), why);
                         // When the failure is dep_prev (DependentPreviousQuests
@@ -9224,7 +9701,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                                 Quest const* pq = sObjectMgr->GetQuestTemplate(prevId);
                                 int32 group = pq ? pq->GetExclusiveGroup() : 0;
                                 bool rewarded = mp->IsQuestRewarded(prevId);
-                                TC_LOG_INFO("playerbot.v2",
+                                TC_LOG_DEBUG("playerbot.v2",
                                     "  dep_prev candidate quest={} group={} rewarded={}",
                                     prevId, group, rewarded ? 1 : 0);
                             }
@@ -9257,6 +9734,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 // them on query; bots otherwise hesitate and wander off, leaving the
                 // whole racial starter chain prev_quest-gated.
                 off.auto_accept = q->IsAutoAccept();
+                // Polestar guide on: only the guide's quests are offered (the native accept rules take them).
+                if (snap->guide.active && !snap->guide.OfferAllowed(qid))
+                    continue;
                 snap->quest_discovery.quest_offers.push_back(off);
             }
             // After walking every quest, if we added nothing, mark this
@@ -9315,12 +9795,12 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 if (u.npc_flags & kQuestGiverFlagMask) ++giver_npc_count;
             for (auto const& o : snap->world_objects.nearby_objects)
                 if (o.go_type == GAMEOBJECT_TYPE_QUESTGIVER) ++giver_go_count;
-            // Throttle to once per 5s per bot via the bot logic's last-scan
-            // timestamp so we don't spam every snapshot publish.
+            // Throttle to once a minute per bot via the bot logic's last-scan timestamp (every 5 s was 25,100 lines an hour on a
+            // 500-bot run, stress3fix 12-09).
             if (offer_bot_ai)
             {
                 const uint32 last_diag = offer_bot_ai->last_quest_diag_ms();
-                if (last_diag == 0 || (offer_now_ms - last_diag) >= 5000u)
+                if (last_diag == 0 || (offer_now_ms - last_diag) >= 60000u)
                 {
                     offer_bot_ai->set_last_quest_diag_ms(offer_now_ms);
                     TC_LOG_INFO("playerbot.v2",
@@ -9541,7 +10021,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // item when human group-mates would be miffed.
             if (ItemTemplate const* tmpl = sObjectMgr->GetItemTemplate(li->itemid))
             {
-                if (const_cast<Player*>(p)->CanRollNeedForItem(tmpl, p->GetMap(), false) == EQUIP_ERR_OK)
+                // Another class's tier 3 piece passes CanRollNeedForItem (the data opens it to every class): no need roll on it.
+                if (const_cast<Player*>(p)->CanRollNeedForItem(tmpl, p->GetMap(), false) == EQUIP_ERR_OK
+                    && ::Playerbot::Gear::ClassMayWear(tmpl, p->GetClass()))
                 {
                     const uint32 inv_type = tmpl->GetInventoryType();
                     const uint32 base_ilvl = tmpl->GetBaseItemLevel();
@@ -9638,6 +10120,216 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 }
             }
             snap->loot.loot_rolls.push_back(e);
+        }
+    }
+
+    // ---- Auction house gear upgrades (idle:ah_buy_upgrade) ----
+    // A free world bot at an auctioneer with gold to spare looks through the house for a piece it would wear over what it has,
+    // the way a player checks the auction house for a better weapon between quests. The listing's own Item is scored exactly as a
+    // bag item is (FindEquipSlot, AutoEquipSlot, the spec stat weights and LevellingArmorFactor that idle:equip_upgrade uses), so a
+    // piece bought here is one the bot puts on once it has taken the auction mail. A bigger margin than the equip rule's 5% keeps
+    // the bot from paying for a side-grade. The house walk is the costly part: it runs at most every kAhUpgradeScanMs per bot, and
+    // the builds in between republish the last result while the bot still stands at the same house.
+    if (bot_ai && near_auctioneer_spawn && Services::Config().economy_buy_upgrades() && p->GetLevel() >= kAhUpgradeMinLevel
+        && !p->GetGroup() && !p->InBattleground() && Services::Owners().GetOwner(snap->bot_id).account_id == 0
+        && p->GetMoney() > uint64(50000u + p->GetLevel() * 2000u))
+    {
+        uint32 house_id = snap->auction.at_house_id;
+        if (house_id == 0)
+        {
+            constexpr float kAuctioneerRange = 6.0f;
+            std::list<Creature*> creatures;
+            Trinity::AnyUnitInObjectRangeCheck check(p, kAuctioneerRange);
+            Trinity::CreatureListSearcher<Trinity::AnyUnitInObjectRangeCheck> searcher(p, creatures, check);
+            Cell::VisitAllObjects(p, searcher, kAuctioneerRange);
+            for (Creature* c : creatures)
+            {
+                if (c && (c->GetNpcFlags() & UNIT_NPC_FLAG_AUCTIONEER))
+                {
+                    AuctionHouseMgr::GetAuctionHouseEntry(c->GetFaction(), &house_id);
+                    break;
+                }
+            }
+        }
+        if (house_id != 0)
+        {
+            const uint32 scan_now = GameTime::GetGameTimeMS();
+            const bool fresh = bot_ai->ah_upgrade_scan_ms() != 0 && bot_ai->ah_upgrade_scan_house() == house_id
+                && scan_now - bot_ai->ah_upgrade_scan_ms() < BotAI::kAhUpgradeScanMs;
+            if (fresh)
+                snap->auction.upgrade_listings = bot_ai->cached_upgrade_listings();
+            else if (AuctionHouseObject* aho = sAuctionMgr->GetAuctionsById(house_id))
+            {
+                auto const& weights = snap->stat_weights.spec_stat_weights;
+                const float dps_w = snap->stat_weights.spec_weapon_dps_weight;
+                const uint8 cls = snap->identity.cls;
+                const uint16 spec = uint16(snap->identity.spec);
+                const uint8 level = snap->identity.level;
+                auto score_block = [&](ItemStatBlock const& blk, uint16 ilvl, uint32 entry)
+                {
+                    float v = float(ilvl);
+                    for (size_t i = 0; i < weights.size(); ++i)
+                        v += float(blk.stats[i]) * weights[i];
+                    v += float(blk.weapon_dps_x10) * dps_w;
+                    return v * ::Playerbot::V2::Gear::LevellingArmorFactor(entry, cls, spec, level);
+                };
+                // The worn piece's score per slot, worked out once for the whole house walk.
+                std::array<float, EQUIPMENT_SLOT_END> worn_score{};
+                for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END && slot < snap->inventory.equipped.size(); ++slot)
+                {
+                    EquippedItem const& eq = snap->inventory.equipped[slot];
+                    worn_score[slot] = eq.entry ? score_block(eq.stats, eq.item_level, eq.entry) : 0.0f;
+                }
+                std::array<BotSnapshot::UpgradeListing, EQUIPMENT_SLOT_END> best{};   // the best piece per slot
+                for (auto it = aho->GetAuctionsBegin(); it != aho->GetAuctionsEnd(); ++it)
+                {
+                    AuctionPosting const& a = it->second;
+                    if (a.Items.size() != 1 || a.IsCommodity()) continue;   // gear is a single non-commodity item
+                    if (a.Owner == p->GetGUID() || a.BuyoutOrUnitPrice == 0) continue;
+                    Item* item = a.Items.front();
+                    ItemTemplate const* tmpl = item ? item->GetTemplate() : nullptr;
+                    if (!tmpl) continue;
+                    if (tmpl->GetClass() != ITEM_CLASS_WEAPON && tmpl->GetClass() != ITEM_CLASS_ARMOR) continue;
+                    if (tmpl->GetQuality() < ITEM_QUALITY_NORMAL) continue;
+                    if (!::Playerbot::V2::Gear::GearQualityAllowed(tmpl)) continue;   // Playerbot.Gear.MaxQuality (default blue)
+                    if (::Playerbot::V2::Gear::IsFishingPole(tmpl->GetId())) continue;
+                    // A fair price: what the piece sells to a vendor for, times kAhUpgradeVendorMult, or a level-scaled floor for pieces
+                    // with no vendor price. A player posting a green for 500 gold doesn't drain a bot that can afford it.
+                    const uint64 fair = std::max<uint64>(uint64(tmpl->GetSellPrice()) * kAhUpgradeVendorMult,
+                                                         uint64(level) * uint64(level) * 30u);
+                    if (a.BuyoutOrUnitPrice > fair) continue;
+                    if (p->CanUseItem(item) != EQUIP_ERR_OK) continue;
+                    const uint8 server_slot = p->FindEquipSlot(item, NULL_SLOT, /*swap*/ true);
+                    if (server_slot >= EQUIPMENT_SLOT_END) continue;
+                    const uint8 dst = ::Playerbot::V2::Gear::AutoEquipSlot(spec, server_slot, tmpl->GetId());
+                    if (dst >= EQUIPMENT_SLOT_END || dst >= snap->inventory.equipped.size()) continue;
+                    if (dst == EQUIPMENT_SLOT_BODY || dst == EQUIPMENT_SLOT_TABARD) continue;
+                    if (!::Playerbot::IsItemRenderableInSlot(item, p, dst)) continue;
+                    // An off-hand next to a two-hander can't be worn: FindEquipSlot offers the empty off-hand slot all the same
+                    // (live 12 Dec: L53-L57 bots bought Copper Daggers for slot 16 at "+999%").
+                    if (dst == EQUIPMENT_SLOT_OFFHAND && p->IsTwoHandUsed()) continue;
+                    // An empty slot is no reason to buy a piece far below the bot's level; a player fills it with something of its level.
+                    if (snap->inventory.equipped[dst].entry == 0 && level >= 20 && tmpl->GetBaseRequiredLevel() + 15 < int32(level)) continue;
+                    // A caster's or healer's weapon: the role score decides (spell power, +damage / +healing equip spells), as in the
+                    // equip rules that would put it on.
+                    int8 const sw = ::Playerbot::V2::Gear::SpellWeaponUpgrade(snap->identity.cls, spec, level, dst, tmpl->GetId(),
+                        snap->inventory.equipped[dst].entry, snap->inventory.equipped[EQUIPMENT_SLOT_OFFHAND].entry);
+                    if (sw == 0) continue;
+                    ItemStatBlock blk{};
+                    PopulateItemStatBlock(p, item, blk);
+                    const float score_new = score_block(blk, uint16(item->GetItemLevel(p)), tmpl->GetId());
+                    const float score_cur = worn_score[dst];
+                    uint16 gain_pct = 999;
+                    if (snap->inventory.equipped[dst].entry != 0)
+                    {
+                        const float margin = std::max(3.0f, score_cur * kAhUpgradeMargin);
+                        if (sw > 0)
+                            gain_pct = score_cur > 0.0f && score_new > score_cur ? uint16(std::min(998.0f, (score_new - score_cur) * 100.0f / score_cur)) : 1;
+                        else if (score_new <= score_cur + margin || score_cur <= 0.0f)
+                            continue;
+                        else
+                            gain_pct = uint16(std::min(998.0f, (score_new - score_cur) * 100.0f / score_cur));
+                    }
+                    else if (score_new <= 0.0f)
+                        continue;
+                    BotSnapshot::UpgradeListing& b = best[dst];
+                    if (b.auction_id != 0 && (b.gain_pct > gain_pct || (b.gain_pct == gain_pct && b.buyout <= a.BuyoutOrUnitPrice)))
+                        continue;
+                    b = { a.Id, tmpl->GetId(), a.BuyoutOrUnitPrice, dst, gain_pct };
+                }
+                std::vector<BotSnapshot::UpgradeListing> found;
+                for (auto const& b : best)
+                    if (b.auction_id != 0)
+                        found.push_back(b);
+                std::sort(found.begin(), found.end(), [](BotSnapshot::UpgradeListing const& x, BotSnapshot::UpgradeListing const& y)
+                    { return x.gain_pct != y.gain_pct ? x.gain_pct > y.gain_pct : x.buyout < y.buyout; });
+                if (found.size() > AuctionState::kMaxUpgradeListings)
+                    found.resize(AuctionState::kMaxUpgradeListings);
+                snap->auction.upgrade_listings = found;
+                bot_ai->set_ah_upgrade_scan(scan_now, house_id, std::move(found));
+            }
+        }
+    }
+
+    // ---- Fishing (idle:fishing) ----
+    // A free world bot that knows Fishing: is there water in front of where it stands, does its skill reach the zone's, and its bobber.
+    // The water probe reads the map in up to 144 points, so it runs at most every kFishScanMs and again only once the bot has moved.
+    if (bot_ai && Services::Config().world_fishing() && p->IsAlive() && !p->IsInCombat() && !p->GetGroup() && !p->InBattleground()
+        && p->GetMap() && !p->GetMap()->Instanceable() && Services::Owners().GetOwner(snap->bot_id).account_id == 0)
+    {
+        BotAI::FishScan& fs = bot_ai->fish_scan();
+        const uint32 fish_now = GameTime::GetGameTimeMS();
+        const float moved = std::hypot(p->GetPositionX() - fs.x, p->GetPositionY() - fs.y);
+        if (fs.at_ms == 0 || moved > 1.5f || fish_now - fs.at_ms >= BotAI::kFishScanMs)
+        {
+            fs.at_ms = fish_now ? fish_now : 1u;
+            fs.x = p->GetPositionX();
+            fs.y = p->GetPositionY();
+            fs.cast = ::Playerbot::KnownFishingCast(p);
+            fs.water = fs.cast && ::Playerbot::FishingWaterAngle(p, fs.cast, fs.angle);
+        }
+        // The shore of the nearest known fishing water, for a bot that likes fishing and has no water in front of it: the search reads
+        // the map, so it runs once a minute or after 40 y, not on every step of the walk there.
+        if (!fs.cast || fs.water || !LikesFishing(snap->bot_id, Services::Config().world_fishing_share()))
+            fs.spot = false;
+        else if (fs.spot_ms == 0 || fish_now - fs.spot_ms >= 60000u
+            || std::hypot(p->GetPositionX() - fs.spot_from_x, p->GetPositionY() - fs.spot_from_y) > 40.0f)
+        {
+            fs.spot_ms = fish_now ? fish_now : 1u;
+            fs.spot_from_x = p->GetPositionX();
+            fs.spot_from_y = p->GetPositionY();
+            fs.spot = FishWater::Nearest(p, fs.sx, fs.sy, fs.sz);
+        }
+        // A pole: in the bags or the hand, or the nearest vendor that sells one. Every 20 s (the walk to the vendor needs no
+        // finer answer, and idle:fishing_buy_pole waits out a buy before it tries again).
+        if (fs.cast && LikesFishing(snap->bot_id, Services::Config().world_fishing_share())
+            && (fs.pole_ms == 0 || fish_now - fs.pole_ms >= 20000u))
+        {
+            fs.pole_ms = fish_now ? fish_now : 1u;
+            fs.has_pole = FishWater::HasFishingPole(p);
+            fs.pv_entry = fs.pv_item = fs.pv_price = 0;
+            if (!fs.has_pole)
+                if (FishWater::PoleVendor const* v = FishWater::NearestPoleVendor(p))
+                {
+                    fs.pv_entry = v->entry; fs.pv_item = v->item; fs.pv_price = v->price;
+                    fs.pvx = v->x; fs.pvy = v->y; fs.pvz = v->z;
+                }
+        }
+        // Close to the pole vendor: the vendor itself (its guid for the buy, and where it stands now). Every build in the last
+        // 40 y, so the bot buys as it arrives.
+        fs.pv_guid.Clear();
+        if (!fs.has_pole && fs.pv_entry && std::hypot(fs.pvx - p->GetPositionX(), fs.pvy - p->GetPositionY()) <= 40.0f)
+            if (Creature* vendor = p->FindNearestCreature(fs.pv_entry, 60.0f))
+            {
+                fs.pv_guid = vendor->GetGUID();
+                fs.pvx = vendor->GetPositionX(); fs.pvy = vendor->GetPositionY(); fs.pvz = vendor->GetPositionZ();
+            }
+        snap->fishing.cast_spell = fs.cast;
+        snap->fishing.water = fs.water;
+        snap->fishing.water_angle = fs.angle;
+        snap->fishing.spot = fs.spot;
+        snap->fishing.spot_x = fs.sx; snap->fishing.spot_y = fs.sy; snap->fishing.spot_z = fs.sz;
+        snap->fishing.has_pole = fs.has_pole;
+        snap->fishing.pole_vendor_entry = fs.pv_entry;
+        snap->fishing.pole_vendor_guid = fs.pv_guid;
+        snap->fishing.pole_item = fs.pv_item;
+        snap->fishing.pole_price = fs.pv_price;
+        snap->fishing.pole_vendor_x = fs.pvx; snap->fishing.pole_vendor_y = fs.pvy; snap->fishing.pole_vendor_z = fs.pvz;
+        if (fs.cast)
+        {
+            // Classic 1.60 (GameObject::Use, FISHINGNODE): no catch below the zone's fishing level.
+            if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(p->GetAreaId()))
+            {
+                ContentTuningEntry const* ct = DB2Manager::GetContentTuningForArea(area);
+                const int32 zone_skill = sObjectMgr->GetFishingBaseSkillLevel(area);
+                const int32 skill = p->GetSkillValue(p->GetProfessionSkillForExp(SKILL_FISHING, ct ? ct->ExpansionID : 0));
+                snap->fishing.zone_ok = skill > 0 && skill >= zone_skill;
+            }
+            if (GameObject const* bobber = p->GetGameObject(fs.cast))
+            {
+                snap->fishing.bobber = bobber->GetGUID();
+                snap->fishing.bobber_ready = bobber->getLootState() == GO_READY;
+            }
         }
     }
 
@@ -10605,7 +11297,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     // set for owner-following bots (owner's group) and all-bot groups alike;
     // scattering either to a far hub is wrong. Solo autonomous bots (ungrouped)
     // still relocate. Checked on the snapshot's group_guid (NOT is_moving).
-    const bool r7_in_group = !snap->group.group_guid.IsEmpty();
+    // Scoon's Polestar patch: a self bot leading its own group moves on like a solo bot (its group follows it).
+    const bool r7_in_group = !snap->group.group_guid.IsEmpty() && !SelfBotLeadsItsGroup(p);
     // FIX 2: the L>=10 floor was REMOVED so L1-9 bots do same-map zone-to-zone
     // progression. The cross-map path stays disabled for L<10 inside
     // SelectLevelingHub / LevelingBandContinents, so only the same-map scan fires
@@ -10667,10 +11360,13 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 !stale_far_target &&
                 tgt.hub_id != 0 &&
                 (hub = Services::Hubs().GetQuestHubById(tgt.hub_id)) != nullptr &&
+                // Scoon's Polestar patch: a saved target from a lower level is dropped once its zone no longer fits (strict cap).
+                (uint8(p->GetLevel()) < 10 || hub->IsAppropriateFor(*snap)) &&
                 HubHasDoableQuest(p, *hub);
 
             if (!reuse)
             {
+                hub = nullptr;   // Scoon's Polestar patch: the rejected saved target is not a fallback
                 // Fix 2 (B) + Follow-up 1: route to the NEAREST hub with unfinished
                 // takeable quests, preferring SAME-MAP (reachable by walk/flight)
                 // before any cross-continent trip. GetQuestHubsForBot CANNOT be used
@@ -10795,9 +11491,10 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                     cp.radius = std::max(hub->radius, 30.0f);
                     cp.valid  = true;
                     snap->quest_log.objective_is_relocation = true;
+                    if (snap->self_bot) snap->self_dest = hub->name;   // Scoon: the self bot's announcement
                 }
             }
-            else if (IsVanillaRealm() && level >= 10 &&
+            else if (IsVanillaRealm() && level >= 10 && !snap->self_zone_lock &&
                      (p->GetMapId() == 0 || p->GetMapId() == 1))
             {
                 // Classic 1.60 "zone grey for me" trigger. Vanilla zones do not
@@ -10844,6 +11541,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                         cp.radius = 30.0f;
                         cp.valid  = true;
                         snap->quest_log.objective_is_relocation = true;
+                        if (snap->self_bot) snap->self_dest = town.zone;   // Scoon: the self bot's announcement
                         TC_LOG_DEBUG("playerbot.v2",
                             "[zone_grey] {} L{} zone {} ({}) grey -> relocating to {} (map {})",
                             p->GetName(), uint32(level), zone,
@@ -11659,7 +12357,10 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
 
     // Playerbot.World.Questing = 0: a bot of the world (no owner, no group) sees no quests, so nothing sends it to a giver, a hub or a quest
     // objective; it grinds and roams (idle:grind_roam). A companion keeps its quests (CompanionQuest).
-    if (!Services::Config().world_questing() && snap->owner_guid.IsEmpty() && snap->owner_name.empty() && snap->group.group_guid.IsEmpty() && !snap->led_by_player)
+    // Scoon's Polestar patch: not a self bot (`.playerbot self`, a real game client): a person's own character questing with
+    // `.playerbot self quest on` or a guide is no world bot, though it has no owner or group (it saw no quests at all, 2026-11-30).
+    if (!Services::Config().world_questing() && snap->owner_guid.IsEmpty() && snap->owner_name.empty() && snap->group.group_guid.IsEmpty() && !snap->led_by_player
+        && !(p->GetSession() && !p->GetSession()->IsBot()))
     {
         uint16 const completed = snap->quest_log.completed_quest_count;
         snap->quest_log.reset();
@@ -11730,7 +12431,7 @@ bool BotCanStillTakeQuestForHub(Player* p, uint32 questId)
 // follow the group's pick). Retail realms scale quests: never grey here.
 bool QuestGreyForSoloBot(Player const* p, Quest const* q)
 {
-    if (!p || !q || !IsVanillaRealm() || p->GetGroup() || q->GetZoneOrSort() < 0)
+    if (!p || !q || !IsVanillaRealm() || (p->GetGroup() && !SelfBotLeadsItsGroup(p)) || q->GetZoneOrSort() < 0)
         return false;
     const int32 ql = p->GetQuestLevel(q);
     return ql > 0 && ql <= int32(Trinity::XP::GetGrayLevel(uint8(p->GetLevel())));

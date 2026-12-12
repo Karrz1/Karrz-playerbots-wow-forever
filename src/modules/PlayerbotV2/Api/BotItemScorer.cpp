@@ -10,8 +10,14 @@
 #include "ItemEnchantmentMgr.h"   // GetRandomPropertyPoints
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "DB2Stores.h"   // sItemSetStore
+#include "Log.h"
+#include "ObjectMgr.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <mutex>
+#include <unordered_map>
 
 namespace Playerbot::Gear {
 
@@ -235,11 +241,9 @@ int32 ScoreItemForClass(ItemTemplate const* tpl,
     if (!tpl) return -1000;
 
     int32 score = 0;
-    uint32 cls_mask = (1u << (cls - 1));
 
-    // AllowableClass: 0 / -1 = anyone, otherwise must include bot's class.
-    int32 allowable = tpl->GetAllowableClass();
-    if (allowable && allowable != -1 && !(uint32(allowable) & cls_mask))
+    // AllowableClass (0 / -1 = anyone) and the class of the item's set.
+    if (!ClassMayWear(tpl, cls))
         return -1000;
 
     // Armor type fit
@@ -352,6 +356,50 @@ char const* RaidRoleName(RaidRole role)
         case RaidRole::Hunter: return "hunter";
     }
     return "?";
+}
+
+namespace {
+// Item set id -> the classes its single-class pieces are locked to (0: no piece names one class). A piece locked to several classes
+// (Dreadnaught's 1535 = every Classic class) says nothing about whose set it is.
+std::unordered_map<uint32, uint32> const& SetOwnerClasses()
+{
+    static std::once_flag once;
+    static std::unordered_map<uint32, uint32> owners;
+    std::call_once(once, []
+    {
+        for (ItemSetEntry const* set : sItemSetStore)
+        {
+            if (!set)
+                continue;
+            uint32 mask = 0;
+            for (uint32 const entry : set->ItemID)
+                if (ItemTemplate const* piece = entry ? sObjectMgr->GetItemTemplate(entry) : nullptr)
+                    if (uint32 const allowed = uint32(piece->GetAllowableClass()); std::popcount(allowed) == 1)
+                        mask |= allowed;
+            if (mask)
+                owners.emplace(set->ID, mask);
+        }
+        TC_LOG_INFO("playerbot.v2", "[gear] {} item set(s) belong to one class by a single-class piece (the Naxxramas tier 3 sets: 9)", owners.size());
+    });
+    return owners;
+}
+} // anonymous
+
+bool ClassMayWear(ItemTemplate const* tpl, uint8 cls)
+{
+    if (!tpl || cls == 0 || cls > 32)
+        return false;
+    uint32 const cls_bit = 1u << (cls - 1);
+    int32 const allowable = tpl->GetAllowableClass();
+    if (allowable && allowable != -1 && !(uint32(allowable) & cls_bit))
+        return false;
+    if (uint32 const set_id = tpl->GetItemSet())
+    {
+        auto const& owners = SetOwnerClasses();
+        if (auto it = owners.find(set_id); it != owners.end() && !(it->second & cls_bit))
+            return false;
+    }
+    return true;
 }
 
 bool IsPvpItem(ItemTemplate const* tpl)
@@ -657,8 +705,7 @@ int32 ScoreItemRaid(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level
         return -100000;
     if (IsPvpItem(tpl))
         return -100000;
-    int32 const allowable = tpl->GetAllowableClass();
-    if (allowable && allowable != -1 && !(uint32(allowable) & (1u << (cls - 1))))
+    if (!ClassMayWear(tpl, cls))
         return -100000;
 
     RaidRole const role = RaidRoleForBot(cls, spec);

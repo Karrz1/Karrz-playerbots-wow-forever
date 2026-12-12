@@ -281,6 +281,13 @@ bool FollowMovementGenerator::Update(Unit* owner, uint32 diff)
         _path = nullptr;
         owner->ClearUnitState(UNIT_STATE_FOLLOW_MOVE);
         DoMovementInform(owner, target);
+
+        // A long way is cut short at the path generator's point budget (74 points, about 300 yards for a creature), so
+        // the spline can end well short of the target. Launches only happen when the target shifts, so a follower that
+        // fell far behind a target that has since stopped stood at the cut-off point for good (Kodo Roundup: tamed kodos
+        // left 100+ yards behind their player). Aim again from here.
+        if (!PositionOkay(owner, target, range + (IsExactFormationFollower(owner, target) ? 0.0f : FOLLOW_RANGE_TOLERANCE)))
+            _lastTargetPosition.reset();
     }
 
     // Formation-pet settle facing: independent of the inform flag, which the spline-finalization block

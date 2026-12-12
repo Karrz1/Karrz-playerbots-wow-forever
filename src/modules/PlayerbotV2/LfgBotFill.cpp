@@ -26,6 +26,12 @@
 #include "Services.h"
 #include "Session/BotSessionMgr.h"
 #include "Util/ConfigReader.h"
+#include "DatabaseEnv.h"
+#include "QueryCallback.h"
+#include "Containers.h"
+#include "Fleet/BotPool.h"
+#include "AsyncCallbackProcessor.h"
+#include "StringFormat.h"
 
 #include <algorithm>
 #include <array>
@@ -228,17 +234,22 @@ namespace
     uint32 FillGap(Player* leader, LfgRoleGap gap, uint32 size, std::string& report)
     {
         uint32 started = 0;
+        // A started bot joins seconds later, so the members to come are counted here. By the group's own count, a full group that lacks
+        // two roles would make room only for the first bot and end up one over its size.
+        Group const* const before = leader->GetGroup();
+        uint32 expected = before ? before->GetMembersCount() : 1;
         auto add = [&](uint8 cls, Playerbot::Role role, uint8 count)
         {
             for (uint8 i = 0; i < count; ++i)
             {
-                if (Group const* group = leader->GetGroup(); group && group->GetMembersCount() >= size)
+                if (expected >= size)
                 {
                     if (role == Playerbot::Role::Dps || !DropDamageBot(leader, report))
                     {
                         report += " The group is full.";
                         return;
                     }
+                    --expected;
                 }
                 // A group of more than 5 is a raid: the first companion makes the group, the next ones need it converted before they
                 // are invited. The open-world companion cap does not apply here, the dungeon's own limit does (inside an instance).
@@ -258,6 +269,7 @@ namespace
                     return;
                 }
                 ++started;
+                ++expected;
             }
         };
         add(CLASS_WARRIOR, Playerbot::Role::Tank, gap.tank);
@@ -476,6 +488,39 @@ namespace
     uint32 g_botGroupsTickMs = 0, g_nextBotGroupMs = 0;
     bool g_nextBotGroupSet = false;
     uint32 g_searchTryAllianceMs = 0, g_searchTryHordeMs = 0;
+
+    // Playerbot.Lfg.BotGroups.LoginOffline: when a faction's list cannot be filled from the bots online (with the world bots
+    // standing round the players, nearly every online bot is a resident held for a player), offline pool bots of one dungeon's
+    // level range are logged in where they last were, a tank and a healer class among them; the next listing pass groups them.
+    struct OfflineStage
+    {
+        bool inFlight = false;              // the character query is out
+        uint32 nextTryMs = 0;               // no new stage before this
+        std::vector<uint64> guids;          // logged in by the last stage
+    };
+    OfflineStage g_stage[2];                // [0] Alliance, [1] Horde
+    QueryCallbackProcessor g_stageQueries;
+    uint64 g_stagedTotal = 0, g_stagesRun = 0;
+    constexpr uint32 kStageEveryMs = 60u * IN_MILLISECONDS;
+
+    std::string const& AllianceRaceList()
+    {
+        static std::string const list = Trinity::StringFormat("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", uint32(RACE_HUMAN), uint32(RACE_DWARF),
+            uint32(RACE_GNOME), uint32(RACE_NIGHTELF), uint32(RACE_DRAENEI), uint32(RACE_WORGEN), uint32(RACE_PANDAREN_ALLIANCE), uint32(RACE_VOID_ELF),
+            uint32(RACE_LIGHTFORGED_DRAENEI), uint32(RACE_DARK_IRON_DWARF), uint32(RACE_KUL_TIRAN), uint32(RACE_MECHAGNOME),
+            uint32(RACE_DRACTHYR_ALLIANCE), uint32(RACE_EARTHEN_DWARF_ALLIANCE), uint32(RACE_SKYBORNE_ALLIANCE));
+        return list;
+    }
+
+    uint32 StagedOnlineFree()
+    {
+        uint32 n = 0;
+        for (OfflineStage const& st : g_stage)
+            for (uint64 g : st.guids)
+                if (Player* p = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(g)); p && !p->GetGroup())
+                    ++n;
+        return n;
+    }
 
     bool IsHuman(Player const* p)
     {
@@ -720,6 +765,84 @@ namespace
     }
 }
 
+namespace
+{
+    // One dungeon of the table without a listed group of the faction (any if all have one) gets a party's worth of offline bots of its
+    // level range logged in: a tank class and a healer class first, then any class.
+    void StageOfflineBots(uint32 nowMs, bool alliance)
+    {
+        auto const& config = Playerbot::Services::Config();
+        OfflineStage& st = g_stage[alliance ? 0 : 1];
+        if (!config.lfg_bot_groups_login_offline() || st.inFlight || int32(nowMs - st.nextTryMs) < 0)
+            return;
+        auto const& activities = config.lfg_bot_groups_activities();
+        if (activities.empty())
+            return;
+        st.nextTryMs = nowMs + kStageEveryMs;
+        std::vector<uint32> listedHere;
+        for (ListedBotGroup const& g : g_botGroups)
+            if (g.alliance == alliance)
+                listedHere.push_back(g.activity);
+        std::vector<size_t> const order = ListedActivityOrder(activities, listedHere, [](uint32 n) { return urand(0, n - 1); });
+        ListedActivity const* act = nullptr;
+        for (size_t index : order)
+            if (activities[index].size <= MAX_GROUP_SIZE) { act = &activities[index]; break; }
+        if (!act)
+            return;
+        uint32 const want = act->size - 1;   // one place stays open for the player
+        if (BotsInListedGroups() + StagedOnlineFree() + want > config.lfg_bot_groups_max_bots())
+            return;
+        std::string const sql = Trinity::StringFormat(
+            "SELECT pv.character_guid_low, c.class FROM playerbot_v2_character pv JOIN characters c ON c.guid = pv.character_guid_low "
+            "WHERE c.level BETWEEN {} AND {} AND c.online = 0 AND pv.distribution_level > 0 AND c.race {} ({}) "
+            "ORDER BY pv.last_seen_at ASC LIMIT 60",
+            uint32(act->levelMin), uint32(act->levelMax), alliance ? "IN" : "NOT IN", AllianceRaceList());
+        st.inFlight = true;
+        uint32 const activity = act->activity, lo = act->levelMin, hi = act->levelMax;
+        g_stageQueries.AddCallback(CharacterDatabase.AsyncQuery(sql.c_str()).WithCallback([alliance, want, activity, lo, hi](QueryResult res)
+        {
+            OfflineStage& stage = g_stage[alliance ? 0 : 1];
+            stage.inFlight = false;
+            stage.guids.clear();
+            struct Row { uint64 guid; uint8 cls; };
+            std::vector<Row> rows;
+            if (res)
+                do
+                {
+                    Field* f = res->Fetch();
+                    uint64 const g = f[0].GetUInt64();
+                    if (!::Playerbot::Pool::IsScenarioBot(g))
+                        rows.push_back({ g, f[1].GetUInt8() });
+                } while (res->NextRow());
+            Trinity::Containers::RandomShuffle(rows.begin(), rows.end());
+            std::vector<uint64> pick;
+            auto take = [&](auto fits)
+            {
+                for (auto it = rows.begin(); it != rows.end(); ++it)
+                    if (fits(it->cls)) { pick.push_back(it->guid); rows.erase(it); return; }
+            };
+            take([](uint8 c) { return TankFit(c) >= 2; });
+            take([](uint8 c) { return HealerFit(c) >= 2; });
+            while (pick.size() < want && !rows.empty())
+            {
+                pick.push_back(rows.back().guid);
+                rows.pop_back();
+            }
+            uint32 ok = 0;
+            for (uint64 g : pick)
+                if (Playerbot::Services::SessionMgr().LoginBot(ObjectGuid::Create<HighGuid::Player>(g)).ok)
+                {
+                    stage.guids.push_back(g);
+                    ++ok;
+                }
+            g_stagedTotal += ok;
+            ++g_stagesRun;
+            TC_LOG_INFO("playerbot.v2", "[lfg] {} offline {} bot(s) of level {}-{} logging in for a listed group (activity {}, {} found; since start {} in {} stages)",
+                        ok, alliance ? "Alliance" : "Horde", lo, hi, activity, pick.size(), g_stagedTotal, g_stagesRun);
+        }));
+    }
+}
+
 void LfgBotGroupsTick(uint32 nowMs)
 {
     auto const& config = Playerbot::Services::Config();
@@ -728,6 +851,7 @@ void LfgBotGroupsTick(uint32 nowMs)
     g_botGroupsTickMs = nowMs;
     if (!config.lfg_enable() || !Playerbot::Services::Initialized())
         return;
+    g_stageQueries.ProcessReadyCallbacks();
 
     for (auto it = g_botGroups.begin(); it != g_botGroups.end();)
     {
@@ -775,6 +899,7 @@ void LfgBotGroupsTick(uint32 nowMs)
                 if (!ListNewBotGroup(nowMs, alliance))
                 {
                     failed = true;
+                    StageOfflineBots(nowMs, alliance);   // too few free bots online: bring some of the pool in for the next pass
                     break;
                 }
         }

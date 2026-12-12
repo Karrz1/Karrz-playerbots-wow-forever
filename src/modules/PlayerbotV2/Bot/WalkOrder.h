@@ -15,10 +15,11 @@ struct WalkOrder
     std::atomic<bool> active{false};
     std::atomic<std::uint8_t> kind{None};
     std::atomic<float> x{0.0f}, y{0.0f}, z{0.0f};
+    std::atomic<bool> ride{false};       // mount up first if the bot has a mount (Playerbot.World.RideLikeLive), get down on arrival
 
-    void Set(Kind k, float tx, float ty, float tz)
+    void Set(Kind k, float tx, float ty, float tz, bool mount = false)
     {
-        x.store(tx); y.store(ty); z.store(tz); kind.store(k);
+        x.store(tx); y.store(ty); z.store(tz); kind.store(k); ride.store(mount);
         active.store(true, std::memory_order_release);
     }
     void Clear() { active.store(false, std::memory_order_release); kind.store(None); }

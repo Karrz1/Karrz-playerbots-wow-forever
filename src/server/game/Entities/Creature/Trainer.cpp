@@ -32,6 +32,22 @@
 
 namespace Trainer
 {
+    // A primary profession slot is spent on a profession the player does not have yet, never on a higher rank of one they
+    // have. "First rank" alone is not enough: the Classic 1.60 client starts some rank chains afresh (Expert Mining 3564 and
+    // Expert Herbalism 3570 supersede nothing in SkillLineAbility), so with two professions those ranks were refused with no
+    // error while the list showed them as available. Same rule as the profession books (classic_spell_scripts).
+    static bool NeedsFreeProfessionSlot(Player const* player, SpellInfo const* spellInfo)
+    {
+        if (!spellInfo || !spellInfo->IsPrimaryProfessionFirstRank())
+            return false;
+
+        for (SpellEffectInfo const& effect : spellInfo->GetEffects())
+            if (effect.IsEffect(SPELL_EFFECT_SKILL) && IsPrimaryProfessionSkill(uint32(effect.MiscValue)) && player->HasSkill(uint32(effect.MiscValue)))
+                return false;
+
+        return !player->GetFreePrimaryProfessionPoints();
+    }
+
     // Classic 1.60 pet trainers teach the hunter's pet (Pet::GetTrainerTaughtPetSpell): such a spell is known, and meets a
     // ReqAbility, when the current pet knows its pet spell or a higher rank of it.
     static Pet* GetTrainablePet(Player const* player)
@@ -379,7 +395,7 @@ namespace Trainer
             return false;
 
         SpellInfo const* trainerSpellInfo = sSpellMgr->AssertSpellInfo(trainerSpell->SpellId, DIFFICULTY_NONE);
-        if (trainerSpellInfo->IsPrimaryProfessionFirstRank() && !player->GetFreePrimaryProfessionPoints())
+        if (NeedsFreeProfessionSlot(player, trainerSpellInfo))
             return false;
 
         for (SpellEffectInfo const& effect : trainerSpellInfo->GetEffects())
@@ -387,8 +403,7 @@ namespace Trainer
             if (!effect.IsEffect(SPELL_EFFECT_LEARN_SPELL))
                 continue;
 
-            SpellInfo const* learnedSpellInfo = sSpellMgr->GetSpellInfo(effect.TriggerSpell, DIFFICULTY_NONE);
-            if (learnedSpellInfo && learnedSpellInfo->IsPrimaryProfessionFirstRank() && !player->GetFreePrimaryProfessionPoints())
+            if (NeedsFreeProfessionSlot(player, sSpellMgr->GetSpellInfo(effect.TriggerSpell, DIFFICULTY_NONE)))
                 return false;
         }
 

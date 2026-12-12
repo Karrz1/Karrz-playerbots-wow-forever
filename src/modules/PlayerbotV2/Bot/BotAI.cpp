@@ -493,6 +493,11 @@ void BotAI::tick(BotSnapshotView snapshot,
         note_chase_unreachable(lost, snapshot.published_at_ms()))
         TC_LOG_INFO("playerbot.v2", "[chase_nopath] {} has no path to {} (two in a row): another target for {} s", snapshot.name(),
                     lost.ToString(), kChaseUnreachableMs / 1000);
+    if (ObjectGuid const far = snapshot.raw().combat.chase_detour_target; !far.IsEmpty() &&
+        note_chase_unreachable(far, snapshot.published_at_ms()))
+        TC_LOG_INFO("playerbot.v2", "[chase_detour] {} reaches {} only the long way ({:.0f} y walking, {:.0f} y straight): another target for {} s",
+                    snapshot.name(), far.ToString(), snapshot.raw().combat.chase_detour_walk, snapshot.raw().combat.chase_detour_straight,
+                    kChaseUnreachableMs / 1000);
 
     update_group_fight(snapshot, group);
 
@@ -786,13 +791,17 @@ void BotAI::update_dungeon_autopilot_hold(BotSnapshotView s, GroupSnapshotView g
     // the owner's target and defends the group (State_InGroup assist chain, the tank included); only an order (attack / pull /
     // resume / aggressive, release_owner_lead) hands the pulls back to the autopilot.
 
-    // Playerbot.Behavior.DungeonFlow / DungeonAutopilot: a human leads this 5-man, so the bots follow him and the autopilot
+    // Playerbot.Behavior.DungeonFlow / DungeonAutopilot: a human leads this 5-man or raid, so the bots follow him and the autopilot
     // stands down (dungeon_autopilot_suspended). Every owner order (release_owner_lead) opens a release
     // window; a human who is dead, offline, on another map or beyond 80 y for 30 s hands the run back to the autopilot.
+    // Raids too (dev bot raid, Barrow Deeps 2026-12-10): with the raid excluded here the bots of a human-led raid group ran the
+    // raid autopilot, which on a raid with no boss route (script_bosses=0, wp=0/0) only waited, so after the first boss they
+    // stayed 375 y behind while the leader walked on. Players expect their hired raid to follow them as their 5-man does;
+    // "lead on" still hands the raid to the tank, and a companion party (not a raid group) in a raid map keeps its own hold.
     {
         bool lead_hold = false;
         if (Services::Config().behavior_dungeon_flow() && Services::Config().behavior_dungeon_autopilot() &&
-            s.is_in_dungeon() && !s.is_in_raid() && !s.in_battleground() && g.exists() && !g.leader_is_bot())
+            s.is_in_dungeon() && (!s.is_in_raid() || s.in_raid_group()) && !s.in_battleground() && g.exists() && !g.leader_is_bot())
         {
             float bx = 0.f, by = 0.f, bz = 0.f;
             s.position(bx, by, bz);

@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <mutex>
+#include <unordered_map>
 #include "Log.h"   // TC_LOG_ERROR
 #include "Services.h"
+#include "Guide/GuideFollower.h"   // self-bot announcements (Scoon's Polestar patch)
 #include "Util/ConfigReader.h"
 
 namespace Playerbot {
@@ -94,12 +96,26 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
         finalize();
     }
     bool const follows_bot_leader = FollowsBotLeader(s, g);
+    // Self bot ('.playerbot self on': a person's own character) without `.playerbot self quest on` or a Polestar guide: it fights,
+    // heals, buffs, loots and keeps up with its group, but goes nowhere on its own - no questing, grinding, travel, vendor, mail,
+    // hearth or rejoin runs (Scoon's Polestar patch, 2026-11-30: a level 60 self bot left the raid, hearthed and quested in a starter zone).
+    bool const self_bot_held = s.raw().self_bot && !s.raw().self_roam && !s.raw().guide.active;
+    bool const self_bot_grinds_not = s.raw().self_bot && !self_bot_held && s.raw().guide.act != GuideAct::Grind
+                                     && !s.raw().quest_log.quests.empty();
+    // Scoon 2026-12-01: a self bot whose Polestar guide is steering (not a grind step, not finished) goes only where the guide sends it:
+    // the native hub / objective walkers pulled a level 1 Coldridge dwarf toward Kharanos before the guide ever walked it to its first
+    // quest giver. In-range accepts and turn-ins (idle:quest_accept / quest_turnin) still run.
+    bool const self_guide_steers = s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native
+                                   && s.raw().guide.act != GuideAct::Grind && s.raw().guide.act != GuideAct::None;
     // A self bot's player keeps some of the play for himself (SelfControl.h): the rules that need one of those features do not run.
     SelfControl::Mask const self_features = ai.self_features();
     for (size_t ri = 0; ri < rules_.size(); ++ri)
     {
         auto const& r = rules_[ri];
         if (r.priority < min_priority) break;   // rules_ sorted desc — bail early
+        if (self_guide_steers && (r.name == "idle:walk_to_known_hub" || r.name == "idle:wander_to_quest_hub" || r.name == "idle:pursue_quest_goal"
+                                  || r.name == "idle:far_same_map_travel" || r.name == "idle:grind_roam" || r.name == "idle:quest_site_share"))
+            continue;
         if (!r.enabled) continue;
         if (!r.gate)    continue;
         if (r.self_need && (r.self_need & self_features) != r.self_need) continue;
@@ -109,7 +125,26 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
             continue;
         // No errand (bag run, vendor, walk to a hub) while fighting or with a victim (auto-attack target): a full-bag bot used to walk off mid-fight.
         if (r.world_errand && !r.fight_exempt && (s.in_combat() || !s.victim().IsEmpty())) continue;
-        if (r.quest_seek && !Services::Config().world_questing() && s.is_free_world_bot()) continue;
+        if (r.quest_seek && !Services::Config().world_questing() && s.is_free_world_bot() && !s.raw().self_bot) continue;   // a self bot quests (Scoon)
+        // Scoon 2026-12-01: a questing self bot does not walk off to grinding spots (the world bots' idle:grind_roam): it fights its
+        // quest targets and what attacks it. A guide's grind step, or an empty quest log, lets it grind.
+        if (self_bot_grinds_not && r.name == "idle:grind_roam") continue;
+        if (self_bot_held && (r.world_errand || r.name == "idle:rejoin_group_instance" || r.name == "idle:swim_stuck" || r.name == "idle:grind_roam"))
+        {
+            // [self_hold]: what the held self bot would have done, once a minute per rule (answers "why is it standing still").
+            static std::mutex s_hold_mx;
+            static std::unordered_map<uint64, uint32> s_hold_ms;
+            bool log_it = false;
+            {
+                std::lock_guard<std::mutex> lk(s_hold_mx);
+                uint32& last = s_hold_ms[(uint64(s.bot_id()) << 12) ^ uint64(ri)];
+                if (!last || now_ms - last >= 60000u) { last = now_ms | 1u; log_it = true; }
+            }
+            if (log_it && !(r.world_errand && !r.fight_exempt && (s.in_combat() || !s.victim().IsEmpty())) && r.gate(s, ai, g, now_ms))
+                TC_LOG_INFO("playerbot.v2", "[self_hold] {} skips {}: questing is off (`.playerbot self quest on` or `self guide on`)",
+                            s.name(), r.name);
+            continue;
+        }
         // Per-rule gate-throttle, kept per bot: a rule with min_interval_ms > 0 is looked at by a given bot no more than once per interval
         // (low-urgency rules such as mail, calendar, auction and charter do not need every tick). The first look is spread over the
         // interval by a hash of bot and rule, so a fleet does not look in the same second.
@@ -128,6 +163,12 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
         if (!r.gate(s, ai, g, now_ms)) continue;
         if (r.fire && r.fire(s, ai, g, emit, now_ms))
         {
+            // Scoon's Polestar patch: a self bot says what it is doing when that changes (Guide::SelfAnnounce queues it).
+            if (s.raw().self_bot)
+            {
+                char const* fired = ai.last_rule_fired();
+                ::Playerbot::Guide::SelfAnnounce(s.raw(), fired && *fired ? std::string(fired) : r.name);
+            }
             r.last_fired_ms = now_ms;
             if (fired_) fired_[ri].fetch_add(1, std::memory_order_relaxed);
             return r.name;
@@ -192,6 +233,7 @@ void RegisterAllIdleRules(IdleRuleRegistry& r)
     RegisterMailRules(r);
     RegisterCalendarRules(r);
     RegisterQuestRules(r);
+    RegisterGuideRules(r);            // idle:guide_follow @699 (characters with a Polestar guide on)
     RegisterCompanionQuestRules(r);   // idle:companion_quest_* @699-702 (companions only)
     RegisterBankRules(r);
     RegisterGatheringRules(r);

@@ -739,6 +739,8 @@ BossHome g_bossHome;
 constexpr uint32_t kBossHomeMaxAgeMs = 25000;   // the circle, its tail and the walk back
 constexpr float kBossHomeSlack = 6.0f;          // a boss within this of its home point is left where it is
 
+void PlannedAt(Player const* p, float& x, float& y);   // where a raider is going this pass (below)
+
 bool Escape(Player* bot, std::vector<Circle> const& circles, RaidOrder& out, std::vector<Player*> const* tankOf = nullptr)
 {
     int deepest = -1;
@@ -795,6 +797,60 @@ bool Escape(Player* bot, std::vector<Circle> const& circles, RaidOrder& out, std
                 float const closest = Dist2D(c.x, c.y, bx + sx * u, by + sy * u);
                 if (closest >= 0.7f * Dist2D(c.x, c.y, bx, by))
                     base = homeAngle;
+            }
+        }
+        // The boss walks after its tank, so the tank's way out must not lead it onto raiders: not the ones standing on that side, nor the ones
+        // leaving the circle that way (their way out, PlannedAt). The raid's centre above is no guide when the raid stands on both sides of
+        // the boss. naxx Anub'Rekhan 2026-12-07 21:21:44 (Locust Swarm): the healers stood east of him, behind his tank, the rest west; the
+        // tank went out east toward his home point, the healers went out east too, he walked after the tank onto them, and the 13 that died
+        // in the next 25 s were mostly those healers and the melee near them (19 Locust Swarm deaths). The tank takes the bearing with the
+        // fewest raiders within kTankExitCrowdDeg of it, out to kTankExitCrowdReach past the circle, no more than kTankExitMaxSwingDeg off
+        // straight away from the boss (further round is a walk across the circle).
+        {
+            constexpr float kTankExitCrowdDeg = 50.0f, kTankExitCrowdReach = 30.0f, kTankExitMaxSwingDeg = 80.0f;
+            float const straight = std::atan2(bot->GetPositionY() - c.y, bot->GetPositionX() - c.x);
+            auto const angleOff = [](float a, float b)
+            {
+                float d = a - b;
+                while (d > float(M_PI)) d -= 2.0f * float(M_PI);
+                while (d < -float(M_PI)) d += 2.0f * float(M_PI);
+                return std::fabs(d);
+            };
+            float const window = kTankExitCrowdDeg * (float(M_PI) / 180.0f);
+            auto const crowd = [&](float a)
+            {
+                int n = 0;
+                for (Player* p : *tankOf)
+                {
+                    float px, py;
+                    PlannedAt(p, px, py);
+                    if (Dist2D(px, py, c.x, c.y) > c.r + kTankExitCrowdReach)
+                        continue;
+                    if (angleOff(std::atan2(py - c.y, px - c.x), a) < window)
+                        ++n;
+                }
+                return n;
+            };
+            int const here = crowd(base);
+            if (here > 0)
+            {
+                float best = base;
+                int bestCrowd = here;
+                float const maxSwing = kTankExitMaxSwingDeg * (float(M_PI) / 180.0f);
+                for (int k = -16; k <= 16; ++k)
+                {
+                    float const a = straight + float(k) * (maxSwing / 16.0f);
+                    int const n = crowd(a);
+                    if (n < bestCrowd || (n == bestCrowd && angleOff(a, base) < angleOff(best, base)))
+                    {
+                        bestCrowd = n;
+                        best = a;
+                    }
+                }
+                if (best != base)
+                    TC_LOG_INFO("playerbot.v2.raid", "[raid_circle] {} leads the boss out away from the raid: {} raiders that way, {} on the "
+                                "way it takes ({:.0f} deg round)", bot->GetName(), here, bestCrowd, angleOff(best, base) * (180.0f / float(M_PI)));
+                base = best;
             }
         }
     }

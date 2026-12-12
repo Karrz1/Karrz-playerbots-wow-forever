@@ -31,6 +31,11 @@ bool StartAll(std::string const& filter, std::string& error);
 // FAIL stops the batch (fix, then `runbatch` again). Raids and whole-dungeon clears in the filter run one at a time.
 bool StartBatch(std::string const& filter, std::size_t size, std::string& error);
 
+// A sweep (`runsweep`): every five-man scenario matching `filter` (comma-separated name parts, '!part' leaves names out), `size` (default 4)
+// side by side, whole-dungeon clears too. A finished run's slot takes the next queued one at once, never two squads on one map, and a
+// FAIL stops nothing: one summary line per scenario, as runall.
+bool StartSweep(std::string const& filter, std::size_t size, std::string& error);
+
 // Ends the running scenario(s) as failed ("aborted"); a runall stops after it.
 bool Abort();
 

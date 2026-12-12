@@ -4222,6 +4222,15 @@ void SpellMgr::LoadSpellInfoCorrections()
 {
     uint32 oldMSTime = getMSTime();
 
+    // Bind (3286), the innkeeper hearthstone bind, also triggers 368736, a later expansion spell that is not in the 1.60.1 client data:
+    // drop only that trigger effect (the bind itself still works) instead of logging an unknown spell on every bind
+    ApplySpellFix({ 3286 }, [](SpellInfo* spellInfo)
+    {
+        for (SpellEffectInfo const& spellEffectInfo : spellInfo->GetEffects())
+            if (spellEffectInfo.IsEffect(SPELL_EFFECT_TRIGGER_SPELL) && spellEffectInfo.TriggerSpell == 368736)
+                const_cast<SpellEffectInfo&>(spellEffectInfo).Effect = SPELL_EFFECT_NONE;
+    });
+
     // Some spells have no amplitude set
     {
         ApplySpellFix({

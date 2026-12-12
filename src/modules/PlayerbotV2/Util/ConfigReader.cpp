@@ -133,6 +133,11 @@ void ConfigReader::apply_from_loaded_config()
     random_personality_  = c.GetBoolDefault("Playerbot.V2.RandomPersonality", true, true);
     archetype_enabled_   = c.GetBoolDefault("PlayerbotV2.Archetype.Enabled", true, true);
     economy_buy_enabled_ = c.GetBoolDefault("PlayerbotV2.Economy.BuyEnabled", true, true);
+    economy_buy_upgrades_ = c.GetBoolDefault("PlayerbotV2.Economy.BuyUpgrades", true, true);
+    world_mount_long_walks_ = c.GetBoolDefault("Playerbot.World.MountLongWalks", false, true);
+    world_fishing_ = c.GetBoolDefault("Playerbot.World.Fishing", false, true);
+    world_fishing_share_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.World.FishingShare", 25, true), 0, 100));
+    world_quest_parties_ = c.GetBoolDefault("Playerbot.World.QuestParties", false, true);
     economy_bot_auctions_enabled_ = c.GetBoolDefault("PlayerbotV2.Economy.BotAuctions", false, true);
     classic_class_supplies_ = c.GetBoolDefault("PlayerbotV2.Classic.ClassSupplies", true, true);
     economy_max_reagent_vendor_multiple_ = static_cast<uint32>(
@@ -346,6 +351,7 @@ void ConfigReader::apply_from_loaded_config()
     }
     lfg_bot_groups_max_       = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.Lfg.BotGroups.Max", 25, true), 0, 40));
     lfg_bot_groups_max_bots_  = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.Lfg.BotGroups.MaxBots", 150, true), 0, 400));
+    lfg_bot_groups_login_offline_ = c.GetBoolDefault("Playerbot.Lfg.BotGroups.LoginOffline", false, true);
     lfg_bot_groups_category_  = uint32(std::max<int32>(c.GetIntDefault("Playerbot.Lfg.BotGroups.Category", 2, true), 0));
     lfg_bot_groups_min_seconds_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.Lfg.BotGroups.MinMinutes", 5, true), 1, 120)) * 60;
     lfg_bot_groups_max_seconds_ = std::max(lfg_bot_groups_min_seconds_,

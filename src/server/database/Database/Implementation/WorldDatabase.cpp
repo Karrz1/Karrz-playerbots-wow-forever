@@ -91,6 +91,7 @@ void WorldDatabaseConnection::DoPrepareStatements()
 
     // AuctionHouseBot.Vanilla.MarketPrices: per-unit market price of an item for the auction house bot
     PrepareStatement(WORLD_SEL_AUCTIONHOUSEBOT_MARKET_PRICES, "SELECT ItemID, UnitPrice FROM auctionhousebot_market_price WHERE UnitPrice > 0", CONNECTION_SYNCH);
+    PrepareStatement(WORLD_SEL_MMAP_CLOSED_AREAS, "SELECT map, min_x, max_x, min_y, max_y, min_z, max_z FROM mmap_closed_area", CONNECTION_SYNCH);
     // Every item id at or above the bound that the realm gives out (all 15 placeholders take the same bound)
     PrepareStatement(WORLD_SEL_BOT_REALM_ITEMS, "SELECT Item FROM creature_loot_template WHERE Item >= ? "
         "UNION SELECT Item FROM gameobject_loot_template WHERE Item >= ? "

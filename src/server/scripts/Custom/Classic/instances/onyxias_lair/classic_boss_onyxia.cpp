@@ -37,6 +37,8 @@
 
 namespace
 {
+constexpr uint32 ONY_BERSERK_AFTER_MS = 12 * MINUTE * IN_MILLISECONDS;
+
 enum ClassicOnyxia : uint32
 {
     SAY_ONY_AGGRO                   = 8286,
@@ -55,6 +57,8 @@ enum ClassicOnyxia : uint32
     SPELL_ONY_BELLOWINGROAR         = 22686,
 
     SPELL_ONY_FIREBALL              = 18392,
+    SPELL_ONY_ENRAGE_TIMER          = 1335243,                  // WoW Forever, "(DNT) Onyxia Enrage Timer", 12 min self aura
+    SPELL_ONY_BERSERK               = 1335469,                  // WoW Forever
     SPELL_ONY_DEEPBREATH            = 23461,
     SPELL_ONY_HEATED_GROUND_EAST    = 22191,
     SPELL_ONY_HEATED_GROUND_WEST    = 22197,
@@ -144,6 +148,7 @@ struct classic_boss_onyxia : public ScriptedAI
     bool   m_bIsSummoningWhelps = false;
 
     uint32 m_uiBellowingRoarTimer = 0;
+    uint32 m_uiBerserkTimer = 0;            // 0 = not running (Forever enrage, see JustEngagedWith)
 
     uint32 m_uiAggroRadiusTimer = 0;
     uint32 m_uiLeashCheckTimer = 0;
@@ -166,6 +171,7 @@ struct classic_boss_onyxia : public ScriptedAI
         m_uiTailSweepTimer     = 5000;
 
         m_uiFireballTimer      = 3000;
+        m_uiBerserkTimer       = 0;
         m_uiMovementTimer      = 20000;
         m_uiMovePoint          = 7; // set North as the initial Phase 2 waypoint
         m_pPointData           = GetMoveData();
@@ -299,6 +305,12 @@ struct classic_boss_onyxia : public ScriptedAI
         DoZoneInCombat();
         if (m_pInstance)
             m_pInstance->SetData(CLASSIC_OL_DATA_ONYXIA_EVENT, IN_PROGRESS);
+
+        // WoW Forever enrage (live hotfixes 114687/114801/114932): "(DNT) Onyxia Enrage Timer" 1335243 is a 12 min self aura
+        // (SpellDuration 1634 = 720000 ms) and Berserk 1335469 (+500% damage, +150% attack speed, +25% size) came with it. That the
+        // timer running out casts the Berserk is INFERRED (the link is server side; players report a 12 min enrage since 10 Dec).
+        DoCastSelf(SPELL_ONY_ENRAGE_TIMER, true);
+        m_uiBerserkTimer = ONY_BERSERK_AFTER_MS;
 
         // VMaNGOS respawned the dead warders found within 200 y. TC removes a dead creature from the map when its corpse
         // decays, so they are respawned by spawn (a corpse still there comes back too).
@@ -724,6 +736,18 @@ struct classic_boss_onyxia : public ScriptedAI
 
         if (!UpdateVictim())
             return;
+
+        if (m_uiBerserkTimer)
+        {
+            if (m_uiBerserkTimer <= uiDiff)
+            {
+                m_uiBerserkTimer = 0;
+                me->CastSpell(me, SPELL_ONY_BERSERK, true);
+                TC_LOG_INFO("scripts.classic", "Onyxia berserk after 12 min (instance {})", me->GetMap()->GetInstanceId());
+            }
+            else
+                m_uiBerserkTimer -= uiDiff;
+        }
 
         /** whenever Onyxia is moving to a waypoint or casting Deep Breath, clear her target */
         if (m_bTransition || m_bDeepBreathIsCasting || (m_uiPhase == ONY_PHASE_TWO && IsSplineMoving()))

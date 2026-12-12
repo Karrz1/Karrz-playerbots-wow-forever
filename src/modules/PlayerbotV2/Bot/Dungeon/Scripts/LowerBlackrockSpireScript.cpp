@@ -58,6 +58,10 @@ public:
             20691,  // Cleave
             16805,  // Conflagration
             15548,  // Thunderclap
+            // Overlord Wyrmthalak
+            15663,  // Cleave
+            12887,  // Sweeping Slam
+            16244,  // Demoralizing Shout
             // Mother Smolderweb
             16104,  // Crystallize
             16468,  // Mother's Milk

@@ -27,6 +27,7 @@
 #include <string>
 
 class Player;
+class Item;
 
 namespace Playerbot::V2::Fleet {
 
@@ -148,7 +149,14 @@ public:
     // (real loot and owner-given gear stay). Replaced pieces go to the bags; a slot whose piece cannot go to the bags
     // is left as it is. A player's own character is never touched. World thread only.
     enum class RerollResult : uint8 { Done, NotNow, NotACompanion };   // NotNow: in combat or dead
-    RerollResult RerollCompanionGear(Player* p, uint32& changed_slots);
+    // live: `.bot regear` with Playerbot.Gear.LivePool on. Every worn piece the gear passes made (LiveRerollMaySwap) goes for the bot's own
+    // pick, whatever the two score, so a companion geared before the live pool dresses like the rest; epics, loot it won, pieces a player
+    // gave or chose for it and crafted pieces stay.
+    RerollResult RerollCompanionGear(Player* p, uint32& changed_slots, bool live = false);
+
+    // A companion looted `item` (Playerbot V2 hook on Player::StoreLootItem, a roll it won included): the piece is recorded as its own
+    // (playerbot_v2_bot_won_item), so the live re-roll never swaps it. Equippable pieces of green quality and up only.
+    static void NoteCompanionLoot(Player* p, Item const* item);
 
     // Raid resistance gear (Playerbot.Raid.ResistGear): puts the vanilla pieces with the most `school` resistance (a SpellSchools value) on a
     // grouped companion in place of its own, where that adds resistance (Classic::ResistSwapSlot: a tank keeps its armor pieces), and with

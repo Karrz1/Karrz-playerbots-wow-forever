@@ -43,6 +43,9 @@ public:
     // Group Finder / dungeon finder bots of a player who must hire are lent, not hired: free while they stay in that group.
     virtual void SetLoaned(BotId /*bot*/, uint32 /*now_ms*/) { }
     virtual bool IsLoaned(BotId /*bot*/) const { return false; }
+    // Whether the bot was hired from a broker (it has a hire contract of some grade). The ForeverBot Creator leaves hired
+    // companions alone unless Playerbot.Creator.AllowHiredCustomization allows it.
+    virtual bool IsHired(BotId /*bot*/) const { return false; }
     // A loan bot old enough to be taken back when it is out of its group.
     virtual bool LoanSettled(BotId /*bot*/, uint32 /*now_ms*/) const { return false; }
     virtual std::vector<BotId> LoanedBots() const { return {}; }

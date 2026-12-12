@@ -40,10 +40,14 @@
 #include "Player.h"
 #include "PointMovementGenerator.h"
 #include "RBAC.h"
+#include "StringFormat.h"
+#include "VMapFactory.h"
+#include "VMapManager.h"
 #include "WorldSession.h"
 
 #include <DetourCommon.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +85,7 @@ public:
             // for off-mesh; UnifiedTravelGraph handles those instead).
             { "emitoffmesh", rbac::RBAC_PERM_COMMAND_MMAP_STATS,       true,  &HandleMmapEmitOffmesh,         "" },
             { "audit",       rbac::RBAC_PERM_COMMAND_MMAP_STATS,       false, &HandleMmapAuditCommand,        "" },
+            { "polys",       rbac::RBAC_PERM_COMMAND_MMAP_STATS,       false, &HandleMmapPolysCommand,        "" },
         };
 
         static ChatCommandTable commandTable =
@@ -355,6 +360,101 @@ public:
             handler->PSendSysMessage("Dt     [??,??] (no tile loaded)");
         }
 
+        return true;
+    }
+
+    // .mmap polys [radius] [height]: the ground polygons with a corner within `radius` yards (2D, default 12) of the player and within
+    // `height` yards above or below it (default 8): tile, index, flags (0 = closed, mmap_closed_area), area, the height range of its
+    // corners, its middle and its corner count, and what the vmaps have at its middle: "model" = a model surface within 1 y of the
+    // polygon's height, "no model" = none (the polygon lies on the terrain grid), and "over +N" = the nearest model surface 1-6 y above
+    // it (a floor over its head, or a ceiling). Facts for choosing mmap_closed_area boxes, not a verdict: some real passages lie on the
+    // grid themselves (Shadowfang Keep's corridor, #3448 "no model, over -"), and a real floor has a ceiling over it ("model, over +4.6").
+    // The layer under a floor reads "no model" with a model a few yards over it; check those against the creature spawns' heights.
+    // A third word "corners" adds a line per polygon with its corners (x, y, z): an mmap_closed_area box closes a polygon only when
+    // all of them lie inside it.
+    static bool HandleMmapPolysCommand(ChatHandler* handler, char const* args)
+    {
+        Player* player = handler->GetSession()->GetPlayer();
+        float radius = 12.0f, height = 8.0f;
+        bool corners = false;
+        if (args && *args)
+        {
+            char word[16] = {};
+            int const got = std::sscanf(args, "%f %f %15s", &radius, &height, word);
+            if (got >= 3)
+                corners = std::strcmp(word, "corners") == 0;
+            if (got < 1 || radius <= 0.0f || radius > 60.0f || height <= 0.0f || (got >= 3 && !corners))
+            {
+                handler->PSendSysMessage("usage: .mmap polys [radius 1-60] [height] [corners]");
+                return true;
+            }
+        }
+        float x, y, z;
+        player->GetPosition(x, y, z);
+        uint32 terrainMapId = PhasingHandler::GetTerrainMapId(player->GetPhaseShift(), player->GetMapId(), player->GetMap()->GetTerrain(), x, y);
+        dtNavMesh const* navmesh = MMAP::MMapManager::instance()->GetNavMesh(terrainMapId, player->GetInstanceId());
+        if (!navmesh)
+        {
+            handler->PSendSysMessage("NavMesh not loaded for current map.");
+            return true;
+        }
+        VMAP::VMapManager* vmgr = VMAP::VMapFactory::createOrGetVMapManager();
+        uint32 shown = 0, total = 0;
+        constexpr uint32 kMaxShown = 80;
+        for (int32 t = 0; t < navmesh->getMaxTiles(); ++t)
+        {
+            dtMeshTile const* tile = navmesh->getTile(t);
+            if (!tile || !tile->header)
+                continue;
+            for (int32 i = 0; i < tile->header->polyCount; ++i)
+            {
+                dtPoly const& poly = tile->polys[i];
+                if (poly.getType() != DT_POLYTYPE_GROUND || poly.vertCount == 0)
+                    continue;
+                float minZ = std::numeric_limits<float>::max(), maxZ = std::numeric_limits<float>::lowest(), cx = 0.0f, cy = 0.0f, sz = 0.0f;
+                bool near = false;
+                for (uint8 v = 0; v < poly.vertCount; ++v)
+                {
+                    float const* p = &tile->verts[poly.verts[v] * 3];   // Recast y-up: WoW (x, y, z) = (p[2], p[0], p[1])
+                    minZ = std::min(minZ, p[1]);
+                    maxZ = std::max(maxZ, p[1]);
+                    cx += p[2];
+                    cy += p[0];
+                    sz += p[1];
+                    if (std::hypot(p[2] - x, p[0] - y) <= radius)
+                        near = true;
+                }
+                if (!near || minZ > z + height || maxZ < z - height)
+                    continue;
+                ++total;
+                if (shown >= kMaxShown)
+                    continue;
+                ++shown;
+                float const mx = cx / poly.vertCount, my = cy / poly.vertCount, mz = sz / poly.vertCount;
+                // The highest model surface from 1 y over the polygon down to 1 y under it, then from 6 y over it down to 1 y over it.
+                float const at = vmgr->getHeight(terrainMapId, mx, my, mz + 1.0f, 2.0f);
+                float const over = vmgr->getHeight(terrainMapId, mx, my, mz + 6.0f, 5.0f);
+                char const* const atText = at > VMAP_INVALID_HEIGHT ? "model" : "no model";
+                std::string overText = "-";
+                if (over > VMAP_INVALID_HEIGHT && over > mz + 1.0f)
+                    overText = Trinity::StringFormat("+{:.1f}", over - mz);
+                handler->PSendSysMessage("poly [%02i,%02i]#%i flags 0x%X area %u z %.2f..%.2f mid (%.1f, %.1f) corners %u | %s, over %s", tile->header->x,
+                    tile->header->y, i, uint32(poly.flags), uint32(poly.getArea()), minZ, maxZ, mx, my, uint32(poly.vertCount), atText,
+                    overText.c_str());
+                if (corners)
+                {
+                    std::string list;
+                    for (uint8 v = 0; v < poly.vertCount; ++v)
+                    {
+                        float const* p = &tile->verts[poly.verts[v] * 3];
+                        list += Trinity::StringFormat("{}({:.1f}, {:.1f}, {:.2f})", v ? " " : "", p[2], p[0], p[1]);
+                    }
+                    handler->PSendSysMessage("  corners #%i: %s", i, list.c_str());
+                }
+            }
+        }
+        handler->PSendSysMessage("mmap polys: %u within %.1f y and %.1f y up or down of (%.2f, %.2f, %.2f), %u shown", total, radius, height, x, y,
+            z, shown);
         return true;
     }
 

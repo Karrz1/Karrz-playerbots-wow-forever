@@ -223,6 +223,9 @@ private:
     std::unordered_map<uint64, uint32> contest_since_;
     // Per-(instance,team) WSG zone-rotation epoch last planned (PlanCtf): bots keep their zone within an epoch, and a new epoch reshuffles.
     std::unordered_map<uint64, uint32> zone_epoch_;
+    // CTF standoff (both flags out): match time it began, per (instance, team). Logged when it ends, so a run shows how long
+    // the flags stayed locked.
+    std::unordered_map<uint64, uint32> standoff_since_;
     uint32 last_plan_ms_ = 0;
     std::string last_dump_;
 };

@@ -1676,6 +1676,21 @@ void Spell::EffectEnergize()
             break;
     }
 
+    // Classic 1.60: a combo point generator (Sinister Strike, Backstab, Hemorrhage, ...) gives its point to the rogue (or cat) through an
+    // energize on the caster, which hit whatever became of the strike; on classic and live a missed, dodged, parried or otherwise avoided
+    // strike gives no point (GitHub issue #51). A blocked or absorbed strike still landed and still gives it. A spell whose only target is
+    // the caster (a talent's triggered point) has no strike to check.
+    if (power == POWER_COMBO_POINTS && unitTarget == unitCaster)
+    {
+        if (Unit const* comboTarget = m_targets.GetUnitTarget(); comboTarget && comboTarget != unitCaster)
+        {
+            auto strike = std::ranges::find(m_UniqueTargetInfo, comboTarget->GetGUID(), &TargetInfo::TargetGUID);
+            if (strike != m_UniqueTargetInfo.end() && strike->MissCondition != SPELL_MISS_NONE && strike->MissCondition != SPELL_MISS_BLOCK
+                && strike->MissCondition != SPELL_MISS_ABSORB)
+                return;
+        }
+    }
+
     // Classic 1.60 (game rule 112): combo points belong to one target. The client shows them and allows finishers only while
     // UnitData ClassicComboTarget is the current target (official sniff: set when Sinister Strike awards the first point), and
     // building points on another target starts over from zero
@@ -4445,8 +4460,6 @@ void Spell::EffectResurrectPet()
         return;
 
     // Maybe player dismissed dead pet or pet despawned?
-    bool hadPet = true;
-
     if (!player->GetPet())
     {
         PetStable const* petStable = player->GetPetStable();
@@ -4459,8 +4472,17 @@ void Spell::EffectResurrectPet()
 
         // Position passed to SummonPet is irrelevant with current implementation,
         // pet will be relocated without using these coords in Pet::LoadPetFromDB
-        player->SummonPet(0, slot, 0.0f, 0.0f, 0.0f, 0.0f, 0);
-        hadPet = false;
+        // The load is async: the pet enters the world only when its database rows are back, so GetPet() is still empty here
+        // and the cast used to bring back only the corpse, needing a second Revive Pet (dark_dancer, row 589). The revive now
+        // waits for the load and runs at its end.
+        if (Pet* loading = player->SummonPet(0, slot, 0.0f, 0.0f, 0.0f, 0.0f, 0))
+        {
+            if (loading->IsLoading())
+                loading->SetPendingRevive(effectValue);
+            else if (!loading->IsAlive())
+                loading->ReviveFromSpell(player, effectValue, false);
+        }
+        return;
     }
 
     // TODO: Better to fail Hunter's "Revive Pet" at cast instead of here when casting ends
@@ -4468,38 +4490,7 @@ void Spell::EffectResurrectPet()
     if (!pet || pet->IsAlive())
         return;
 
-    // If player did have a pet before reviving, teleport it
-    if (hadPet)
-    {
-        // Reposition the pet's corpse before reviving so as not to grab aggro
-        // We can use a different, more accurate version of GetClosePoint() since we have a pet
-        float x, y, z; // Will be used later to reposition the pet if we have one
-        player->GetClosePoint(x, y, z, pet->GetCombatReach(), PET_FOLLOW_DIST, pet->GetFollowAngle());
-        pet->NearTeleportTo(x, y, z, player->GetOrientation());
-        pet->Relocate(x, y, z, player->GetOrientation()); // This is needed so SaveStayPosition() will get the proper coords.
-    }
-
-    pet->ReplaceAllDynamicFlags(UNIT_DYNFLAG_NONE);
-    pet->RemoveUnitFlag(UNIT_FLAG_SKINNABLE);
-    pet->setDeathState(ALIVE);
-    pet->ClearUnitState(UNIT_STATE_ALL_ERASABLE);
-    pet->SetHealth(pet->CountPctFromMaxHealth(effectValue));
-
-    // Reset things for when the AI to takes over
-    CharmInfo *ci = pet->GetCharmInfo();
-    if (ci)
-    {
-        // In case the pet was at stay, we don't want it running back
-        ci->SaveStayPosition();
-        ci->SetIsAtStay(ci->HasStayCommand());
-
-        ci->SetIsFollowing(false);
-        ci->SetIsCommandAttack(false);
-        ci->SetIsCommandFollow(false);
-        ci->SetIsReturning(false);
-    }
-
-    pet->SavePetToDB(PET_SAVE_AS_CURRENT);
+    pet->ReviveFromSpell(player, effectValue, true);
 }
 
 void Spell::EffectDestroyAllTotems()
@@ -4966,7 +4957,8 @@ void Spell::EffectSpiritHeal()
 
         playerTarget->ResurrectPlayer(1.0f);
         playerTarget->CastSpell(playerTarget, SPELL_PET_SUMMONED, true);
-        playerTarget->CastSpell(playerTarget, SPELL_SPIRIT_HEAL_MANA, true);
+        if (sSpellMgr->GetSpellInfo(SPELL_SPIRIT_HEAL_MANA, DIFFICULTY_NONE)) // 44535 is not in the 1.60.1 client data
+            playerTarget->CastSpell(playerTarget, SPELL_SPIRIT_HEAL_MANA, true);
         playerTarget->SpawnCorpseBones(false);
     }
 }

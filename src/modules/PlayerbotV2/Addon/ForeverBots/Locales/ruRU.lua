@@ -2,9 +2,9 @@
 -- Russian text of the WoW Forever Bots add-on, keyed by the English text of the add-on's files. A key missing here shows in
 -- English. Lines marked "-- check" are wordings to confirm with a Russian player. Spell, class and raid marker names are taken
 -- from the client when it has them; the ones here are only the fallback. Proofread by Tornn.
-if GetLocale() ~= "ruRU" then return end
 
-ForeverBotsLocale = {
+ForeverBotsLocales = ForeverBotsLocales or {}
+ForeverBotsLocales.ruRU = {
     ["Orders"] = "Приказы",
     ["Bots"] = "Боты",
     ["Form"] = "Строй",
@@ -602,4 +602,30 @@ ForeverBotsLocale = {
     ["the tank does not lead now: click the button first."] = "танк сейчас не ведет: сначала нажмите кнопку.",
     ["Pick a spec"] = "Выбрать специализацию", -- check
     ["The bot plays this spec from now on (its role follows) and re-learns its talents for it. Kept across relog and Call."] = "Бот играет в этой специализации (роль меняется вместе с ней) и заново учит таланты для нее. Сохраняется после перезахода и вызова.", -- check
+    -- 1.0.0 Remastered
+    ["Languages"] = "Языки",
+    ["Style"] = "Стиль",
+    ["Language"] = "Язык",
+    ["Choose the language of this add-on. Orders sent to the server always stay English."] = "Выберите язык аддона. Приказы, отправляемые на сервер, всегда остаются на английском.",
+    ["Automatic (client language)"] = "Автоматически (язык клиента)",
+    ["Apply and reload"] = "Применить и перезагрузить",
+    ["Active language: %s"] = "Активный язык: %s",
+    ["Selected: %s. Press Apply and reload to switch."] = "Выбрано: %s. Нажмите «Применить и перезагрузить».",
+    ["Reloading the interface..."] = "Перезагрузка интерфейса...",
+    ["Theme"] = "Тема",
+    ["Choose how the window looks. Saved for all your characters."] = "Выберите внешний вид окна. Сохраняется для всех ваших персонажей.",
+    ["Dark"] = "Тёмная",
+    ["Light"] = "Светлая",
+    ["Horde"] = "Орда",
+    ["Alliance"] = "Альянс",
+    ["Game default"] = "Как в игре",
+    ["Window size"] = "Размер окна",
+    ["Community"] = "Сообщество",
+    ["Join our Discord"] = "Присоединяйтесь к нашему Discord",
+    ["Help, news and bug reports. Opens a window with the link to copy."] = "Помощь, новости и сообщения об ошибках. Откроет окно со ссылкой для копирования.",
+    ["Press Ctrl+C to copy the link, then paste it into your browser."] = "Нажмите Ctrl+C, чтобы скопировать ссылку, и вставьте её в браузер.",
+    ["Original add-on by Karrz. Remastered interface, themes and languages."] = "Оригинальный аддон: Karrz. Обновлённый интерфейс, темы и языки.",
+    ["Version %s"] = "Версия %s",
+    ["Theme: %s"] = "Тема: %s",
+    ["this cannot be changed in combat."] = "в бою это изменить нельзя.",
 }

@@ -5,6 +5,8 @@
 #include "Bot/BotPersonality.h"
 #include "Bot/BotRegistry.h"
 #include "Bot/BotRng.h"
+#include "Bot/Guide/GuideFollower.h"   // the self-bot session: questing held, guide paused, summary at off (scoon)
+#include "Chat.h"
 #include "Fleet/BotAccountMgr.h"
 #include "Fleet/BotIdentityRegistry.h"
 #include "Fleet/OwnerRegistry.h"
@@ -82,6 +84,17 @@ void ApplyRole(Player* me, SelfRole role)
     Classic::SetSpecOverride(me, spec);
 }
 
+// scoon: the end of a self-bot session (`off` or logout): the summary to the player, questing off, the guide paused (progress kept).
+void EndQuestingSession(Player* me)
+{
+    uint64 const guid = me->GetGUID().GetCounter();
+    std::string const summary = ::Playerbot::Guide::SelfSessionEnd(me);
+    ::Playerbot::Guide::SetRoam(guid, false);
+    if (::Playerbot::Guide::IsEnabled(guid))
+        ::Playerbot::Guide::Disable(me);
+    if (!summary.empty() && me->GetSession() && me->IsInWorld())
+        ChatHandler(me->GetSession()).SendSysMessage(summary);
+}
 } // namespace
 
 OnResult Activate(Player* me, KeyPolicy policy)
@@ -122,6 +135,14 @@ OnResult Activate(Player* me, KeyPolicy policy)
     if (!ClientKeepsKeys(policy, features))
         me->SetClientControl(me, false);
 
+    // scoon: every session starts held: it fights, heals and follows, but goes nowhere on its own until the person says so
+    // (`.playerbot self go`, `quest on` or `guide on`; a level 60 self bot hearthed out of AQ40 and quested in Durotar). A guide left
+    // on from an earlier session is paused (its progress is kept).
+    ::Playerbot::Guide::SetRoam(id, false);
+    ::Playerbot::Guide::SelfSessionStart(me);
+    if (::Playerbot::Guide::IsEnabled(id))
+        ::Playerbot::Guide::Disable(me);
+
     TC_LOG_INFO("playerbot.v2.self", "self bot on: {} ({}) {}", me->GetName(), id, Describe(features));
     return OnResult::Attached;
 }
@@ -161,6 +182,7 @@ OffResult Deactivate(Player* me)
     me->StopMoving();
     me->SetClientControl(me, true);
     ErasePolicy(id);
+    EndQuestingSession(me);
 
     TC_LOG_INFO("playerbot.v2.self", "self bot off: {} ({})", me->GetName(), id);
     return OffResult::Detached;
@@ -174,6 +196,7 @@ void OnLogout(Player* me)
     ErasePolicy(id);
     if (Prefs::Instance().GetRole(id) != SelfRole::Auto)
         Classic::SetSpecOverride(me, 0);
+    EndQuestingSession(me);
 }
 
 void SetFeatures(Player* me, Mask mask)

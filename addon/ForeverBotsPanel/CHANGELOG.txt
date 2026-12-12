@@ -1,0 +1,461 @@
+ForeverBots Panel — Changelog
+=============================
+
+v2.11.0
+-------
+DEUTSCH
+
+  * Neu: ForeverBots Remote im Panel. Braucht einen Server mit ForeverBots Remote; ohne meldet das Panel, dass die
+    Funktion aus ist. Jede Aktion prüft der Server, das Panel ändert nichts selbst.
+  * Bot-Fenster, neuer Reiter „Inventar“: Taschen, Angelegt, Bank und Schlüssel mit Suche, Filter, Gold und freien
+    Plätzen. Items verschieben und tauschen per Klick, Teilen, Anlegen/Ablegen, Geben (an dich oder einen Bot der Gruppe,
+    per Handelsfenster) und Verzaubern (das Teil liegt im Feld „wird nicht gehandelt“ und verlässt den Bot nie). Ein
+    gewähltes Ausrüstungsteil wird mit dem angelegten verglichen. Gespeicherte Bots werden nur gelesen.
+  * ForeverBots Creator, neu „6. Berufe“: Hauptberuf 1 und 2 frei wählbar (oder „Auto (nach Klasse)“), die
+    Nebenberufe bekommt jeder Bot. Braucht den Server mit dieser Version.
+  * Seitenleiste „Ausrüstung“: alle deine als Bot eingeloggten Bots, auch Twinks, mit Klasse, Stufe, Itemlevel und
+    niedrigster Haltbarkeit, sortierbar. Rechts das Inventar des gewählten Bots mit allen Aktionen.
+  * Seitenleiste „Berufe“: deine Bots mit ihren Berufen, Rezepte mit Filter je Beruf, „Jetzt herstellbar“ und Suche,
+    Reagenzien und Werkzeuge. Klick auf ein Reagenz zeigt, wer es hat. „Planen“ zeigt, was fehlt und wer es abgeben
+    könnte; „Herstellen“ gibt dem Bot einen Herstellungsauftrag (mit Rückfrage).
+  * Seitenleiste „Camp“ mit drei Reitern:
+    – Camp-Verwaltung: Lagerfeuer und alle Camp-Features mit den Bots, die sie aufstellen können (Status, Grund,
+      fehlende Reagenzien, Entfernung). „Hier aufstellen“ schickt einen Bot zu dir, er wirkt den Camp-Zauber des Spiels.
+    – Vorräte: Features, Sätze, Reserve und Limits wählen, „Planen“ listet jedes Material mit Quelle und Preis.
+      „Kaufen“ und „Kaufen + Sammeln“ schicken Bots zu Händlern dieser Karte (Sammeln nur an nahen Vorkommen), „Stopp“
+      beendet die Läufe.
+    – Abenteuer: Tabelle aller Bots mit 9 Prüfungen (Reparatur, Essen, Trinken, Heil- und Manatränke, Verbände,
+      Taschenplatz, Werkzeuge, Camp). „Abenteuer vorbereiten“ schickt Bots mit gelber Markierung zum Reparieren und
+      Einkaufen und zurück, auf Wunsch mit den Einkäufen des letzten Vorratsplans.
+    Fortschritt erscheint unter den Reitern, fertige Schritte auch im Chat.
+  * Übergaben zwischen Bots löst du selbst aus (Inventar → Geben); Talente und Spezialisierung bleiben unberührt.
+  * Alle neuen Texte in allen Sprachen des Panels; README und Anleitung haben einen neuen Abschnitt.
+  * Texte überarbeitet: die gängigen Spielbegriffe in jeder Sprache (z. B. „Upgrade“, „Sidegrade“, „Questitems“,
+    „Itemlevel“), und jeder Text passt in seinen Button – zu lange Beschriftungen werden automatisch eine Stufe kleiner
+    gesetzt (10 → 9 → 8 Punkt) statt abgeschnitten.
+  * Mini-Leiste: die Raid-Marker-Leiste rastet an allen vier Kanten ein (oben, unten, links, rechts), waagerecht
+    wie senkrecht, und dreht sich dabei mit der Mini-Leiste. Das Flyout öffnet auf der freien Seite.
+  * Inventar: „Loslassen“ heißt jetzt „Abwählen“ (hebt nur die Auswahl auf, das Item bleibt, wo es ist; Rechtsklick
+    tut dasselbe). Suchfeld und Buttons haben mehr Platz.
+  * Ausrüstung: der Sortier-Button hat einen eigenen, kurzen Text (Deutsch „Itemlevel“, sonst meist „iLvl“). Camp: „Kaufen“, „Kaufen + Sammeln“ und „Stopp“
+    sind neu verteilt, damit jeder Text ganz zu lesen ist.
+
+ENGLISH
+
+  * New: ForeverBots Remote in the panel. Needs a server that runs ForeverBots Remote; without it the panel tells you the
+    feature is switched off. The server checks every action; the panel changes nothing by itself.
+  * Bot Window, new "Inventory" tab: Bags, Equipped, Bank and Keys with search, filter, gold and free slots. Move and swap
+    items by clicking, Split, Equip/take off, Give (to you or a bot of your group, in a trade window) and Enchant (the
+    piece sits in the "will not be traded" slot and never leaves the bot). A picked piece of gear is compared with what
+    the bot wears. Saved bots are read only.
+  * ForeverBots Creator, new "6. Professions": pick Primary 1 and 2 (or "Automatic (by class)"); every bot gets the
+    secondary professions. Needs a server of this version.
+  * Sidebar "Equipment": every bot of yours that is logged in as a bot, alts too, with class, level, item level and
+    lowest durability, sortable. On the right the picked bot's inventory with all actions.
+  * Sidebar "Professions": your bots with their professions, recipes with a filter per profession, "Craftable now" and
+    search, reagents and tools. Click a reagent to see who has it. "Plan" shows what is missing and who could hand it
+    over; "Craft" gives the bot a craft order (after a confirmation).
+  * Sidebar "Camp" with three tabs:
+    – Camp Manager: your campfire and every camp feature with the bots that can place it (status, reason, missing
+      reagents, distance). "Place It Here" sends a bot to you to cast the game's own camp spell.
+    – Supplies: pick features, sets, reserve and limits; "Plan" lists every material with its source and price. "Buy"
+      and "Buy + Gather" send bots to the vendors of this map (gathering only near nodes), "Stop" ends the runs.
+    – Adventure: a table of all bots with 9 checks (repair, food, drink, healing and mana potions, bandages, bag room,
+      tools, camp). "Prepare for Adventure" sends bots with a yellow mark to repair and shop and back, optionally with
+      the buys of your last supply plan.
+    Progress shows under the tabs; finished steps also appear in the chat.
+  * You start hand-overs between bots yourself (Inventory → Give); talents and specialization stay untouched.
+  * All new texts in every panel language; README and guide have a new section.
+  * Text review: the usual gaming terms in every language (e.g. "Upgrade", "Sidegrade", "Quest items", "iLvl"), and
+    every text fits its button - a label that is too long is set one size smaller (10 -> 9 -> 8 pt) instead of cut.
+  * Mini bar: the raid marker bar snaps to all four edges (top, bottom, left, right), flat or upright, and turns with
+    the mini bar. The flyout opens on the free side.
+  * Inventory: "Let Go" is now "Deselect" (it only drops the pick, the item stays where it is; right-click does the
+    same). "Worn" is now "Equipped". The search box and buttons got more room.
+  * Equipment: the sort button is the short "iLvl". Camp: "Buy", "Buy + Gather" and "Stop" are spread anew so every
+    text reads in full.
+
+v2.10.1
+-------
+DEUTSCH
+
+  * Neu im Bot-Fenster: Bots markieren und viele auf einmal löschen – gedacht für alle mit sehr vielen Bots.
+  * Jede Zeile der Liste hat ein Kästchen zum Markieren (Shift-Klick auf die Zeile geht auch). Unter der Liste:
+    „Alle markieren“ (alles, was Suche und Filter gerade zeigen), „Keine“ und die Anzahl der markierten Bots.
+  * „Markierte löschen (n)“ und „Alle löschen (n)“: Vorher kommt eine Abfrage, in die man die Anzahl der Bots eintippt –
+    ein Fehlklick kostet also keine 200 Charaktere.
+  * Der Server nimmt „.bot delete“ nur für einen Namen je Befehl und schaltet nach zu vielen Nachrichten ohne Pause stumm.
+    Das Panel schickt die Befehle deshalb dosiert: In einer Gruppe laufen sie automatisch in Paketen mit kurzen Pausen.
+    Ohne Gruppe erlaubt der Client die Befehle nur per Klick: Dann gehen je 8 pro Klick auf „Weiter (n übrig)“ raus.
+    Tipp: Mit einem Bot in der Gruppe läuft alles von allein.
+  * Bots in deiner Gruppe werden zuletzt gelöscht. „Stopp“ bricht eine laufende Massenlöschung ab.
+  * Alle neuen Texte in allen Sprachen des Panels.
+
+ENGLISH
+
+  * New in the Bot Window: mark bots and delete many at once – for everyone with a lot of bots.
+  * Every row of the list has a box to mark it (Shift-click on the row works too). Under the list: "Mark All" (everything
+    the search and filter show right now), "None" and the number of marked bots.
+  * "Delete Marked (n)" and "Delete All (n)": a confirmation first, where you type the number of bots – so a misclick
+    never costs 200 characters.
+  * The server takes ".bot delete" for one name per command and mutes after too many messages without a pause. So the
+    panel paces the commands: in a group they run by themselves in batches with short pauses. Alone, the client only lets
+    them go from a click: 8 per click of "Continue (n left)". Tip: with a bot in your group it all runs by itself.
+  * Bots in your group are deleted last. "Stop" ends a running bulk delete.
+  * All new texts in every panel language.
+
+v2.10.0
+-------
+DEUTSCH
+
+  * Neu: ForeverBots Creator – ein eigenes Fenster im Panel, um einen eigenen Bot zu erstellen. Öffnet sich über den neuen
+    Knopf „New Bot“ im Bot-Fenster oder mit /fbp create, /fbc und /botcreator.
+  * Fünf Schritte: Name (wird beim Tippen am Server geprüft) und optionaler Nachname bis 48 Zeichen, Rasse und Geschlecht,
+    Klasse, Rolle (nur was die Klasse kann) und Aussehen (Haut, Gesicht, Frisur, Haarfarbe usw. mit ◀ ▶ oder zufällig,
+    dazu „All random“).
+  * Rasse und Klasse in beliebiger Reihenfolge: Alle Rassen und Klassen sind sichtbar, was nicht zur anderen Wahl passt,
+    ist ausgegraut (mit Grund im Tooltip). Ein zweiter Klick hebt die Wahl auf.
+  * Die Rassen der anderen Fraktion stehen in der rechten Spalte, immer ausgegraut.
+  * Aussehen-Optionen, die bei einer Rasse nichts ändern (z. B. Ohren beim Menschen), werden ausgeblendet.
+  * Die Namen der Aussehen-Optionen erscheinen in der Sprache des Panels.
+  * „Create bot“ bleibt gesperrt, bis alles gewählt ist; ein Hinweis zeigt, was noch fehlt. Fehler des Servers werden in
+    der eigenen Sprache erklärt. Die Fußzeile zeigt Anzahl, Limit und Kosten.
+  * 3D-Vorschau mit dem genauen Aussehen (Frisur, Haarfarbe, Gesicht usw., in Unterwäsche); ziehen: drehen, Mausrad:
+    zoomen. Der Knopf „Face“ zoomt auf das Gesicht, „Whole body“ zeigt wieder alles. Nach dem Erstellen zeigt sie den
+    echten Bot, sobald er in der Gruppe ist.
+  * Ist der Creator auf dem Realm aus, ist „New Bot“ ausgegraut und /fbp create, /fbc und /botcreator öffnen das
+    Fenster nicht. Alle Regeln prüft der Server.
+  * Alle neuen Texte in allen 12 Client-Sprachen.
+  * Die Kopfzeile des Bot-Fensters zeigt jetzt die richtige Panel-Version.
+
+ENGLISH
+
+  * New: ForeverBots Creator – a window inside the panel to create a bot of your own. Opens from the new “New Bot” button
+    in the Bot Window or with /fbp create, /fbc and /botcreator.
+  * Five steps: Name (checked live with the server while you type) and an optional surname of up to 48 characters, Race
+    and Gender, Class, Role (only what the class can fill) and Look (skin, face, hair style, hair colour and more with
+    ◀ ▶ or random, plus “All random”).
+  * Race and class in any order: every race and class is shown, and what doesn't fit the other pick is greyed out (the
+    tooltip says why). Click a choice again to clear it.
+  * The other faction's races are listed in the right column, always greyed out.
+  * Look options that change nothing for a race (such as ears on a Human) are hidden.
+  * The look option names show in the panel's language.
+  * “Create bot” stays locked until everything is set; a hint shows what is missing. Server errors are explained in your
+    language. The footer shows your bot count, limit and cost.
+  * 3D preview of the exact look (hair style, hair colour, face and more, in underwear); drag: turn, wheel: zoom. The
+    “Face” button zooms in on the face, “Whole body” shows it all again. After creation it shows the real bot once it is
+    in the group.
+  * When the realm has the creator turned off, “New Bot” is greyed out and /fbp create, /fbc and /botcreator don't open the
+    window. Every rule is checked by the server.
+  * All new texts in all 12 client languages.
+  * The Bot Window header now shows the correct panel version.
+
+v2.9.0
+------
+DEUTSCH
+
+  * README-Dateien und ausführliche Anleitungen für alle unterstützten Sprachen ergänzt, darunter getrennte Ausgaben für
+    Englisch (US/UK) und Spanisch (Spanien/Mexiko).
+  * Der Händlerbefehl heißt jetzt „Sell Junk“ und wurde im Hauptpanel, in der Mini-Leiste und im Bot-Fenster vereinheitlicht.
+    Beschreibungen und Übersetzungen aktualisiert; gespeicherte Mini-Leisten-Favoriten werden automatisch übernommen.
+  * Flee-Icon in der Mini-Leiste angepasst, damit statt einer einfarbigen Fläche ein richtiges Symbol angezeigt wird.
+
+ENGLISH
+
+  * Added README files and detailed user guides for every supported language, including separate English (US/UK) and
+    Spanish (Spain/Mexico) editions.
+  * Standardised the vendor order as “Sell Junk” across the main panel, mini bar and Bot Window. Updated help text and
+    translations; existing mini-bar favourites migrate automatically.
+  * Updated the Flee mini-bar icon to address its flat-colour display.
+
+v2.8.0
+------
+DEUTSCH
+
+  * Mini-Leiste komplett neu: fünf Kategorie-Icons (Kampf, Bewegung, CC & Taktik, Quests & Loot, Team) öffnen ein Menü
+    mit allen Befehlen dieser Art – Icon, Name, Taste, Lämpchen. Klick sendet, Rechtsklick heftet an oder nimmt ab;
+    angeheftete Befehle sind gold. Jeder Befehl hat jetzt ein echtes Icon.
+  * Tastenbelegung (Tastaturbelegung → AddOns → ForeverBots Panel): Mini-Leiste Favorit 1–12, Angriff, Pull, Stopp,
+    Folgen, Bleiben, Rückzug, Zu mir, Panel ein/aus, Volles Panel / Mini-Leiste. Die Taste steht auf dem Icon.
+  * Lämpchen für Haltung und CC-Arten; ausgegraut, wenn der Befehl gerade nicht geht (keine Gruppe, kein Bot oder kein
+    Gegner im Ziel); grünes bzw. rotes Aufblitzen nach dem Klick.
+  * Rechtsklick auf das linke Ende (oder /fbp minilayout): Leiste aufrecht oder flach. Die Raid-Marker-Leiste dockt an.
+  * Neue Einstellungen: Aufrecht, Marker andocken, Tasten zeigen.
+  * Die Raid-Marker-Leiste hat eine eigene Größe (0.6–2.0): Einstellungen oder /fbp markscale. Bis dahin behält sie die
+    Größe der Mini-Leiste.
+  * Beide Leisten lassen sich getrennt verschieben. Lässt man die Marker-Leiste an der Kante der Mini-Leiste los
+    (die Kante leuchtet gold), rastet sie ein und bewegt sich mit; weggezogen steht sie für sich.
+  * Das Kategorie-Menü schließt sich bei einem Klick außerhalb (oder mit Esc).
+  * Neue Datei Bindings.xml: nach dem Update das Spiel einmal komplett neu starten.
+
+ENGLISH
+
+  * Mini bar redone: five category icons (Combat, Movement, CC & Tactics, Quests & Loot, Team) open a flyout with every
+    order of that kind – icon, name, key, lamp. Click sends, right-click pins or unpins; pinned orders are gold. Every
+    order has a real icon now.
+  * Key bindings (Key Bindings -> AddOns -> ForeverBots Panel): mini bar favourite 1-12, Attack, Pull, Stop, Follow,
+    Stay, Retreat, To Me, show / hide the panel, full panel / mini bar. The key shows on the icon.
+  * Lamps for the stance and the crowd control kinds; greyed when an order can't go right now; a green or red flash after
+    a click.
+  * Right-click the left end (or /fbp minilayout): upright or flat bar. The raid marker bar docks to it.
+  * New settings: Upright, Dock Markers, Show Keys.
+  * The raid marker bar has a size of its own (0.6-2.0): settings or /fbp markscale. Until set, it keeps the mini bar's.
+  * Both bars move on their own. Drop the marker bar at the mini bar's edge (it lights gold) and it snaps on and moves
+    with it; drag it away and it stands alone.
+  * The category flyout closes on a click outside it (or with Esc).
+  * New file Bindings.xml: restart the game fully after the update.
+
+v2.7.0
+------
+DEUTSCH
+
+  * Neu im Bot-Fenster: Gruppen-Quests. Jede Quest von dir und deinen Bots in der Gruppe als Karte, mit einem Feld pro
+    Bot: grün fertig, gelb in Arbeit (Questziele im Tooltip), rot nicht im Log; dazu „Fertig x / y“ und dein eigener
+    Stand. Pro Quest: Teilen, Annehmen (die Bots ohne sie), Abgeben (die fertigen Bots; fragt vorher, wenn nicht alle
+    fertig sind), Item benutzen (das Questitem auf dein Ziel), Abbrechen. Für die Gruppe: Alle annehmen, Alle abgeben,
+    Alle teilen, Alle abbrechen und Benutzen mit Objektname (Kisten, Blumen …). Im Panel: UTILITY → QUESTS → Gruppen-Quests.
+
+ENGLISH
+
+  * New in the bot window: Group Quests. Every quest of you and your bots in the group as a card with a chip per bot:
+    green done, amber in progress (objectives in the tooltip), red not in its log; "done x / y" and your own state.
+    Per quest: Share, Accept, Turn In (asks first when not all are done), Use Item (the quest's item on your target),
+    Drop. For the group: Accept All, Turn In All, Share All, Abandon All and Use with an object name. On the panel:
+    UTILITY -> QUESTS -> Group Quests.
+
+v2.6.3 (Hotfix)
+------
+DEUTSCH
+
+  * Fix: „Interface-Aktion auf Grund eines Addons fehlgeschlagen“ (UNKNOWN()) im Kampf, wenn man Befehle wie Angriff
+    schnell hintereinander klickt. Drosselt der Client die versteckten Nachrichten, gehen sie eine Sekunde später noch
+    einmal raus, statt als (im Kampf gesperrte) Chatzeile.
+  * Derselbe Befehl innerhalb einer halben Sekunde wird nur einmal gesendet (Doppelklicks).
+  * Im Kampf und während der Chat-Sperre des Clients landen Befehle, die nur als Chat gehen (CC, Boss-Taktik, Go, Alle
+    abbrechen, Flüstern an den Ziel-Bot, .bot-Befehle ohne Gruppe), im Chatfenster: Enter schickt sie ab.
+
+ENGLISH
+
+  * Fix: "Interface action failed because of an AddOn" (UNKNOWN()) in combat when clicking orders such as Attack quickly.
+    Throttled hidden messages are sent again a second later instead of falling back to chat, which combat blocks.
+  * The same order twice within half a second is sent once (double clicks).
+  * In combat and during the client's chat lockdown, chat-only orders (CC, boss tactics, Go, Abandon All, whispers to
+    your target bot, .bot lines without a group) go into the chat box: press Enter to send them.
+
+v2.6.2
+------
+DEUTSCH
+
+  * Bot-Fenster komplett neu im Stil des ForeverGM-Panels (größer, 880 × 580): Kopfzeile mit Zählern (bei dir, alle Bots
+    und online, aktive Twinks), Seitenleiste mit Bereichen, Fußzeile.
+  * Meine Bots: Suche nach Namen, Filter Alle / Online / Gruppe; jede Zeile mit Klassen-Icon, Level, Rollen-Icon, Status
+    und Stern für gespeicherte Bots. Rechtsklick auf einen Bot: Menü mit Herbeirufen, Hinreisen, Entlassen, Neu
+    ausrüsten, Speichern, Löschen.
+  * Karte des Bots: 3D-Modell (solange er in deiner Gruppe ist, sonst das Klassen-Wappen), Level, Volk, Klasse und Pillen
+    für Spec (mit Spec-Icon), Rolle und Status. Tabs mit Icons.
+  * Übersicht: Kacheln für Ort, Tätigkeit und Entfernung, Balken in einer Karte, Aktionen mit Icons.
+  * Ausrüstung im Stil des Charakterfensters: Slots links und rechts um das Modell (mit der Maus drehbar), Waffen
+    darunter, Taschen daneben.
+  * Neu: Twinks – die anderen Charaktere deines Accounts als Bot einloggen („Einloggen“, er kommt zu dir) und wieder
+    ausloggen. Gesperrt, wenn jemand den Charakter gerade spielt. Der Server meldet, wenn er ablehnt (z. B. Limit).
+    Vorschlag von Zandstraal, danke!
+  * Neu: Gespeichert (nur die gespeicherten Bots) und Übersicht (alle Zahlen, Rollen der Gruppe, Klassen mit Balken).
+  * Völker folgen der Panel-Sprache; Questtitel kommen vom Server, wenn Panel und Client verschiedene Sprachen sprechen.
+  * Tab UTILITY → QUESTS: „Alle abbrechen“ – alle deine Bots in der Gruppe brechen jede Quest in ihrem Log ab (fragt
+    vorher nach), damit sie nicht mehr auf deine Questitems würfeln. Gesendet als „all: abandonall“ im Gruppenchat.
+    Vorschlag aus der Community, danke!
+
+ENGLISH
+
+  * Bot window redone in the ForeverGM Panel's style (bigger, 880 x 580): header with counters, side bar with sections,
+    footer.
+  * My Bots: search, filter All / Online / Group, class icon, level, role icon, status and a star for saved bots in every
+    row; right-click a bot for a menu.
+  * Bot card: 3D model (while it is in your group, else the class crest), level, race, class, spec / role / status badges;
+    tabs with icons; Overview page with tiles and icon actions; Gear page as a character sheet.
+  * New: Alts – log the other characters of your account in as bots (they come to you) and out again. Suggested by
+    Zandstraal, thanks!
+  * New: Saved (only your saved bots) and Overview (your bots in numbers, roles in your group, classes).
+  * Races follow the panel's language; quest titles come from the server when panel and client languages differ.
+  * UTILITY tab -> QUESTS: "Abandon All" – every bot of yours in the group drops its whole quest log (asks first), so they
+    stop rolling on your quest items. Sent as "all: abandonall" in party chat. Suggested by the community, thanks!
+
+v2.6.1 (ForeverCore 0.1.40)
+------
+DEUTSCH
+
+  * Bot-Fenster, Spec-Tab: neue Reihe „Spezialisierung wählen“ mit einem Button pro Spec der Klasse (Druide: vier, mit
+    Bär). Der Bot spielt diese Spec, die Rolle folgt, die Talente werden neu gelernt (setspec, neu in ForeverCore 0.1.40). Bisher ging
+    z. B. Elementar statt Verstärkung nur per Flüstern. Die aktuelle Spec ist hervorgehoben.
+  * Tooltip „Loot All“: bleibt jetzt nach Relog und Rufen erhalten (der Server speichert es seit 0.1.40, wie „Sammeln an“).
+  * Tooltips Ausrüstung für neue Bots: BiS und T1–T3 gelten erst ab Level 60, darunter tragen die Bots Gear für ihr Level.
+
+ENGLISH
+
+  * Bot window, Spec page: a "Pick a spec" row with a button per spec of the class (four for the druid, bear included).
+    The bot plays that spec, its role follows and it learns the talents again (setspec, new in 0.1.40). The spec it plays
+    is lit.
+  * "Loot All" tooltip: kept across relog and Call now (the server stores it since 0.1.40, like Gather On).
+  * New bot gear tooltips: BiS and T1-T3 start at level 60; below that the bots wear gear for their level.
+
+v2.6.0
+------
+DEUTSCH
+
+  * Raid-Marker-Leiste: die 8 Raid-Symbole per Klick aufs Ziel setzen, nochmal klicken oder Rechtsklick entfernt es, das
+    Kreuz löscht das Symbol des Ziels. Aus / mit der Mini-Leiste / immer (Einstellungen oder /fbp marks). Im Raid nur als
+    Leiter oder Assistent, wie im Spiel. Das Ziel-Symbol ist gold umrandet.
+    Die Symbole sind „sichere“ Buttons: Der Client sperrt das Setzen von Raid-Symbolen für Addons, so setzt das Spiel sie
+    selbst. Einblenden, Größe und Ebene der Leiste warten im Kampf bis nach dem Kampf.
+  * TEAM-Tab: „Upgrades anlegen“ für alle Bots der Gruppe (bessere Teile aus den eigenen Taschen anziehen), auch bei 40 Bots.
+  * Tab TANKS: CC einzeln schalten (Fear, Sheep, Sap, Falle, Bannen, Fesseln, Schlaf, MC) statt nur an/aus.
+  * Tab TANKS: Boss-Taktiken für den anvisierten Boss – Adds zuerst, Boss zuerst, Hier tanken, Kein AoE …, pro Boss gespeichert.
+  * „Pull“ sagt im Tooltip: ohne Ziel pullt der Tank den Totenkopf (sonst das Kreuz).
+  * Fix: Quick Party ohne Gruppe schickt die weiteren Bots erst, wenn der erste die Gruppe gebildet hat (kein Blocken).
+  * Fix: Klasse-Tab zeigt nur Zauber, die es in WoW Forever gibt (Segen der Rettung, des Lichts und des Refugiums
+    wurden zum Launch entfernt und erschienen als Fragezeichen). Offline-Hinweis überlappt nicht mehr.
+  * Fix: Lua-Fehler im Kampf („secret number value“): Hält der Client Ziel-Symbol oder Zielname geheim, wird das sauber
+    abgefangen.
+
+ENGLISH
+
+  * Raid marker bar: put the 8 raid icons on your target with a click; click again or right-click to remove; the cross
+    clears your target's icon. Off / with the mini bar / always (/fbp marks). The icons are secure buttons (the client
+    blocks SetRaidTarget for add-ons); showing, sizing and layering the bar wait for the end of a fight.
+  * TEAM tab: "Equip Upgrades" for every bot of the group at once.
+  * TANKS tab: crowd control per kind (fear, sheep, sap, trap, banish, shackle, sleep, charm) and boss tactics for your
+    target (adds first, boss first, tank here, no AoE ...), kept per boss. The Pull tooltip names the default target.
+  * Fix: Quick Party alone waits for the group before the next bots (no blocked chat from a timer).
+  * Fix: the Class page only offers spells WoW Forever has; the offline note no longer overlaps a heading.
+  * Fix: Lua error in combat ("secret number value") when the client hides your target's icon or name.
+
+v2.5.0
+------
+DEUTSCH
+
+  * Minimap-Button: Linksklick Panel an/aus, Shift-Klick volles Panel / Mini-Leiste, Rechtsklick Einstellungen, verschiebbar.
+  * Einstellungen im Optionsmenü des Spiels (Optionen → Addons → ForeverBots Panel) im normalen WoW-Stil: Sprache, Größe,
+    Modus, Panel sperren, Chat-Bestätigung, Minimap-Button, Bot-Fenster, Position zurücksetzen, Discord. Zahnrad in der
+    Kopfzeile, Rechtsklick am Minimap-Button und /fbp settings öffnen diese Seite (im Kampf: das eigene Einstellungsfenster).
+    Der Sprach-Tab ist dorthin umgezogen: Die sechs Tabs haben jetzt mehr Platz.
+  * Mini-Leiste (/fbp mini): kleine Leiste mit Lieblingsbefehlen. Rechtsklick auf JEDEN Button im Panel heftet ihn an
+    (max. 12), Rechtsklick auf der Leiste entfernt ihn. Start mit Angriff, Pull, Stopp, Folgen, Bleiben, Rückzug, Weiter, Zu mir.
+    Eigene Größe (0.6–2.0, Regler in den Einstellungen oder /fbp miniscale), größere Buttons als das Panel.
+  * Fix: Panel und Mini-Leiste liegen jetzt über den Raid- und Gruppenrahmen statt mit ihnen zu verschmelzen.
+    Neu: „Immer im Vordergrund“ hält sie auch über geöffneten Fenstern.
+  * Bot-Fenster, neuer Tab „Klasse“: Segen und Aura, Totems, Aspekt und Pet, Dämon, Seelenstein und Ritual, Portale und
+    Wasser/Essen, Stealth – mit den echten Zauber-Icons.
+
+ENGLISH
+
+  * Minimap button; the settings are a page of the game's Options window (Options -> AddOns -> ForeverBots Panel), with the
+    language moved there from the tab bar; mini bar with favourite orders (right-click any panel button to pin it) and a size
+    of its own (0.6-2.0, slider in the settings or /fbp miniscale).
+  * Fix: panel and mini bar sit over the raid and party frames instead of blending into them; new "Always on top".
+  * Bot window, new Class page: blessings, auras, totems, aspects, demons, soulstone, summoning, portals, stealth.
+
+v2.4.0
+------
+DEUTSCH
+
+  * Bot-Fenster: „Hinreisen“ teleportiert dich zum Bot. Im Spec-Tab einen Wowhead-Talentlink einfügen: Der Bot lernt genau
+    diesen Build. „Link zeigen“ schickt dir seinen Build als Link.
+  * Tab BOT: Herstellen & Kaufen (Wasser/Essen x20 vom Magier, Rezepte, Trainer, Essen, Tränke, Verbände) und Support
+    (Heiler-Fokus auf dich, Pet weg/her, Stealth aus/an).
+  * Tab EXTRAS: Dungeon-Objekte (Altar, Becken, Hebel, Kugel). Tab GRUPPE: Formationen Keil und Kolonne.
+  * Fix: Bei Offline-Bots standen die Buttons im Bot-Fenster mit Lücken; jetzt lückenlos.
+  * Fix: Klassennamen im Bot-Fenster folgen der Panel-Sprache. Fix: Lua-Fehler beim Quest-Tooltip.
+  * Die Breite des Panels richtet sich nach der längsten Beschriftung aller 9 Sprachen (Buttons 76 statt 63 px): Kein Text
+    stößt mehr an den Rand, die Tabs überlappen nicht mehr. Passt ein Text trotzdem nicht, wird nur seine Schrift kleiner.
+
+ENGLISH
+
+  * Bot window: Go To teleports you to the bot. Paste a Wowhead talent link on the Spec page and the bot learns that build.
+  * BOT tab: Craft & Shop and Support. UTILITY tab: dungeon objects. GROUP tab: Wedge and Column formations.
+  * Fixes: button gaps for offline bots, class names in the panel language, quest tooltip error.
+  * The panel width follows the longest label of all 9 languages (buttons 76 instead of 63 px): no label touches its edge,
+    the tabs no longer overlap; a label that still does not fit gets a slightly smaller font.
+
+v2.3.0
+------
+DEUTSCH
+
+Bot-Fenster (TEAM -> Bot-Fenster oder /fbp bots)
+  * Alle eigenen Bots, online oder offline. Pro Bot: Details (Level, Spec, Rolle, Zone, Leben, Mana, Erfahrung),
+    Ausrüstung UND Taschen mit echten Item-Tooltips, Quest-Log mit Zielen, Spec/Rolle.
+  * Item in der Tasche anklicken: Der Bot zieht es an. Dazu Upgrades anlegen, Grauzeug verkaufen, Reparieren,
+    Quests annehmen/abgeben/teilen/abbrechen, Rolle setzen, Talente neu wählen, Rufen/Entlassen/Speichern/Löschen.
+
+Neuer Tab TEAM
+  * Bot hinzufügen: Rolle + Gear (Passend, Bestes, BiS, T1-T3) + Klasse. Quick Party, Raid ready.
+  * Gespeicherte Bots: Alle rufen, Speichern, Liste leeren, Liste, Alle weg, Neues Gear, Ziel löschen. Portal klicken.
+
+Außerdem
+  * Dungeonsuche (Tab EXTRAS): Rolle, Dungeon wählen, Anmelden/Abbrechen/Verlassen/Auffüllen, Live-Status.
+  * Positionen (Tab GRUPPE): Bots in 8 Formen hier oder am Ziel aufstellen, nach Rolle wählbar.
+  * Alle neuen Texte in allen 9 Sprachen. Tab-Beschriftungen werden bei Platzmangel automatisch kleiner.
+  * Übernommen aus dem ForeverBots-Addon von Karrz (GPL-2.0).
+
+ENGLISH
+
+Bot window (TEAM -> Bot Window, or /fbp bots)
+  * Every bot you own, online or not. Per bot: details, worn gear AND bags with real item tooltips, quest log, spec/role.
+  * Click a bag item: the bot wears it. Equip upgrades, Sell Grey, Repair, quest Accept/Turn In/Share/Drop, set role,
+    re-pick talents, Call/Dismiss/Save/Delete.
+
+New TEAM tab
+  * Add a bot: role + gear (Match, Best, BiS, T1-T3) + class. Quick Party, Raid Ready.
+  * Saved bots: Call Saved, Save Group, Unsave All, List, Dismiss All, Regear All, Delete Target. Portal Help.
+
+Also
+  * Dungeon finder (UTILITY tab), positions (GROUP tab), all new texts in all 9 languages.
+  * Ported from the ForeverBots add-on by Karrz (GPL-2.0).
+
+v2.2.0
+------
+DEUTSCH
+
+Neue Befehle
+  * Farmen (Tab BOT): Bots sammeln beim Folgen Kräuter & Erz mit ihren eigenen Berufen und kürschnern,
+    was ihr gelootet habt. Für den anvisierten Bot oder die ganze Gruppe (Farmen an/aus, Alle an/aus).
+  * Tank führt (Tab BEFEHLE): Der Tank-Bot führt durch den Dungeon, pullt Pack für Pack und wartet auf Mana.
+    Dazu Pause, Los! und Ich führe.
+  * Ziel ignorieren / Liste leeren (Tab BEFEHLE): Bots lassen den anvisierten Mob in Ruhe, z. B. zum Zähmen.
+  * CC an/aus und Fear an/aus (Tab TANKS). Fear ist auf dem Server standardmäßig aus.
+  * Max DPS / Sparmodus / Normal (Tab BOT) für den anvisierten Bot.
+  * Fear an/aus und Los! gehen als normale Zeile in den Gruppenchat: Der Server versteht sie nur so.
+
+Übersetzungen
+  * Alle 9 Sprachen (DE, ES, FR, IT, PT, RU, KO, ZH-CN, ZH-TW) überarbeitet und auf echte Gaming-Begriffe
+    umgestellt: Pull, Kick, CC, AoE, Loot, Stats, Gear, Raid-Marker, Readycheck usw.
+  * Steife Wörterbuch-Übersetzungen ersetzt (DE z. B. „Töten“ → „Kill“, „Unterbr.“ → „Kick“,
+    „Schlachtzugssymbol“ → „Raid-Marker“).
+  * Wipe-Text korrigiert: Bots lassen ihren Geist jetzt frei, statt ihn zu „verlassen“.
+  * Alle neuen Buttons in allen 9 Sprachen.
+
+Sonstiges
+  * Versionsanzeige korrigiert (stand intern noch auf 3.0.0). Die Version steht jetzt in der AddOn-Liste,
+    in der Login-Meldung und im Tooltip des Panel-Titels.
+  * Die Befehle der bestehenden Buttons sind unverändert.
+
+ENGLISH
+
+New orders
+  * Gather (BOT tab): bots pick herbs & ore with their own professions while they follow you and skin what you
+    have looted. For the targeted bot or the whole group (Gather On/Off, All On/Off).
+  * Tank Leads (ORDERS tab): your tank bot leads the dungeon pack by pack and waits for mana.
+    With Pause, Go and Lead Off.
+  * Ignore Target / Clear Ignore (ORDERS tab): bots leave your selected mob alone, e.g. for taming.
+  * CC On/Off and Fear On/Off (TANKS tab). Fear is off on the server by default.
+  * Max DPS / Save Mana / Normal (BOT tab) for the targeted bot.
+  * Fear On/Off and Go go out as a normal party chat line: the server only understands them that way.
+
+Translations
+  * All 9 translations reworked to use the words players actually use (pull, kick, CC, AoE, loot, raid marker ...).
+  * Fixed the release-spirit text after a wipe.
+  * All new buttons translated.
+
+Other
+  * Version display fixed (was still 3.0.0 internally). It now shows in the AddOn list, the login message and
+    the panel title tooltip.
+  * The words the existing buttons send are unchanged.

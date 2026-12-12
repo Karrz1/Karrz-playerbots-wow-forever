@@ -2,6 +2,7 @@
 #include "../WanderRule.h"
 #include "StateBase.h"
 #include "Bot/BotAI.h"
+#include "Bot/TravelForm.h"
 #include "Bot/TownLife.h"
 #include "Bot/SpellFamily.h"
 #include "Bot/TankHazardHold.h"
@@ -19,6 +20,7 @@
 #include "Bot/Dungeon/DungeonScript.h"
 #include "Bot/Dungeon/MarkCc.h"        // MarkCc::TryCast - idle:dungeon_marked_cc
 #include "Bot/Dungeon/PrePullCc.h"      // the tank's pre-pull crowd-control request
+#include "Bot/Dungeon/LeadManaWait.h"   // the tank holds its pull for mana: no pre-pull crowd control meanwhile
 #include "Bot/PositioningGates.h"
 #include "Bot/Dungeon/Tactics/DungeonTactics.h"   // IsKnownBossUnit: the tactics table's boss flag
 #include "Bot/MarkGate.h"              // Playerbot.Behavior.MarksNeedOrder
@@ -63,6 +65,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"      // sObjectMgr->GetGameObjectQuestItemList / GetCreatureQuestItemList
 #include "Bot/QuestObjectiveLocations.h"   // QuestItemDropsFrom* (loot-template quest item sources)
+#include "Bot/Guide/GuideFollower.h"       // IsQuestTargetMob: a questing self bot fights quest targets only (Scoon)
 #include "Bot/ShareMobs.h"
 #include "Bot/PartyLink.h"
 #include "Creature.h"
@@ -145,6 +148,18 @@ static uint32 SkillupToolEntry(uint16 skill_line_id)
 // does the leading tank wait, for a healer under the mark his bots drink at (PullHealerManaMark).
 // The healer mana the tank's pull waits for. Leading a player's five-man ("lead on"), the mark his bots drink at
 // (Classic::kLedDrinkBelowManaPct): a healer above it does not sit down, so a higher mark only stands the group still.
+static int64 PullHealerManaMark(BotSnapshotView const& s, BotAI const& ai);
+
+// The tank's capped mana holds before a pull keep a clock per hold; a gap in the asking (the gate not run, the group read as fighting)
+// restarted it, so the next pull's hold got its own cap. Only a fight of the tank's own makes it a new hold: a "fight" with no target
+// (a caster's sheep on an idle mob, cleared as wedged combat 10 s later) restarted the 45 s clock 18 times and the cap never came
+// (rfc_oggleflint_tanklead on dev, 10 Dec, 3.5 min stood still).
+static bool MayRestartHoldClock(BotSnapshotView const& s, uint32 now_ms, uint32 last_asked_ms)
+{
+    uint32 const gap = now_ms - last_asked_ms;
+    return gap > 5000u && (s.in_combat() || s.recently_in_combat(int64(gap) + 1000));
+}
+
 static int64 PullHealerManaMark(BotSnapshotView const& s, BotAI const& ai)
 {
     if (!s.is_in_raid() && ai.tank_leads_here(s))
@@ -899,6 +914,10 @@ bool MaintainAutoEquipUpgrades(BotSnapshotView const& s, BotAI& ai,
         if (ai.worn_is_kept(dst, cur.entry)) continue;
         // A worn fishing pole is no weapon: any weapon replaces it.
         uint32 const cur_entry = ::Playerbot::V2::Gear::IsFishingPole(cur.entry) ? 0u : cur.entry;
+        // A player's own alt wears what its player put on it: a piece from its bags only fills an empty slot. The bags' own blues
+        // went on over the one-hander and shield its player gave it (Discord 12-10, omegaxiss / vempire_ghost).
+        if (raw.players_own_character && cur_entry != 0) continue;
+        int32 bag_sc = 0, worn_sc = 0;   // SpellWeaponUpgrade's two scores, for the [spell_weapon] line
         // Score-based upgrade test (was pure item_level). 12.0 level-scaling
         // floors low-level whites AND quest greens to the same effective ilvl,
         // so `it.item_level <= cur.item_level` tied and refused real upgrades —
@@ -917,6 +936,16 @@ bool MaintainAutoEquipUpgrades(BotSnapshotView const& s, BotAI& ai,
                                         cur_entry, eq[EQUIPMENT_SLOT_MAINHAND].entry, eq[EQUIPMENT_SLOT_OFFHAND].entry,
                                         raw.owner_guid.IsEmpty(), raw.guid.GetCounter()))
                 continue;
+        }
+        else if (int8 const sw = ::Playerbot::V2::Gear::SpellWeaponUpgrade(raw.identity.cls, uint16(raw.identity.spec), raw.identity.level, dst,
+                                                                         it.entry, cur_entry, raw.inventory.equipped[EQUIPMENT_SLOT_OFFHAND].entry, &bag_sc, &worn_sc); sw >= 0)
+        {
+            // An owned bot's caster weapon decision is logged: it is the only way to tell from outside which of two weapons the role score
+            // prefers. Once per candidate per retry window (note_equip_try on keep too), owned bots only.
+            if (!raw.owner_guid.IsEmpty())
+                TC_LOG_INFO("playerbot.v2", "[spell_weapon] {} slot {}: bag {} scores {}, worn {} (+off hand for a two-hander) scores {} -> {}", raw.identity.name,
+                            uint32(dst), it.entry, bag_sc, cur_entry, worn_sc, sw ? "wear" : "keep");
+            if (sw == 0) { ai.note_equip_try(it.entry, equip_now_ms); continue; }   // a caster's weapon: spell power and +damage / +healing count
         }
         else if (cur_entry != 0 &&
             EquipFitScore(it.stats, it.item_level, raw.stat_weights) *
@@ -1626,6 +1655,53 @@ static bool IsKnownBossUnit(uint32 map_id, NearbyUnit const& u)
         return true;
     Tactics::MobTactic const* mt = Tactics::FindMob(map_id, u.entry);
     return mt && (mt->flags & Tactics::Mob::Boss) != 0;
+}
+
+// Bosses whose encounter start calls the trash of their room into the fight (the instance script's zone-in-combat of those entries
+// within a radius, as on VMaNGOS). Sunken Temple: Jammal'an's pull brings every living Mummified Atal'ai, Atal'ai Deathwalker and
+// Atal'ai High Priest within 150 y; st_full 1211d, the tank pulled him with only Ogom beside him and seven of them came in, the priest
+// was dry in 36 s and the tank died (healer_oom + death, 9 of 13 bosses in every run so far).
+struct BossRoomTrash
+{
+    uint32 map;
+    uint32 boss;
+    float  radius;
+    std::array<uint32, 4> entries;   // 0 = unused
+};
+constexpr BossRoomTrash kBossRoomTrash[] = {
+    { 109, 5710, 150.0f, { 5263, 5271, 5273, 0 } },   // Jammal'an the Prophet: classic_instance_sunken_temple.cpp, CLASSIC_ST_TYPE_JAMMALAN
+};
+
+constexpr float kBossRoomTrashPullYd = 60.0f;
+
+// The nearest living, idle trash mob in sight within kBossRoomTrashPullYd of the tank that the boss's encounter would call in, or nullptr.
+static NearbyUnit const* BossRoomTrashLeft(BotSnapshotView const& s, uint32 boss_entry, float boss_x, float boss_y, float boss_z)
+{
+    BossRoomTrash const* rule = nullptr;
+    for (BossRoomTrash const& r : kBossRoomTrash)
+        if (r.map == s.map_id() && r.boss == boss_entry) { rule = &r; break; }
+    if (!rule)
+        return nullptr;
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    NearbyUnit const* best = nullptr;
+    float best_d2 = 0.f;
+    for (NearbyUnit const& u : s.raw().combat.nearby_enemies)
+    {
+        if (u.hp <= 0 || u.unit_in_combat || !u.victim.IsEmpty() || u.untargetable || u.is_pacified || !u.in_los)
+            continue;
+        if (std::find(rule->entries.begin(), rule->entries.end(), u.entry) == rule->entries.end())
+            continue;
+        float const rx = u.x - boss_x, ry = u.y - boss_y, rz = u.z - boss_z;
+        if (rx * rx + ry * ry + rz * rz > rule->radius * rule->radius)
+            continue;
+        float const dx = u.x - bx, dy = u.y - by, dz = u.z - bz;
+        float const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > kBossRoomTrashPullYd * kBossRoomTrashPullYd)
+            continue;   // not a walk the tank makes alone across the room
+        if (!best || d2 < best_d2) { best = &u; best_d2 = d2; }
+    }
+    return best;
 }
 
 // Throttled [step_hold] diag — ONE log site for the whole step-hold family
@@ -3034,6 +3110,8 @@ static bool UnpulledPackMob(BotSnapshotView const& s, NearbyUnit const& u, Dunge
 {
     if (u.hp <= 0 || u.is_player || u.untargetable || u.is_pacified || u.no_xp_kill) return false;
     if (!u.victim.IsEmpty() || u.unit_in_combat) return false;
+    // A neutral creature aggroes on nobody walking by: it is no pack (as idle:tank_pull_next).
+    if (!u.hostile) return false;
     if (IsKnownBossUnit(s.map_id(), u)) return false;
     if (need_los && !u.in_los) return false;
     if (advice)
@@ -5935,8 +6013,12 @@ bool DungeonCombatPositioning(BotSnapshotView const& s, BotAI& ai,
                             // The boss is a long fight: the mana users drink to the pull-ready mark before it too, not only the healer
                             // (deadmines_full@sneed: mage 2%, hunter 11% when the tank died). Bounded below so a bot that cannot drink
                             // never freezes the pull.
-                            if (PullManaGate(s, ai, g) && m.max_mana > 0 && Services::Config().behavior_pull_recover() &&
-                                int64(m.mana) * 100 < int64(m.max_mana) * Classic::kPullReadyDpsManaPct)
+                            // Under the lead in a five-man: a dry bot caster or hunter, or anyone still drinking (bug 648).
+                            if (m.max_mana > 0 &&
+                                ((PullManaGate(s, ai, g) && Services::Config().behavior_pull_recover() &&
+                                  int64(m.mana) * 100 < int64(m.max_mana) * Classic::kPullReadyDpsManaPct) ||
+                                 (ai.tank_leads_here(s) && !s.is_in_raid() &&
+                                  Classic::LedMemberHoldsPull(m.is_bot, int(int64(m.mana) * 100 / m.max_mana), m.is_drinking))))
                             {
                                 ++boss_dps_dry;
                                 boss_dps_dry_name = m.name;
@@ -5949,8 +6031,12 @@ bool DungeonCombatPositioning(BotSnapshotView const& s, BotAI& ai,
                         const float d2 = mdx * mdx + mdy * mdy;
                         if (d2 < healer_d2) healer_d2 = d2;
                         // Before a boss the leading tank of a player's five-man waits for a dry healer too (PullManaGate has no trash wait there).
-                        if ((PullManaGate(s, ai, g) || ai.tank_leads_here(s)) && m.max_mana > 0 &&
-                            int64(m.mana) * 100 < int64(m.max_mana) * PullHealerManaMark(s, ai))
+                        // Under the lead in a five-man a healer still sitting with a drink is waited for too (bug 648).
+                        if (m.max_mana > 0 &&
+                            (((PullManaGate(s, ai, g) || ai.tank_leads_here(s)) &&
+                              int64(m.mana) * 100 < int64(m.max_mana) * PullHealerManaMark(s, ai)) ||
+                             (ai.tank_leads_here(s) && !s.is_in_raid() &&
+                              Classic::LedMemberHoldsPull(m.is_bot, int(int64(m.mana) * 100 / m.max_mana), m.is_drinking))))
                         {
                             healer_dry = true;
                             healer_dry_name = m.name;
@@ -6089,6 +6175,25 @@ bool DungeonCombatPositioning(BotSnapshotView const& s, BotAI& ai,
                     if (trash_on_tank && healer_in_pull && s.victim() != pb_boss->guid && ai.tank_diag_due(now_ms))
                         TC_LOG_INFO("playerbot.v2", "[pull_gate] {} holds the boss pull: {} mob(s) still on the tank",
                                     s.name(), s.fightable_attackers_count());
+                    // A boss whose encounter calls its room's trash into the fight (BossRoomTrash): that trash is cleared first. The
+                    // tank pulls the nearest of it it can see instead of the boss; trash it cannot see does not hold the pull.
+                    if (!pb_boss->in_combat && s.victim() != pb_boss->guid && healer_in_pull && !dps_wait && !trash_on_tank)
+                        if (NearbyUnit const* room = BossRoomTrashLeft(s, pb_boss->entry, pb_boss->x, pb_boss->y, pb_boss->z))
+                        {
+                            uint64 const room_key = room->guid.GetCounter();
+                            if (!ai.action_recently_tried(BotAI::ActionKind::PveTargetSwitch, room_key, now_ms) &&
+                                emit.start_attack(room->guid))
+                            {
+                                ai.note_action_retry(BotAI::ActionKind::PveTargetSwitch, room_key, now_ms);
+                                ai.note_engage(room->guid, now_ms);
+                                TC_LOG_INFO("playerbot.v2", "[pull_gate] {} clears the boss room first: entry {} ({}) {:.0f} y from entry {} "
+                                            "joins its fight", s.name(), room->entry, room_key,
+                                            std::sqrt((room->x - pb_boss->x) * (room->x - pb_boss->x) + (room->y - pb_boss->y) * (room->y - pb_boss->y)),
+                                            pb_boss->entry);
+                                ai.set_last_rule_fired("idle:dungeon_clear_boss_room");
+                                return true;
+                            }
+                        }
                     // Raid lead: the boss is the player's to pull (LeadHoldsBossPull).
                     if (healer_in_pull && !dps_wait && !trash_on_tank && boss_walkable && s.victim() != pb_boss->guid &&
                         LeadHoldsBossPull(s, ai, emit, pb_boss->guid, now_ms))
@@ -9154,6 +9259,25 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
         if (s.raw().self_bot)
             human_in_instance = true;
         bool const run_done_with_player = s.dungeon_complete() && human_in_instance;
+        // The lead ends with the run. After the last boss the tank starts no more pulls (the player picks any more, see the tank
+        // advance), so a lead still on left the group standing where the last boss died, with no word: forum 2026-12-06, "sometimes
+        // it just stops, e.g. after Shade of Eranikus". Each bot hands the lead back for itself, so the group follows the player
+        // again; the leading tank says so in party chat, as a player tank would.
+        if (run_done_with_player && ai.tank_lead_engaged() && ai.tank_leads_here(s) && !s.in_combat() && s.is_alive())
+        {
+            bool const main_tank = ai.effective_role(s) == Role::Tank &&
+                !(s.raw().pve_order.active && !s.raw().pve_order.main_tank.IsEmpty() && s.raw().pve_order.main_tank != s.guid());
+            ai.set_tank_lead(BotAI::TankLead::Off);
+            ai.note_tank_lead_said(nullptr, 0);
+            TC_LOG_INFO("playerbot.v2", "[tank_lead] {} ends the tank lead: the dungeon is done (map {}){}", s.name(), s.map_id(),
+                main_tank ? ", says so" : "");
+            if (main_tank)
+            {
+                emit.say("that was the last boss, you lead from here");
+                ai.set_last_rule_fired("idle:tank_lead_done");
+                return true;
+            }
+        }
         // A finder run that a player is in ends like a player's own: once the dungeon is done, each bot in turn says goodbye in
         // party chat, hearths and leaves the group (Karrz, 2026-11-24: "once the raid is completed, I would like the bots to leave,
         // to just start hearthing out, to make it look real"). Finder run = LFGMgr has the bot in the matched dungeon or done with
@@ -9204,8 +9328,10 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
         // Not under an owner Hold / Stay: a bot told to hold its spot does not leave the instance (zg_thekal 2026-10-20: the tank
         // hearthed from the landing in the tick between the scenario Hold lapsing at the order time and its renewal by the mana wait,
         // after the trash clearing had killed Hakkar and marked the raid's final encounter done).
+        // A self bot (.playerbot self: the bot logic plays a person's own character) never leaves the instance on its own: the
+        // person decides when to go (2026-11-29, a level 60 self bot hearthed out of the raid in self mode and went questing).
         if (s.dungeon_complete() && !s.in_combat() && !s.is_casting() &&
-            !human_in_instance && !ai.holding_position(now_ms))
+            !human_in_instance && !s.raw().plays_as_human && !ai.holding_position(now_ms))
         {
             // Look for a teleporter GO. NearbyObject pre-resolves
             // teleport_dest_map for GAMEOBJECT_TYPE_SPELLCASTER (22)
@@ -9401,7 +9527,12 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                 // Not while the tank is in a fight: deadmines_full, Rhahk'Zor at 41%: the rogue (out of combat, 100 energy) re-picked a
                 // script-list caster for Sap every tick (rule idle:dungeon_auto_cc_script), the cast never took, and it never joined the
                 // fight that the healer then lost for want of damage. A moon-marked mob (above) is still the mage's to hold.
-                if (pick.IsEmpty() && !advice.cc_priority_entries.empty() && !tank_fighting)
+                // Nor while this caster should drink, or while the tank holds the pull for anyone's mana: a sheep on an idle mob is the pull
+                // (rfc_oggleflint_tanklead, 10 Dec: the mage at 4 % re-sheeped an idle shaman 18 times, never drank, the group stood 3.5 min).
+                bool const cc_caster_needs_drink = s.max_power(POWER_MANA) > 0 && Classic::DrinksForPull(s, &g) &&
+                    s.power_pct(POWER_MANA) < Classic::OocDrinkStartManaPct(s, &g, 0);
+                bool const cc_tank_holds_for_mana = s.in_group() && LeadManaWait::Holding(s.group_guid().GetCounter(), now_ms);
+                if (pick.IsEmpty() && !advice.cc_priority_entries.empty() && !tank_fighting && !cc_caster_needs_drink && !cc_tank_holds_for_mana)
                 {
                     const ObjectGuid skull = g.skull_target();
                     ObjectGuid const kill_focus = s.raw().pve_order.active ? s.raw().pve_order.kill_focus : ObjectGuid::Empty;
@@ -10242,10 +10373,28 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             // Beyond this, a non-healer is "stranded" (being recovered separately),
             // not merely lagging — excluded from the harbor-tight cohesion hold so
             // it can't deadlock the pull. See the harbor branch below.
+            // The tank leading a player's five-man ("lead on") goes at the pace of the whole group, as a player tank does: a bot
+            // still walking up from up to kTankLeadStrandedY back holds the walk on and the pull, not only half of them (forum
+            // 2026-12-06, Sunken Temple: the tank walked on from bots still on their way, and they ran into packs on their own).
             constexpr float kStrandedY = 60.0f;
+            constexpr float kTankLeadStrandedY = 120.0f;
+            bool const lead_party = tank_leads && !s.is_in_raid();
+            float const stranded_y = lead_party ? kTankLeadStrandedY : kStrandedY;
             uint32 others = 0, others_near = 0, others_stranded = 0, dps_low_mana = 0;
             bool healer_low_mana = false;
             bool healer_far = false;   // held below, for at most kPullPositionHoldCapMs
+            // The lead's wait for a low bot or anyone drinking (Classic::LedMemberHoldsPull, bug 648): who holds it, for the [tank_lead] line.
+            decltype(mems->data()) lead_mana_member = nullptr;
+            auto lead_holds_for_mana = [&](GroupMemberSummary const& m) -> bool
+            {
+                if (!lead_party || m.max_mana <= 0)
+                    return false;
+                if (!Classic::LedMemberHoldsPull(m.is_bot, int(int64(m.mana) * 100 / m.max_mana), m.is_drinking))
+                    return false;
+                if (!lead_mana_member)
+                    lead_mana_member = &m;
+                return true;
+            };
             decltype(mems->data()) hp_low_member = nullptr;   // the first member under the HP mark
             for (auto const& m : *mems)
             {
@@ -10321,6 +10470,25 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     if (PullManaGate(s, ai, g) && m.max_mana > 0 &&
                         (int64(m.mana) * 100) < (int64(m.max_mana) * kReadyHealerManaPct))
                         healer_low_mana = true;   // held below, for at most the cap: a healer with no drink must not freeze the run
+                    // Leading a player's five-man (bug 648): a bot healer under the mark its drink starts at, or any healer still sitting
+                    // with a drink, holds the pull (Classic::LedMemberHoldsPull).
+                    else if (lead_holds_for_mana(m))
+                        healer_low_mana = true;
+                    // A player healer who has not sat down holds it only when nearly dry (Classic::kLedTrashHealerManaPct). Once the tank
+                    // holds ("waiting for mana" said and not yet cleared), it holds until the healer is back at the mark it drinks to:
+                    // released at 31 % the healer stood up from its drink into the next pack.
+                    else if (lead_party && m.max_mana > 0 && !m.is_bot)
+                    {
+                        char const* const said = ai.tank_lead_said();
+                        bool const holding = said && std::string_view(said) == "mana";
+                        int64 const mark = holding ? int64(Classic::kLedDrinkBelowManaPct) : int64(Classic::kLedTrashHealerManaPct);
+                        if (int64(m.mana) * 100 < int64(m.max_mana) * mark)
+                        {
+                            healer_low_mana = true;   // the same capped hold as above
+                            if (!lead_mana_member)
+                                lead_mana_member = &m;   // its [tank_lead] line (lead648 r3 E logged only [tank_advance] healer_mana)
+                        }
+                    }
                 }
                 else
                 {
@@ -10330,9 +10498,30 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     if (PullManaGate(s, ai, g) && m.max_mana > 0 && Services::Config().behavior_pull_recover() &&
                         (int64(m.mana) * 100) < (int64(m.max_mana) * Classic::kPullReadyDpsManaPct))
                         ++dps_low_mana;
+                    // Under the lead in a five-man: a low bot caster or hunter, or anyone still drinking (bug 648, VempirE's idea).
+                    else if (lead_holds_for_mana(m))
+                        ++dps_low_mana;
+                    // Under the lead the player has his own hold above (kTankLeadPlayerHoldYd); the cohesion below counts his bots.
+                    if (lead_party && !m.is_bot)
+                        continue;
                     ++others;
                     if (d2g <= ready_other_y * ready_other_y) ++others_near;
-                    else if (d2g > kStrandedY * kStrandedY) ++others_stranded;
+                    else if (d2g > stranded_y * stranded_y) ++others_stranded;
+                }
+            }
+            if (lead_mana_member)
+            {
+                static std::mutex lm_mu;
+                static std::unordered_map<uint64, uint32> lm_last;
+                std::lock_guard<std::mutex> lm_lock(lm_mu);
+                uint32& last = lm_last[uint64(s.raw().guid.GetCounter())];
+                if (now_ms - last > 10000u)
+                {
+                    last = now_ms ? now_ms : 1u;
+                    TC_LOG_INFO("playerbot.v2", "[tank_lead] {} waits for mana: {} ({}) at {}%{}", s.name(), lead_mana_member->name,
+                        lead_mana_member->role == Role::Healer ? "healer" : "not a healer",
+                        int(int64(lead_mana_member->mana) * 100 / lead_mana_member->max_mana),
+                        lead_mana_member->is_drinking ? ", drinking" : "");
                 }
             }
             // Gauntlet: cohesion floor (half the non-healers near) is enough — a
@@ -10359,7 +10548,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     clk = {0u, 0u};
                 else
                 {
-                    if (clk.first == 0u || now_ms - clk.second > 5000u)
+                    if (clk.first == 0u || MayRestartHoldClock(s, now_ms, clk.second))
                         clk.first = now_ms ? now_ms : 1u;
                     clk.second = now_ms;
                     uint32 const cap = s.is_in_raid() ? Classic::kBossPullWaitCapMs : Classic::kPullReadyDungeonHealerHoldCapMs;
@@ -10401,27 +10590,41 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             // cannot freeze the raid.
             {
                 static std::mutex dps_hold_mu;
-                static std::unordered_map<uint64, std::pair<uint32, uint32>> dps_hold;   // tank -> {since, last asked}
+                struct DpsHoldClock { uint32 first = 0u; uint32 second = 0u; bool logged = false; };   // since, last asked, cap logged
+                static std::unordered_map<uint64, DpsHoldClock> dps_hold;   // tank -> clock
                 std::lock_guard<std::mutex> hold_lock(dps_hold_mu);
                 auto& clk = dps_hold[uint64(s.raw().guid.GetCounter())];
                 if (dps_low_mana == 0)
-                    clk = {0u, 0u};
+                    clk = {};
                 else
                 {
-                    if (clk.first == 0u || now_ms - clk.second > 5000u)
-                        clk.first = now_ms ? now_ms : 1u;
+                    if (clk.first == 0u || MayRestartHoldClock(s, now_ms, clk.second))
+                        clk = { now_ms ? now_ms : 1u, 0u, false };
                     clk.second = now_ms;
-                    if (now_ms - clk.first < Classic::kPullReadyDpsHoldCapMs)
+                    // Under the lead a led bot drinks to full (Classic::LedMaySitDown): one drink, kLedDpsDrinkHoldCapMs.
+                    uint32 const cap = lead_party ? Classic::kLedDpsDrinkHoldCapMs : Classic::kPullReadyDpsHoldCapMs;
+                    if (now_ms - clk.first < cap)
                     {
                         lead_wait = "mana";
                         return false;
+                    }
+                    // Once per hold: the gate runs several times a second, and the line came 7 times in one (lead648-1210 r2).
+                    if (lead_party && !clk.logged)
+                    {
+                        clk.logged = true;
+                        TC_LOG_INFO("playerbot.v2", "[tank_lead] {} pulls with {} mana user(s) still low: held {}s", s.name(), dps_low_mana, cap / 1000);
                     }
                 }
             }
             // The two position holds (a healer out of range, too few of the group near the tank) wait for the group to walk up, for at
             // most kPullPositionHoldCapMs per hold, so a straggler that cannot get there never freezes the run (same clock idiom as above).
             // A dead member still holds without a cap: the dead are rezzed, not left behind.
-            constexpr uint32 kPullPositionHoldCapMs = 30000;
+            // Under the lead the cap is longer: a bot that sat down to drink at the last fight stands up and walks up when the group goes
+            // on, which takes longer than 30 s from where the tank stops at the next pack. The cap stays, so a bot that cannot get
+            // there still never freezes the run.
+            constexpr uint32 kPullPositionHoldCapMsDefault = 30000;
+            constexpr uint32 kPullPositionHoldCapMsLead = 90000;
+            uint32 const kPullPositionHoldCapMs = lead_party ? kPullPositionHoldCapMsLead : kPullPositionHoldCapMsDefault;
             static std::mutex position_hold_mu;
             static std::unordered_map<uint64, std::pair<uint32, uint32>> far_holds, cohesion_holds;   // tank -> {since, last asked}
             auto still_held = [&](std::unordered_map<uint64, std::pair<uint32, uint32>>& holds, bool cond, char const* why) -> bool
@@ -10449,10 +10652,12 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                 return false;
             if (others == 0) return true;
             bool cohesive;
-            if (tight_engage)
+            if (tight_engage || lead_party)
             {
+                // Every bot not stranded is up (harbor: tight; lead: within ready_other_y). The lead needs no one near: the
+                // player himself may be the only one with the tank, the others being the ones it waits for.
                 const uint32 catching = others - others_near - others_stranded;
-                cohesive = catching == 0 && others_near > 0;
+                cohesive = catching == 0 && (others_near > 0 || lead_party);
             }
             else
                 cohesive = others_near * 2 >= others;
@@ -10546,6 +10751,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
         bool group_ready_for_advance = false;
         if (ai.effective_role(s) == Role::Tank && s.is_in_dungeon())
             group_ready_for_advance = compute_group_ready();
+        if (!group_ready_for_advance && lead_wait && std::string_view(lead_wait) == "mana" && s.in_group())
+            LeadManaWait::Note(s.group_guid().GetCounter(), now_ms);
 
         // The leading tank says what it waits for, once per hold (and again after kSayAgainMs of the same hold), in party chat, as a
         // real tank would: the player who handed it the lead sees why nothing moves. Out of combat and with the autopilot running
@@ -10630,6 +10837,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                             ? "buffs missing or members still rejoining (see [raid_pull])"
                             : tight_engage
                             ? "cohesion (harbor-tight: a non-healer catching up 25-60y)"
+                            : tank_leads && !s.is_in_raid()
+                            ? "cohesion (tank lead: a bot catching up 50-120y)"
                             : "cohesion (half of non-healers >50y)";
                     }
                 }
@@ -12316,6 +12525,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     // Environmental/unkillable mobs (props, Mining Powder, etc.)
                     // have no_xp_kill or PACIFIED. Skip — mirrored in tank_pull_next.
                     if (u.no_xp_kill || u.is_pacified || u.untargetable) continue;
+                    // A neutral creature is no pack to walk to (mirrors tank_pull_next).
+                    if (!u.hostile) continue;
                     // Per-dungeon environmental object ignore list: encounter props
                     // (fire platters, bunny stalkers, rope anchors) that are alive
                     // but unkillable — spells against them are always interrupted,
@@ -13354,6 +13565,10 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     // them causes an opener_give_up loop that pins the tank for
                     // minutes (observed: 11-min loop, Deadmines mine area).
                     if (u.no_xp_kill || u.is_pacified || u.untargetable) continue;
+                    // A neutral creature is walked past, as a group of players does (the raid tanks' pack list leaves it out the same
+                    // way, PveGroupCoordinator): it never comes at anyone. Forum 2026-12-06: the leading tank attacked neutral mobs the
+                    // group could walk past. Mirrored in the advance close/far scan and the tank's 150 y next-pack scan.
+                    if (!last_held && !u.hostile) continue;
                     // Per-dungeon environmental object ignore list (mirrors the
                     // same check in the advance close/far scan above).
                     {
@@ -13506,6 +13721,16 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                         uint32 pack_held = 0;    // ... and those already held by crowd control
                         NearbyUnit const* cc_mob = nullptr;
                         int64_t cc_mob_hp = 0;
+                        // The same pick among the mobs the mage can sheep from the tank's side of the pack. Its walk-in stops no closer
+                        // to the mob than the tank stands (MarkCc::TryCast), so a mob farther from the tank than the Polymorph reaches
+                        // is never held before the pull: st_full_tanklead (tankmana-1207) asked for the moon on an Atal'ai Priest on the
+                        // far side of a 7-mob pack, the mage stood 52 y off "waiting behind" the tank for the whole 20 s wait, the tank
+                        // pulled with nothing held and the priest ran dry in that fight.
+                        NearbyUnit const* cc_mob_near = nullptr;
+                        int64_t cc_mob_near_hp = 0;
+                        float cc_tx, cc_ty, cc_tz;
+                        s.position(cc_tx, cc_ty, cc_tz);
+                        float const sheep_reach = MarkCc::kMage[0].range;
                         // The mage's Polymorph: the pack's biggest mob its spell can hold, never the pull target.
                         uint32 const sheep_mask = MarkCc::kMage[0].type_mask;
                         // The pack is what chains in with the target (deadmines_full: "~2 mobs within 15 y" and five came, an Evoker at
@@ -13571,8 +13796,20 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                             if (&u == best) continue;
                             if (!own_group[pi]) continue;
                             uint8 const ct = MarkCc::TypeOf(u);
-                            if (ct && (sheep_mask & (1u << ct)) && !IsKnownBossUnit(s.map_id(), u) && int64_t(u.max_hp) >= cc_mob_hp) { cc_mob = &u; cc_mob_hp = int64_t(u.max_hp); }
+                            if (!ct || !(sheep_mask & (1u << ct)) || IsKnownBossUnit(s.map_id(), u))
+                                continue;
+                            if (int64_t(u.max_hp) >= cc_mob_hp) { cc_mob = &u; cc_mob_hp = int64_t(u.max_hp); }
+                            float const tdx = u.x - cc_tx, tdy = u.y - cc_ty, tdz = u.z - cc_tz;
+                            if (tdx * tdx + tdy * tdy + tdz * tdz <= sheep_reach * sheep_reach && int64_t(u.max_hp) >= cc_mob_near_hp)
+                            { cc_mob_near = &u; cc_mob_near_hp = int64_t(u.max_hp); }
                         }
+                        // A mob the mage can reach first. With none in reach the mob is held on the pull: it comes to the group with the
+                        // rest, and the mage sheeps it as it runs in, instead of the tank waiting out a hold that cannot land.
+                        bool cc_out_of_reach = false;
+                        if (cc_mob_near)
+                            cc_mob = cc_mob_near;
+                        else if (cc_mob)
+                            cc_out_of_reach = true;
                         // Pre-pull crowd control (PrePullCc.h): before a pack of 3+ is pulled the mage holds one of it. The
                         // tank asks the coordinator for the moon on the mob, waits until the mob reads held (a refusal, a
                         // dead mage or the wait cap end the wait), then pulls back what is left. The held mob stays out of the
@@ -13591,16 +13828,19 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                             // Legionnaire 182; its formation (181, 179) ran at the mage, the tank had 5 rage and its Taunt went on
                             // cooldown on the first, the healer was still walking up from the landing, and the mage died. Such a mob
                             // is held "on the pull": the tank pulls, the mage sheeps it in the fight as it runs in.
-                            bool linked = false;
-                            if (cc_mob->engage_calls_formation && cc_mob->formation_leader)
+                            bool linked = cc_out_of_reach;
+                            if (!linked && cc_mob->engage_calls_formation && cc_mob->formation_leader)
                                 for (NearbyUnit const* o : idle_mobs)
                                     if (o != cc_mob && o->hp > 0 && !o->is_cc_locked && o->formation_leader == cc_mob->formation_leader)
                                     { linked = true; break; }
                             if (mage && PrePullCc::Open(s.group_guid().GetCounter(), cc_mob->guid, mage->guid.GetCounter(), now_ms, linked))
                             {
-                                TC_LOG_INFO("playerbot.v2", "[raid_pull] {} asks {} to hold entry {} ({}) {}: {} mobs in the pack (18y of the target, chained 10y)",
+                                float const rdx = cc_mob->x - cc_tx, rdy = cc_mob->y - cc_ty, rdz = cc_mob->z - cc_tz;
+                                TC_LOG_INFO("playerbot.v2", "[raid_pull] {} asks {} to hold entry {} ({}) {}: {} mobs in the pack (18y of the target, chained 10y), the mob {:.0f}y from the tank",
                                     s.name(), mage->name, cc_mob->entry, cc_mob->guid.GetCounter(),
-                                    linked ? "on the pull, its formation comes with it" : "before the pull", pack_n);
+                                    cc_out_of_reach ? "on the pull, no sheep target in the mage's reach from the tank's side"
+                                    : linked ? "on the pull, its formation comes with it" : "before the pull", pack_n,
+                                    std::sqrt(rdx * rdx + rdy * rdy + rdz * rdz));
                                 // The wait is a wait where the tank stands. The advance this pull pre-empted can still have a
                                 // spline running: alcaz_full af46-2 (t=616 s) asked for the moon on pack 26 while the boss walk
                                 // carried the tank on east, past the pack and onto Ca'zass 27 y away; she, her pack and its
@@ -14334,6 +14574,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     uint8 const dst = ::Playerbot::V2::Gear::AutoEquipSlot(uint16(s.spec()), bi.equip_slot, bi.entry);
                     if (dst == 0xFF) continue;
                     if (dst >= eq_raw.inventory.equipped.size()) continue;
+                    // A tool in the hand for the moment (a station's hammer, a fishing pole while the bot fishes): the weapon waits.
+                    if (dst == EQUIPMENT_SLOT_MAINHAND && ai.station_prop_out(now_ms)) continue;
                     if (bi.item_level == 0 || bi.quality == 0) continue;
                     if (ai.equip_recently_tried(bi.entry, now_ms)) continue;
                     // The raid swap pieces (resistance gear, the Onyxia Scale Cloak) stay on while they are wanted: this rule put
@@ -14342,6 +14584,10 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     if (ai.gear_slot_held(dst, s.map_id(), cur_eq.entry)) continue;
                     if (ai.worn_is_kept(dst, cur_eq.entry)) continue;
                     uint32 const cur_entry = ::Playerbot::V2::Gear::IsFishingPole(cur_eq.entry) ? 0u : cur_eq.entry;   // no weapon
+                    // A player's own alt wears what its player put on it: a piece from its bags only fills an empty slot. The bags' own blues
+                    // went on over the one-hander and shield its player gave it (Discord 12-10, omegaxiss / vempire_ghost).
+                    if (eq_raw.players_own_character && cur_entry != 0) continue;
+                    int32 bag_sc = 0, worn_sc = 0;   // SpellWeaponUpgrade's two scores, for the [spell_weapon] line
                     // A shield tank's shield goes back on over a weapon in the off hand whatever the scores.
                     if (::Playerbot::V2::Gear::ShieldGoesOnShieldTank(uint16(eq_raw.identity.spec), dst, bi.entry, cur_entry))
                     {
@@ -14354,6 +14600,16 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                                                     eq[EQUIPMENT_SLOT_OFFHAND].entry,
                                                     eq_raw.owner_guid.IsEmpty(), eq_raw.guid.GetCounter()))
                             continue;
+                    }
+                    else if (int8 const sw = ::Playerbot::V2::Gear::SpellWeaponUpgrade(eq_raw.identity.cls, uint16(eq_raw.identity.spec), eq_raw.identity.level, dst,
+                                                                                     bi.entry, cur_entry, eq_raw.inventory.equipped[EQUIPMENT_SLOT_OFFHAND].entry, &bag_sc, &worn_sc); sw >= 0)
+                    {
+                        // An owned bot's caster weapon decision is logged: it is the only way to tell from outside which of two weapons the role score
+                        // prefers. Once per candidate per retry window (note_equip_try on keep too), owned bots only.
+                        if (!eq_raw.owner_guid.IsEmpty())
+                            TC_LOG_INFO("playerbot.v2", "[spell_weapon] {} slot {}: bag {} scores {}, worn {} (+off hand for a two-hander) scores {} -> {}", eq_raw.identity.name,
+                                        uint32(dst), bi.entry, bag_sc, cur_entry, worn_sc, sw ? "wear" : "keep");
+                        if (sw == 0) { ai.note_equip_try(bi.entry, now_ms); continue; }   // a caster's weapon: spell power and +damage / +healing count
                     }
                     else if (cur_entry != 0 &&
                         EquipFitScore(bi.stats, bi.item_level, eq_raw.stat_weights) *
@@ -19276,6 +19532,10 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         const bool pull_discipline = Services::Config().behavior_pull_discipline();
         const bool mana_ok_to_pull = !pull_discipline || s.max_power(POWER_MANA) <= 0 ||
                                      s.power_pct(POWER_MANA) >= 35;
+        // Scoon's Polestar patch: a character on a guide step that is not a kill / collect spot or a level-up step walks the route
+        // instead of grinding whatever stands near (mobs that attack it are still fought by the combat state).
+        const bool _guide_no_grind = s.raw().guide.active && !s.raw().guide.allow_native && s.raw().guide.act != GuideAct::Work
+                                     && s.raw().guide.act != GuideAct::None;
         // scoon's quest-object fix: the current objective is a quest object on the ground (a GAMEOBJECT objective, or an ITEM looted
         // from an object such as Felix's Box for 3361) and one is in the snapshot: no proactive pull. Without this the engage rule
         // here, which runs before idle:quest_use_go / quest_collect_use / quest_loot_go further down, pulled the mobs standing
@@ -19303,7 +19563,7 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
             }
         }
         if (agg != Aggression::Passive && !ai.owner_passive() && hp_above_engage_gate && mana_ok_to_pull && !_has_quest_engage_target &&
-            !_far_travel_objective && !_quest_go_target)
+            !_far_travel_objective && !_guide_no_grind && !_quest_go_target)
         {
             // Engage range / level band scale with Aggression. Aggressive bots
             // pull from further out and tolerate higher-level mobs (more risk,
@@ -19361,9 +19621,15 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
             const bool recent_active = !recent.IsEmpty() &&
                                        (now_ms - ai.last_engage_at_ms() < ai.last_engage_shield_ms());
             bool const party_follower = V2::Parties::Following(s);
+            // Scoon 2026-12-01: a questing self bot (`.playerbot self go`) fights only its quest targets and what attacks it, never
+            // random mobs on the way (it was grinding boars and troggs beside its wolf quest). Grinding comes back on a guide's grind
+            // step, or while its quest log is empty (nothing to do yet but level).
+            bool const self_quest_only = s.raw().self_bot && (s.raw().self_roam || s.raw().guide.active)
+                                         && s.raw().guide.act != GuideAct::Grind && !s.raw().quest_log.quests.empty();
 
             for (auto const& u : s.raw().combat.nearby_enemies)
             {
+                if (self_quest_only && (!u.guid.IsCreature() || !::Playerbot::Guide::IsQuestTargetMob(s.raw(), u.entry))) continue;
                 // Creatures only — nearby_enemies includes opposing-faction
                 // Players on PvP-flagged servers, and bots shouldn't open
                 // unprovoked PvP on real players. Players, pets, and vehicles
@@ -19375,6 +19641,7 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
                 // wedges the bot InCombat forever with zero yield (verified
                 // live: L22 + L34 bots stuck on Razor Hill dummies for hours).
                 if (u.no_xp_kill || u.is_pacified || u.untargetable) continue;   // dummies/props/stalkers: immortal, can't fight back, or untargetable
+                if (u.damage_immune) continue;   // a warded mob takes no damage of any school (start_attack refuses it too)
                 if (u.level > maxLevel) continue;   // no lower bound: level scaling gives XP on lower-base mobs
                 if (u.hp_pct() < kMinHpPctToTag) continue;
                 if (u.victim != ObjectGuid::Empty) continue;
@@ -20038,7 +20305,10 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         // all-bot group) must NOT be pulled to a hub by this rule — it would
         // scatter the group. Solo autonomous bots (ungrouped) still relocate.
         if (!_prof_mode && !has_same_map_turnin && !s.objective_is_relocation() &&
-            !s.in_group() && (Services::Config().world_questing() || !s.is_free_world_bot()) &&
+            // Scoon's Polestar patch: a self bot leading its own group of bots (questing on) goes hub to hub, the group follows it.
+            (!s.in_group() || s.raw().self_leads_group) && (Services::Config().world_questing() || !s.is_free_world_bot() || s.raw().self_bot) &&
+            // Scoon 2026-12-01: not while a self bot's Polestar guide steers (it walks the bot to the guide's giver itself).
+            !(s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native && s.raw().guide.act != GuideAct::Grind) &&
             (s.raw().quest_log.quests.empty() || nothing_local))
         {
             // Pick the nearest hub the bot hasn't already tried unproductively
@@ -21375,7 +21645,7 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
                 // to a previously-visited map, hearth is a free cross-
                 // continent path. 30 min server CD prevents spamming.
                 // Skipped in BG / instance (server rejects there).
-                if (!s.in_battleground() &&
+                if (!s.in_battleground() && !s.raw().plays_as_human &&
                     s.can_hearth() &&
                     s.homebind_map_id() != 0 &&
                     s.homebind_map_id() == poi.map_id)
@@ -21563,7 +21833,7 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
                         // can_hearth() (no item / mid-CD would just spam
                         // rejections); falls through to the near-teleport hop
                         // below when unavailable.
-                        if (s.can_hearth())
+                        if (s.can_hearth() && !s.raw().plays_as_human)
                         {
                             emit.hearth();
                             tw.last_recovery_ms = now_ms;
@@ -21714,8 +21984,9 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         // Server enforces zone/indoor/flight restrictions at cast time;
         // failures are absorbed by the optimistic emit-cooldown so the
         // rule doesn't spam re-emits when the server says "not here."
-        if (!s.in_combat() && !s.is_casting() && !s.raw().movement.is_mounted &&
-            s.best_mount_spell() != 0)
+        uint32 const travel_form = s.best_mount_spell() == 0 && !::Playerbot::V2::TravelForm::Active(s) ? ::Playerbot::V2::TravelForm::Known(s) : 0;
+        if (!s.in_combat() && !s.is_casting() && !s.raw().movement.is_mounted && !s.is_swimming() &&
+            (s.best_mount_spell() != 0 || travel_form != 0))
         {
             float far_target_x = 0.f, far_target_y = 0.f;
             bool  has_far_target = false;
@@ -21783,7 +22054,13 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
                 if (!ai.action_recently_tried(BotAI::ActionKind::BgPort,
                                                mt_key, mt_now_ms))
                 {
-                    emit.emit(MountIntent{s.best_mount_spell()});   // stops the bot first: a mount cast is refused while moving
+                    if (s.best_mount_spell() != 0)
+                        emit.emit(MountIntent{s.best_mount_spell()});   // stops the bot first: a mount cast is refused while moving
+                    else
+                    {
+                        emit.stop_movement();   // no mount yet: Ghost Wolf / Travel Form, the ride of a shaman or druid before 40
+                        emit.cast(travel_form);
+                    }
                     ai.note_action_retry(BotAI::ActionKind::BgPort,
                                          mt_key, mt_now_ms);
                     ai.set_last_rule_fired("idle:mount_for_travel");
@@ -22938,20 +23215,65 @@ void DispatchIdle(BotAI& ai,
     // invited and nothing happened (cyborgx5, GitHub #12, 2026-11-17). The walk goes on once the invite is answered.
     bool const invite_waiting = s.has_group_invite() || s.has_guild_invite() || s.has_lfg_proposal();
 
+    // Playerbot.World.MountLongWalks: a world bot that mounted for a walk and then stopped short of it (the rule that walked it yielded)
+    // gets down after 8 s standing, as it does on arriving; a mounted bot is outside the idle watch and would stand mounted for good.
+    if (Services::Config().world_mount_long_walks() && s.is_free_world_bot() && !s.is_moving() && !s.in_combat()
+        && s.published_at_ms() - ai.last_moving_ms() > 8000u && ai.last_moving_ms() != 0)
+    {
+        if (s.is_mounted())
+        {
+            emit.dismount();
+            ai.set_last_moving_ms(s.published_at_ms());
+        }
+        else if (uint32 const form = ::Playerbot::V2::TravelForm::Active(s))
+        {
+            emit.cancel_aura(form);
+            ai.set_last_moving_ms(s.published_at_ms());
+        }
+    }
+
     // ---- Spawner walk order: a world bot arrives on foot from the edge of town, or leaves toward an inn before it logs out ----
     {
         auto& wo = ai.walk_order();
         if (wo.active.load(std::memory_order_acquire) && !invite_waiting)
         {
+            float wbx, wby, wbz;
+            s.position(wbx, wby, wbz);
+            float const wdx = wo.x.load() - wbx, wdy = wo.y.load() - wby;
+            // Live players ride in and out of town (Playerbot.World.RideLikeLive): mount first when the walk is a long one. Tried once
+            // per zone through the same lockout as the travel mount, so a no-mount place just walks.
+            uint64 const ride_key = (uint64(0xFBu) << 48) | (uint64(s.raw().position.map_id) << 32) | uint64(s.raw().area.zone_id);
             if (!s.is_alive() || s.in_combat() || s.in_group() || s.is_in_instance() || s.in_battleground() || s.on_transport())
                 wo.Clear();
+            else if (wo.ride.load() && !s.is_mounted() && !::Playerbot::V2::TravelForm::Active(s) && !s.is_swimming() && !s.is_casting()
+                     && (s.best_mount_spell() != 0 || ::Playerbot::V2::TravelForm::Known(s) != 0)
+                     && wdx * wdx + wdy * wdy > 40.0f * 40.0f
+                     && !ai.action_recently_tried(BotAI::ActionKind::BgPort, ride_key, s.published_at_ms()))
+            {
+                if (s.best_mount_spell() != 0)
+                    emit.emit(MountIntent{s.best_mount_spell()});
+                else
+                {
+                    emit.stop_movement();   // a shapeshift cast is refused while moving, like a mount
+                    emit.cast(::Playerbot::V2::TravelForm::Known(s));
+                }
+                ai.note_action_retry(BotAI::ActionKind::BgPort, ride_key, s.published_at_ms());
+                ai.set_last_rule_fired("idle:ride_walk_mount");
+                return;
+            }
             else if (States::ChunkedWalkToward(s, ai, emit, wo.x.load(), wo.y.load(), wo.z.load(), "walk_order", s.published_at_ms()))
             {
                 ai.set_last_rule_fired(wo.kind.load() == ::Playerbot::V2::WalkOrder::Arrive ? "idle:arrive_walk" : "idle:leave_walk");
                 return;
             }
             else if (wo.kind.load() == ::Playerbot::V2::WalkOrder::Arrive)
+            {
+                if (wo.ride.load() && s.is_mounted())
+                    emit.dismount();   // a resident gets down where it arrived (a mounted bot is outside the idle watch)
+                else if (uint32 const form = wo.ride.load() ? ::Playerbot::V2::TravelForm::Active(s) : 0)
+                    emit.cancel_aura(form);
                 wo.Clear();   // arrived (or gave up): carry on as a resident. A leaving bot waits where it is for the spawner to log it out
+            }
         }
     }
 

@@ -944,8 +944,13 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     if (player->IsInGrid())
         player->RemoveFromGrid();
-    else
-        ASSERT(remove); //maybe deleted in logoutplayer when player is not in a map
+    else if (!remove)
+    {
+        // The player is already out of the grid (for example a bot or a dead player caught by BattlegroundMap::RemoveAllPlayers when the
+        // battleground closes). This used to be ASSERT(remove) and took the whole server down; the player is out of the world and the grid
+        // either way, so log it and let the caller go on with the teleport.
+        TC_LOG_ERROR("maps", "Map::RemovePlayerFromMap: {} is not in a grid of map {} (instance {}), removed without remove flag", player->GetGUID().ToString(), GetId(), GetInstanceId());
+    }
 
     if (remove)
         DeleteFromWorld(player);

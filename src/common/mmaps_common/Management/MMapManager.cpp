@@ -227,6 +227,48 @@ namespace MMAP
         return MMapData::GetInstanceIdForMeshLookup(mapId, 1) != 0;
     }
 
+    std::vector<NavClosedArea> const* MMapManager::GetClosedAreas(uint32 terrainMapId) const
+    {
+        auto itr = closedAreas.find(terrainMapId);
+        return itr != closedAreas.end() && !itr->second.empty() ? &itr->second : nullptr;
+    }
+
+    std::size_t MMapManager::CloseAreasInTile(dtNavMesh& navMesh, dtTileRef tileRef, uint32 terrainMapId) const
+    {
+        std::vector<NavClosedArea> const* areas = GetClosedAreas(terrainMapId);
+        if (!areas)
+            return 0;
+        dtMeshTile const* tile = navMesh.getTileByRef(tileRef);
+        if (!tile || !tile->header)
+            return 0;
+        dtPolyRef const base = navMesh.getPolyRefBase(tile);
+        std::size_t closed = 0;
+        for (int32 i = 0; i < tile->header->polyCount; ++i)
+        {
+            dtPoly const& poly = tile->polys[i];
+            // Ground polygons only: an off-mesh connection someone placed on purpose stays as it is.
+            if (poly.getType() != DT_POLYTYPE_GROUND || poly.flags == 0 || poly.vertCount == 0)
+                continue;
+            for (NavClosedArea const& a : *areas)
+            {
+                bool inside = true;
+                for (uint8 v = 0; v < poly.vertCount && inside; ++v)
+                {
+                    // Recast is y-up: WoW (x, y, z) is (v[2], v[0], v[1]).
+                    float const* p = &tile->verts[poly.verts[v] * 3];
+                    inside = p[2] >= a.MinX && p[2] <= a.MaxX && p[0] >= a.MinY && p[0] <= a.MaxY && p[1] >= a.MinZ && p[1] <= a.MaxZ;
+                }
+                if (inside)
+                {
+                    navMesh.setPolyFlags(base | dtPolyRef(i), 0);
+                    ++closed;
+                    break;
+                }
+            }
+        }
+        return closed;
+    }
+
     LoadResult MMapManager::loadMapData(std::string_view basePath, uint32 mapId, uint32 instanceId)
     {
         // we already have this map loaded?
@@ -416,6 +458,9 @@ namespace MMAP
         {
             meshData.loadedTileRefs[packedGridPos] = tileRef;
             ++loadedTiles;
+            if (std::size_t const closed = CloseAreasInTile(meshData.navMesh, tileRef, mapId))
+                TC_LOG_DEBUG("maps", "MMAP:loadMap: {:04}_{:02}_{:02}.mmtile (instance {}): closed {} polygon(s) in mmap_closed_area", mapId, x, y,
+                    instanceId, closed);
             TC_LOG_DEBUG("maps", "MMAP:loadMap: Loaded mmtile {:04}[{:02}, {:02}] into {:04}[{:02}, {:02}]", mapId, x, y, mapId, header->x, header->y);
             return LoadResult::Success;
         }

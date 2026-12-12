@@ -362,6 +362,10 @@ bool LoginQueryHolder::Initialize()
     stmt->setUInt64(0, lowGuid);
     res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_DAY_CYCLE, stmt);
 
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER_CLASSIC_LEGACY_RESET);
+    stmt->setUInt64(0, lowGuid);
+    res &= SetPreparedQuery(PLAYER_LOGIN_QUERY_LOAD_CLASSIC_LEGACY_RESET, stmt);
+
     stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_ACCOUNT_CHARACTER_ACHIEVEMENTS);
     stmt->setUInt32(0, GetAccountId());
     stmt->setUInt32(1, GetAccountId());
@@ -2334,25 +2338,36 @@ void WorldSession::HandleSetPlayerDeclinedNames(WorldPackets::Character::SetPlay
     SendSetPlayerDeclinedNamesResult(DECLINED_NAMES_RESULT_SUCCESS, packet.Player);
 }
 
+// The barber shop sends one CMSG_ALTER_APPEARANCE per model it changed: one for the character model (CustomizedChrModelID 0) and one per
+// druid form model (Classic 1.60: ChrModel 189 bear, 190 cat, ...), each holding only that model's options. Each packet replaces the
+// options of its own model and keeps every other saved choice. Replacing the whole list wiped the saved form colours, and the first
+// packet stood the player up, so the form packet that followed it was refused as "not on chair" and never saved (TrinityCore#29429,
+// fix adapted from TrinityCore#29696; Karrz1/ForeverCore#540).
+static constexpr uint32 BARBER_FOLLOW_UP_PACKET_MS = 2000;
+
 void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance& packet)
 {
     Trinity::IteratorPair<UF::ChrCustomizationChoice const*> customizations = MakeChrCustomizationChoiceRange(packet.Customizations);
     if (packet.CustomizedChrModelID)
     {
-        ConditionalChrModelEntry const* conditionalChrModel = DB2Manager::GetConditionalChrModel(packet.CustomizedChrModelID);
-        if (!conditionalChrModel)
-            return;
+        // A model without a ConditionalChrModel row (the Classic druid form models) is checked by ValidateAppearance alone: each of its
+        // options must be a form option of the player's race there.
+        if (ConditionalChrModelEntry const* conditionalChrModel = DB2Manager::GetConditionalChrModel(packet.CustomizedChrModelID))
+        {
+            if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry(conditionalChrModel->ChrCustomizationReqID))
+                if (!MeetsChrCustomizationReq(req, Races(packet.CustomizedRace), Classes(_player->GetClass()), false, customizations))
+                    return;
 
-        if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry(conditionalChrModel->ChrCustomizationReqID))
-            if (!MeetsChrCustomizationReq(req, Races(packet.CustomizedRace), Classes(_player->GetClass()), false, customizations))
+            if (!ConditionMgr::IsPlayerMeetingCondition(_player, conditionalChrModel->PlayerConditionID))
                 return;
-
-        if (!ConditionMgr::IsPlayerMeetingCondition(_player, conditionalChrModel->PlayerConditionID))
-            return;
+        }
     }
 
+    // a form model packet never changes the character's sex
+    Gender const newSex = packet.CustomizedChrModelID ? _player->GetNativeGender() : Gender(packet.NewSex);
+
     NormalizeDependentChoices(Races(_player->GetRace()), Classes(_player->GetClass()), packet.Customizations);
-    if (!ValidateAppearance(Races(_player->GetRace()), Classes(_player->GetClass()), Gender(packet.NewSex), customizations))
+    if (!ValidateAppearance(Races(_player->GetRace()), Classes(_player->GetClass()), newSex, customizations))
         return;
 
     GameObject* go = _player->FindNearestGameObjectOfType(GAMEOBJECT_TYPE_BARBER_CHAIR, 5.0f);
@@ -2362,7 +2377,9 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
         return;
     }
 
-    if (_player->GetStandState() != UnitStandStateType(UNIT_STAND_STATE_SIT_LOW_CHAIR + go->GetGOInfo()->barberChair.chairheight))
+    // the packets of one apply arrive together: the ones after the first find the player already stood up from the chair
+    bool const followUpPacket = _barberApplyMs && GameTime::GetGameTimeMS() - _barberApplyMs < BARBER_FOLLOW_UP_PACKET_MS;
+    if (!followUpPacket && _player->GetStandState() != UnitStandStateType(UNIT_STAND_STATE_SIT_LOW_CHAIR + go->GetGOInfo()->barberChair.chairheight))
     {
         SendPacket(WorldPackets::Character::BarberShopResult(WorldPackets::Character::BarberShopResult::ResultEnum::NotOnChair).Write());
         return;
@@ -2379,25 +2396,62 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
         return;
     }
 
-    SendPacket(WorldPackets::Character::BarberShopResult(WorldPackets::Character::BarberShopResult::ResultEnum::Success).Write());
+    if (!followUpPacket)
+        SendPacket(WorldPackets::Character::BarberShopResult(WorldPackets::Character::BarberShopResult::ResultEnum::Success).Write());
+
+    _barberApplyMs = GameTime::GetGameTimeMS();
 
     _player->ModifyMoney(-cost);                     // it isn't free
     _player->UpdateCriteria(CriteriaType::MoneySpentAtBarberShop, cost);
 
-    if (_player->GetNativeGender() != packet.NewSex)
+    Races const race = Races(_player->GetRace());
+    Gender const oldSex = _player->GetNativeGender();
+    auto isRaceModelOption = [race](Gender sex, uint32 optionId)
     {
-        _player->SetNativeGender(Gender(packet.NewSex));
+        std::vector<ChrCustomizationOptionEntry const*> const* options = sDB2Manager.GetCustomiztionOptions(race, sex);
+        return options && std::ranges::find(*options, optionId, &ChrCustomizationOptionEntry::ID) != options->end();
+    };
+
+    // the packet's model owns these options: drop the saved ones, keep the choices of every other model
+    auto replacedByPacket = [&](uint32 optionId)
+    {
+        if (std::ranges::find(packet.Customizations, optionId, &UF::ChrCustomizationChoice::ChrCustomizationOptionID) != packet.Customizations.end())
+            return true;
+
+        if (packet.CustomizedChrModelID)
+        {
+            ChrCustomizationOptionEntry const* option = sChrCustomizationOptionStore.LookupEntry(optionId);
+            return option && option->ChrModelID == packet.CustomizedChrModelID;
+        }
+
+        return isRaceModelOption(oldSex, optionId) || isRaceModelOption(newSex, optionId);
+    };
+
+    std::vector<UF::ChrCustomizationChoice> newCustomizations;
+    for (UF::ChrCustomizationChoice const& current : _player->m_playerData->Customizations)
+        if (!replacedByPacket(current.ChrCustomizationOptionID))
+            newCustomizations.push_back(current);
+
+    newCustomizations.insert(newCustomizations.end(), packet.Customizations.begin(), packet.Customizations.end());
+    std::ranges::sort(newCustomizations, std::ranges::less(), &UF::ChrCustomizationChoice::ChrCustomizationOptionID);
+
+    if (oldSex != newSex)
+    {
+        _player->SetNativeGender(newSex);
         _player->InitDisplayIds();
         _player->RestoreDisplayId(false);
     }
 
-    _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(packet.Customizations.begin(), packet.Customizations.end()));
+    _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(newCustomizations.begin(), newCustomizations.end()));
 
-    _player->UpdateCriteria(CriteriaType::GotHaircut, 1);
+    if (!followUpPacket)
+    {
+        _player->UpdateCriteria(CriteriaType::GotHaircut, 1);
+        _player->SetStandState(UNIT_STAND_STATE_STAND);
+    }
 
-    _player->SetStandState(UNIT_STAND_STATE_STAND);
-
-    sCharacterCache->UpdateCharacterGender(_player->GetGUID(), packet.NewSex);
+    if (oldSex != newSex)
+        sCharacterCache->UpdateCharacterGender(_player->GetGUID(), newSex);
 }
 
 void WorldSession::HandleCharCustomizeOpcode(WorldPackets::Character::CharCustomize& packet)

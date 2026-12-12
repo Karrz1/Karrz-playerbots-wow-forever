@@ -46,14 +46,14 @@ public:
             // Lady Illucia Barov
             18671,  // Curse of Agony
             12542,  // Fear
-            17234,  // Shadow Shock
+            17289,  // Shadow Shock
             12528,  // Silence
-            // Lord Alexei Barov
+            // Instructor Malicia
             17831,  // Call of Graves
-            11672,  // Corruption
-            10917,  // Flash Heal
-            10929,  // Renew
-            9889,   // Healing Touch
+            18376,  // Corruption
+            17843,  // Flash Heal
+            8362,   // Renew
+            15586,  // Heal
             // Ras Frostwhisper
             17228,  // Shadow Bolt
             12889,  // Curse of Tongues

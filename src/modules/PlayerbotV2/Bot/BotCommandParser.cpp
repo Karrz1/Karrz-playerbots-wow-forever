@@ -28,6 +28,7 @@
 #include "Raid/RaidEncounters.h"
 #include "OwnerPicks.h"
 #include "../Fleet/PlayerCraftOrders.h"
+#include "../Fleet/GuildOrders.h"
 #include "../Api/BotTradeShop.h"   // CountBagRot for "sell junk"
 #include "BotAddressResolver.h"
 #include "Placement.h"
@@ -126,7 +127,7 @@ void ApplyClassicRoleSpec(Player const* p, ::Playerbot::Role role)
 
 // An owner's `/setrole` on a companion is its declared role: stored with it (Role::Unknown clears) so a relog or
 // `.bot call` pins the same role again instead of re-inferring one from its talents.
-// The owner's standing orders on a companion ("loot all", "gather on") are stored with it, so a relog, `.bot call` or restart keeps them
+// The owner's standing orders on a companion ("loot all", "gather on", the stance) are stored with it, so a relog, `.bot call` or restart keeps them
 // (Alex Black Cat, RU general 11-21: an alt's gather and loot all were gone after every relog). Bots nobody owns are not written.
 void PersistOwnerOrders(Player const* p, ::Playerbot::BotAI const* ai)
 {
@@ -136,7 +137,8 @@ void PersistOwnerOrders(Player const* p, ::Playerbot::BotAI const* ai)
     if (::Playerbot::Services::Owners().GetOwner(id).account_id == 0)
         return;
     using OR = ::Playerbot::OwnerRegistry;
-    uint8 const orders = (ai->loot_all() ? OR::kOwnerOrderLootAll : 0) | (ai->gather_ordered() ? OR::kOwnerOrderGather : 0);
+    uint8 const orders = (ai->loot_all() ? OR::kOwnerOrderLootAll : 0) | (ai->gather_ordered() ? OR::kOwnerOrderGather : 0) |
+        uint8((uint8(ai->ordered_stance()) << OR::kOwnerOrderStanceShift) & OR::kOwnerOrderStance);
     ::Playerbot::Services::Owners().SaveOwnerOrders(id, orders);
 }
 
@@ -1877,6 +1879,7 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
             if (ai->set_owner_stance(st))
                 TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: stance {} (the add-on's re-send)", me, sender->GetName(),
                             n.substr(7));
+            PersistOwnerOrders(bot, ai);   // kept over a relog like the spoken stance words
             if (st == BotAI::OwnerStance::NoFight)
             {
                 Push(bot, StopAttackIntent{});
@@ -1892,6 +1895,7 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
         {
             if (ai->set_owner_stance(BotAI::OwnerStance::NoFight))
                 TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: passive (attacks nothing, heals and buffs only)", me, sender->GetName());
+            PersistOwnerOrders(bot, ai);
             ai->close_owner_order_window();
             if (ai->owner_command() == BotAI::OwnerCommand::Engage)
                 ai->exit_manual();
@@ -1910,6 +1914,7 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
         {
             if (ai->set_owner_stance(BotAI::OwnerStance::Passive))
                 TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: defensive (starts no fights until attack / pull)", me, sender->GetName());
+            PersistOwnerOrders(bot, ai);
             // Defensive after an Attack / Pull ends that order's 15 s window and its Engage at once; a Stay / Hold is kept.
             ai->close_owner_order_window();
             if (ai->owner_command() == BotAI::OwnerCommand::Engage)
@@ -1926,6 +1931,7 @@ bool OwnerWordOrder(Player* sender, Player* bot, std::string const& n)
             if (ai->set_owner_stance(BotAI::OwnerStance::Aggressive))
                 TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: aggressive (attacks hostiles within {:.0f} yd of the owner)", me,
                             sender->GetName(), Services::Config().behavior_aggressive_radius_yd());
+            PersistOwnerOrders(bot, ai);
             // A Stay / Hold stays: aggressive changes the stance only (it used to cancel the Stay silently).
             if (!ai->holding_position(GameTime::GetGameTimeMS()))
             {
@@ -3164,6 +3170,16 @@ bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string c
     std::string const& msg = everyday ? *everyday : raw_msg;
     bool const direct = t_direct_whisper;
     t_whisper_replies = 0;
+    // "order <item> x20" whispered by a real player: a guild order (Fleet/GuildOrders). Any guild member may give one to a world bot of
+    // the guild, so it comes before the owner check; the world thread decides whether the bot takes it and answers.
+    if (direct && sender->GetSession() && !Services::Registry().has(sender->GetGUID().GetCounter())
+        && ::Playerbot::V2::GuildOrders::IsOrderText(msg))
+    {
+        ::Playerbot::V2::GuildOrders::Submit(sender->GetGUID(), bot->GetGUID(), msg);
+        TC_LOG_INFO("playerbot.v2", "[owner_order] {} from {} via {}: \"{}\" -> guild order queued", bot->GetName(), sender->GetName(),
+                    via ? via : "?", msg);
+        return true;
+    }
     // [owner_order]: one line per order a bot receives (source, raw text, the order state it
     // left), so an ignored order is visible in the log. Unrecognised / refused text is throttled
     // per bot (whispered chatter reaches here too). Chat handlers can run on map-update threads.
@@ -3250,7 +3266,7 @@ static bool OrderEquip(Player* sender, Player* bot, std::string const& n)
     if (n.rfind("equip", 0) == 0)
         arg = n.substr(5);
     std::vector<::Playerbot::V2::Gear::EquipOrderPick> picks;
-    std::string const reply = ::Playerbot::V2::Gear::PlanEquipOrder(*snap, bot->GetName(), arg, picks);
+    std::string const reply = ::Playerbot::V2::Gear::PlanEquipOrder(*snap, bot->GetName(), arg, picks, bot->CanDualWield());
     // A named piece ("equip <item>") is the player's choice: the auto-equip rules keep it on (BotAI::keep_worn), else they put the
     // old piece back on a few minutes later when their score likes it more. "equip upgrades" follows the score, so nothing to keep.
     std::string a = arg;
@@ -5965,6 +5981,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
             // the orders (Discord 2026-11-09). The owner's own Attack ends Passive: the bot goes to defensive and says so.
             if (attack_ai->owner_no_fight() && attack_ai->set_owner_stance(BotAI::OwnerStance::Passive))
             {
+                PersistOwnerOrders(bot, attack_ai);
                 TC_LOG_INFO("playerbot.v2", "[owner_order] {} <- {}: attack ends passive (now defensive)", bot->GetName(), sender->GetName());
                 Push(bot, WhisperIntent{sender->GetName(),
                     "I was on Passive (I attack nothing), so your Attack sets me to Defensive. The stance button on the bot panel sets it too."});

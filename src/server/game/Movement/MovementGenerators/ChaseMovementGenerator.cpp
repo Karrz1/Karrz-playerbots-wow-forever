@@ -58,6 +58,27 @@ static bool PositionOkay(Unit* owner, Unit* target, Optional<float> minDistance,
     return true;
 }
 
+// Turns the chaser to its target on arrival. SetInFront only sets the server's orientation: a creature's client view turns with it because
+// its chase spline carries the facing target, but a bot's chase spline carries none (see the launch below), so its viewers kept the
+// heading of the last path segment. The server counted the bot as facing (its swings and casts went through) and never sent a turn,
+// and players saw a bear tank meleeing an Earthborer with its back to it and casters casting away from their mob (Ragefire Chasm,
+// Discord 2026-12-06, dark_dancer). A bot is turned by a facing spline, which every viewer sees.
+static void FaceChaseTarget(Unit* owner, Unit* target)
+{
+    Player const* player = owner->ToPlayer();
+    if (!player || !player->GetSession() || !player->GetSession()->IsBot())
+    {
+        owner->SetInFront(target);
+        return;
+    }
+    if (owner->HasUnitState(UNIT_STATE_CANNOT_TURN))
+        return;
+    float const off = Position::NormalizeOrientation(owner->GetOrientation() - owner->GetAbsoluteAngle(target));
+    if (off < 0.1f || off > 2.0f * float(M_PI) - 0.1f)
+        return;
+    owner->SetFacingToPoint(target->GetPosition(), /*force*/ true);
+}
+
 static void DoMovementInform(Unit* owner, Unit* target)
 {
     if (owner->GetTypeId() != TYPEID_UNIT)
@@ -145,7 +166,7 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
             if (Creature* cOwner = owner->ToCreature())
                 cOwner->SetCannotReachTarget(false);
             owner->StopMoving();
-            owner->SetInFront(target);
+            FaceChaseTarget(owner, target);
             DoMovementInform(owner, target);
             return true;
         }
@@ -159,7 +180,7 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
         if (Creature* cOwner = owner->ToCreature())
             cOwner->SetCannotReachTarget(false);
         owner->ClearUnitState(UNIT_STATE_CHASE_MOVE);
-        owner->SetInFront(target);
+        FaceChaseTarget(owner, target);
         DoMovementInform(owner, target);
     }
 
@@ -171,6 +192,20 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
     if (_throttleRepath && _lastTargetPosition && mutualChase == _mutualChase && owner->HasUnitState(UNIT_STATE_CHASE_MOVE) && !owner->movespline->Finalized()
         && _lastTargetPosition->GetExactDistSq(target->GetPosition()) < CHASE_BOT_REPATH_DIST * CHASE_BOT_REPATH_DIST)
         return true;
+
+    // A target in the air (a knockback or a knock-up: Anub'Rekhan's Impale, a Wail of Souls) lands again in a moment; a path to its point in
+    // the air fails, and the "cannot reach" that set made a raid boss regenerate a third of its health a regen tick (Creature::Update,
+    // Creature.RegenHPCannotReachTargetInRaid). naxx Anub'Rekhan 2026-12-07 21:22:43: Impale threw his tank (a bot, whose knockback is a
+    // parabolic effect spline, not the falling flag a client sets), and he went from 8% to 41% in the 3 s it was in the air. The chaser
+    // waits until the target lands; the next update paths to where it came down (_lastTargetPosition is left as it was).
+    bool const targetAirborne = target->IsFalling() || (target->GetTypeId() == TYPEID_PLAYER && !target->movespline->Finalized() &&
+                                                        target->GetMotionMaster()->GetCurrentMovementGeneratorType() == EFFECT_MOTION_TYPE);
+    if (targetAirborne && !owner->CanFly())
+    {
+        if (Creature* cOwner = owner->ToCreature())
+            cOwner->SetCannotReachTarget(false);
+        return true;
+    }
 
     // if the target moved, we have to consider whether to adjust
     if (!_lastTargetPosition || target->GetPosition() != _lastTargetPosition.value() || mutualChase != _mutualChase)
@@ -227,6 +262,14 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
             }
 
             _noPathStreak = 0;
+            {
+                Movement::PointsArray const& walk = _path->GetPath();
+                float walkLen = 0.f;
+                for (size_t i = 1; i < walk.size(); ++i)
+                    walkLen += (walk[i] - walk[i - 1]).length();
+                _lastPathLength = walkLen;
+                _lastStraightDist = owner->GetExactDist(target);
+            }
             if (shortenPath)
                 _path->ShortenPathUntilDist(PositionToVector3(target->GetPosition()), maxTarget);
 
@@ -257,7 +300,7 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
             init.SetWalk(walk);
             // A player unit (a bot driven by monster moves) is not given a facing target for the whole walk: the client shows it
             // gliding along the path without the run animation (Onyxia's Lair 2026-10-13, tank sent to the Warder). It turns to the
-            // target on arrival (SetInFront above).
+            // target on arrival (FaceChaseTarget above).
             if (!owner->IsPlayer())
                 init.SetFacing(target);
             init.Launch();

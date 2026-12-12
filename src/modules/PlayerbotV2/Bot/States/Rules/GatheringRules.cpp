@@ -11,6 +11,12 @@
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Util/ChestLock.h"
+#include "Bot/GuildOrder.h"
+#include "Bot/States/MaintainHelpers.h"   // States::ChunkedWalkToward
+#include "Fleet/GuildOrders.h"
+#include "Bot/ShareMobs.h"
+#include "Bot/BotRegistry.h"
+#include "Services.h"
 #include "Log.h"
 
 namespace Playerbot {
@@ -209,6 +215,13 @@ bool GatherFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,Bo
     return false;
 }
 
+// A world bot working a guild order (Fleet/GuildOrders) on this map.
+bool HasGuildOrder(BotSnapshotView const& s)
+{
+    float x, y, z;
+    return V2::GuildOrders::FarmSpot(s.guid().GetCounter(), s.map_id(), x, y, z);
+}
+
 // Full gather rule (priority 440): the in-interact-range gather. Wraps the
 // shared GatherGate predicate with a quest-first yield. gather_detour
 // (priority 210) deliberately does NOT use this wrapper, so its own
@@ -218,7 +231,8 @@ bool GatherFullGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const
 {
     // Quest-first (2026-06-16): yield to a reachable quest action. Not a companion: its quests are its player's to lead. Not either
     // while its gathering cast runs or the node's loot waits: walking off breaks the one and leaves the other open.
-    if (!s.is_led_by_player() && s.has_actionable_quest() && !CastingOnNode(s) && !OpenGatherLoot(s)) return false;
+    if (!s.is_led_by_player() && s.has_actionable_quest() && !CastingOnNode(s) && !OpenGatherLoot(s)
+        && !HasGuildOrder(s)) return false;
     return GatherGate(s, ai, g, now_ms);
 }
 
@@ -333,6 +347,121 @@ bool QuestStartItemFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView c
     return false;
 }
 
+
+// ---------- idle:guild_order_farm ----------
+// A world bot with a guild order (Fleet/GuildOrders: "order <item> x20" from a player of its guild) walks to the order's farm spot and
+// works it: picks every node it can in reach, the order's own nodes first, and walks between points of the spot while none is up.
+// Priority 699: above the quest walk (698), so the order is not dropped for questing; below quest turn-in/accept, the survival and
+// vendor rules. It pauses for a fight, low health or mana (the eat/drink rules run) and nearly full bags (the vendor rules run).
+bool GuildOrderGate(BotSnapshotView const& s, BotAI&, GroupSnapshotView const&, uint32)
+{
+    if (s.has_owner_character() || s.in_group() || s.is_in_instance() || s.in_battleground())
+        return false;
+    float x, y, z;
+    if (!V2::GuildOrders::FarmSpot(s.guid().GetCounter(), s.map_id(), x, y, z))
+        return false;
+    V2::GuildOrder::Pause p;
+    p.dead = !s.is_alive();
+    p.in_combat = s.in_combat() || s.recently_in_combat(3000);
+    p.hp_pct = uint32(std::max(s.hp_pct(), 0));
+    p.mana_pct = s.max_power(0) > 0 ? uint32(std::max(s.power_pct(0), 0)) : 100u;
+    p.free_slots = s.bag_free_slots();
+    if (V2::GuildOrder::Paused(p))
+        return false;
+    // Corpses to loot (a hunt order's kills): the loot rules (222) take them first, or the bot would run on to the next creature.
+    return Services::Registry().peek_loot_size(s.bot_id()) <= 0;
+}
+
+bool GuildOrderFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g, BotIntentEmitter& emit, uint32 now_ms)
+{
+    float sx, sy, sz;
+    if (!V2::GuildOrders::FarmSpot(s.guid().GetCounter(), s.map_id(), sx, sy, sz))
+        return false;
+    float bx, by, bz; s.position(bx, by, bz);
+
+    // A node in reach, a cast on one, or its loot open: the gather rule's own fire picks it.
+    if (GatherGate(s, ai, g, now_ms) && GatherFire(s, ai, g, emit, now_ms))
+    {
+        ai.set_last_rule_fired("idle:guild_order_gather");
+        return true;
+    }
+    if (CastingOnNode(s) || OpenGatherLoot(s))
+        return false;
+
+    // A hunt order (the item drops from creatures): the nearest of the order's creatures within 60 y that nobody else is fighting.
+    // The kill's loot is taken by the loot rules like any other kill.
+    {
+        std::uint64_t const me = s.guid().GetCounter();
+        NearbyUnit const* prey = nullptr;
+        float prey_d = 60.0f;
+        for (auto const& u : s.nearby_enemies())
+        {
+            if (!u.guid.IsCreature() || u.hp <= 0 || u.untargetable || u.is_pacified) continue;
+            if (u.level > s.level() + 2) continue;
+            if (u.victim != ObjectGuid::Empty && u.victim != s.guid()) continue;   // someone else's fight
+            if (V2::ShareMobs::LeaveMob(s, u) || V2::ShareMobs::LeaveElite(s, u)) continue;
+            if (!V2::GuildOrders::IsOrderMob(me, u.entry)) continue;
+            float const d = std::hypot(u.x - bx, u.y - by);
+            if (d < prey_d) { prey_d = d; prey = &u; }
+        }
+        if (prey)
+        {
+            if (s.raw().movement.is_mounted)
+                emit.dismount();
+            if (emit.start_attack(prey->guid))
+            {
+                ai.set_last_rule_fired("idle:guild_order_hunt");
+                return true;
+            }
+        }
+    }
+
+    // A node it can pick within 60 y: the nearest of the order's own, else the nearest of any (the bot gathers what it passes anyway).
+    std::uint64_t const self = s.guid().GetCounter();
+    NearbyObject const* best = nullptr;
+    bool best_ours = false;
+    float best_dsq = 60.0f * 60.0f;
+    for (auto const& obj : s.raw().world_objects.nearby_objects)
+    {
+        if (!Gatherable(s, obj)) continue;
+        if (ai.action_recently_tried(BotAI::ActionKind::Gather, obj.guid.GetCounter(), now_ms)) continue;
+        const float dx = obj.x - bx, dy = obj.y - by, dz = obj.z - bz;
+        const float dsq = dx*dx + dy*dy + dz*dz;
+        if (dsq > 60.0f * 60.0f) continue;
+        bool const ours = V2::GuildOrders::IsOrderNode(self, obj.entry);
+        if (best && best_ours && !ours) continue;
+        if (best && best_ours == ours && dsq >= best_dsq) continue;
+        best = &obj; best_ours = ours; best_dsq = dsq;
+    }
+    if (best)
+    {
+        emit.move_to(best->x, best->y, best->z, /*run*/ true);
+        ai.set_last_rule_fired("idle:guild_order_node");
+        return true;
+    }
+
+    // Out at the spot: walk there. Far legs go in chunks (a single far move_to wedges, see ChunkedWalkToward).
+    const float dx = sx - bx, dy = sy - by;
+    const float dist = std::sqrt(dx*dx + dy*dy);
+    if (dist > V2::GuildOrder::kSpotRadius)
+    {
+        if (dist > 250.0f)
+            return States::ChunkedWalkToward(s, ai, emit, sx, sy, sz, "idle:guild_order_walk", now_ms);
+        emit.move_to(sx, sy, sz, /*run*/ true);
+        ai.set_last_rule_fired("idle:guild_order_walk");
+        return true;
+    }
+
+    // At the spot with nothing up: walk to another point of it every 30 s (each bot its own points), the way a gatherer circles a patch.
+    uint32 const turn = now_ms / 30000u;
+    uint32 const h = uint32((self * 2654435761ull) ^ (uint64(turn) * 40503ull));
+    float const ang = float(h % 6283u) / 1000.0f;
+    float const r = 30.0f + float((h >> 13) % 90u);
+    emit.move_to(sx + std::cos(ang) * r, sy + std::sin(ang) * r, sz, /*run*/ false);
+    ai.set_last_rule_fired("idle:guild_order_roam");
+    return true;
+}
+
 } // anonymous namespace
 
 void RegisterGatheringRules(IdleRuleRegistry& r)
@@ -354,6 +483,15 @@ void RegisterGatheringRules(IdleRuleRegistry& r)
         rule.priority = 210;
         rule.gate     = &GatherDetourGate;
         rule.fire     = &GatherDetourFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        IdleRule rule;
+        rule.name     = "idle:guild_order_farm";
+        rule.priority = 699;   // above the quest walk (698), below quest turn-in / accept and the survival and vendor rules
+        rule.gate     = &GuildOrderGate;
+        rule.fire     = &GuildOrderFire;
+        rule.min_interval_ms = 1000;
         r.register_rule(std::move(rule));
     }
     {

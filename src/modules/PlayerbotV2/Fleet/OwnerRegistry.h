@@ -178,12 +178,14 @@ public:
     // playerbot_v2_character.owner_orders bits (migration 0060).
     static constexpr uint8 kOwnerOrderLootAll = 0x01;   // "loot all": rolls on everything, greys included
     static constexpr uint8 kOwnerOrderGather  = 0x02;   // "gather on": picks herbs and ore, skins the group's kills
+    static constexpr uint8 kOwnerOrderStance  = 0x0C;   // the stance, a BotAI::OwnerStance (0 = Auto, none picked) shifted by kOwnerOrderStanceShift
+    static constexpr uint8 kOwnerOrderStanceShift = 2;
 
     // Pull the persisted squad state for a bot. Used at bot register
     // time so the in-memory BotAI starts with the owner's saved
     // preferences instead of defaulting every relog.
     SquadState LoadSquadState(BotId bot) const;
-    // The owner's standing orders ("loot all", "gather on"), kept across relog, `.bot call` and restart (Alex Black Cat, RU general
+    // The owner's standing orders ("loot all", "gather on", the stance), kept across relog, `.bot call` and restart (Alex Black Cat, RU general
     // 11-21: an alt's gather and loot all were gone after every relog). kOwnerOrder* bits.
     void SaveOwnerOrders(BotId bot, uint8 orders) const;
 

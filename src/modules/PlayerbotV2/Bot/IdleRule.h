@@ -164,6 +164,7 @@ void RegisterAuctionRules(IdleRuleRegistry& r);
 void RegisterMailRules(IdleRuleRegistry& r);
 void RegisterCalendarRules(IdleRuleRegistry& r);
 void RegisterQuestRules(IdleRuleRegistry& r);
+void RegisterGuideRules(IdleRuleRegistry& r);          // Bot/States/Rules/GuideRules.cpp (Polestar guide follower)
 void RegisterCompanionQuestRules(IdleRuleRegistry& r);   // Bot/States/Rules/CompanionQuestRules.cpp
 void RegisterBankRules(IdleRuleRegistry& r);
 void RegisterGatheringRules(IdleRuleRegistry& r);

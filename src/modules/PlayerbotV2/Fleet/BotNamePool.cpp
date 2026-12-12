@@ -62,7 +62,10 @@ std::unordered_map<uint8, GenderBuckets>      g_curated;
 
 // Reverse lookup: name → where to return it on Release. Names from the
 // syllable-generator fallback aren't in this map; Release no-ops them.
-struct NameMeta { uint32 name_id; uint8 gender; uint8 pool; uint8 race; };
+// handed_out: Acquire gave this name to a character and nothing has released it since. Only such a name goes back into its
+// bucket on Release: a name still waiting in its bucket (a player typed an unused pool name for a ForeverBot Creator
+// companion, or a rename freed one) was pushed into the bucket a second time, and the pool could then hand it out twice.
+struct NameMeta { uint32 name_id; uint8 gender; uint8 pool; uint8 race; bool handed_out = false; };
 std::unordered_map<std::string, NameMeta> g_name_to_meta;
 
 // Surname content (never consumed — last names repeat freely).
@@ -284,7 +287,7 @@ std::string Take_locked(GenderBuckets& b, uint8 gender, uint8 pool, uint8 race_b
                 SharedDb(), NameTable(pool), e.name_id).c_str());
             if (sCharacterCache->GetCharacterCacheByName(e.name))
                 continue;
-            g_name_to_meta[e.name] = {e.name_id, e.gender, pool, race_bucket};
+            g_name_to_meta[e.name] = {e.name_id, e.gender, pool, race_bucket, true};
             return e.name;
         }
     }
@@ -450,6 +453,9 @@ void BotNamePool::Release(std::string const& name)
     auto it = g_name_to_meta.find(name);
     if (it == g_name_to_meta.end())
         return;     // not from either pool (syllable-gen fallback) — no-op
+    if (!it->second.handed_out)
+        return;     // still in its bucket (never handed out, or released already) — pushing it again would duplicate it
+    it->second.handed_out = false;
 
     NameMeta const meta = it->second;
 

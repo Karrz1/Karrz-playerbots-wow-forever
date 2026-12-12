@@ -5106,6 +5106,9 @@ bool _isPositiveEffectImpl(SpellInfo const* spellInfo, SpellEffectInfo const& ef
             {
                 case SPELL_AURA_MOD_STEALTH:
                 case SPELL_AURA_MOD_UNATTACKABLE:
+                // a mount is a buff as a whole: the Spectral Pack mount 1321233 force-casts 1323493 (script effect, flagged
+                // AURA_IS_DEBUFF), which made the mount count as harmful, so Dismount and right-click could not remove it (Discord 6 Dec)
+                case SPELL_AURA_MOUNTED:
                     return true;
                 case SPELL_AURA_SCHOOL_HEAL_ABSORB:
                 case SPELL_AURA_EMPATHY:

@@ -860,6 +860,11 @@ void CharacterDatabaseConnection::DoPrepareStatements()
         "UNION ALL SELECT achievement, guid, date FROM account_former_character_achievement WHERE account = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_INS_ACCOUNT_FORMER_CHARACTER_ACHIEVEMENTS, "INSERT IGNORE INTO account_former_character_achievement (account, achievement, guid, date) "
         "SELECT ?, achievement, guid, date FROM character_achievement WHERE guid = ?", CONNECTION_ASYNC);
+
+    // Classic 1.60 Legacy trees reset at class trainers: price of the character's last reset and when (Player::ResetClassicLegacyTrees)
+    PrepareStatement(CHAR_SEL_CHARACTER_CLASSIC_LEGACY_RESET, "SELECT cost, time FROM character_classic_legacy_reset WHERE guid = ?", CONNECTION_ASYNC);
+    PrepareStatement(CHAR_REP_CHARACTER_CLASSIC_LEGACY_RESET, "REPLACE INTO character_classic_legacy_reset (guid, cost, time) VALUES (?, ?, ?)", CONNECTION_ASYNC);
+    PrepareStatement(CHAR_DEL_CHARACTER_CLASSIC_LEGACY_RESET, "DELETE FROM character_classic_legacy_reset WHERE guid = ?", CONNECTION_ASYNC);
 }
 
 CharacterDatabaseConnection::CharacterDatabaseConnection(MySQLConnectionInfo& connInfo, ConnectionFlags connectionFlags) : MySQLConnection(connInfo, connectionFlags)

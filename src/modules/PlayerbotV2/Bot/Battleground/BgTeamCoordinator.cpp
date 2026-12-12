@@ -286,7 +286,25 @@ void BgTeamCoordinator::PlanCtf(TeamPlanContext& ctx)
     // Each live carrier gets an escort detail; the pickup runner gets one
     // too on pure-CTF maps (the run back is where flags die). First escort
     // slot prefers a healer.
-    const int escorts_per_carrier = node_play ? 1 : (kotmogu ? 1 : 3);
+    // Standoff (both flags out, pure CTF): our carrier cannot score until our own flag is home, so a carrier waiting in its hiding
+    // spot keeps one escort and everyone else hunts the enemy carrier (below). Three escorts each left both teams with four bodies
+    // guarding a carrier that could not score and four hunting, so a flag stayed locked 7-9 minutes (bgclose548, 2026-12-09:
+    // escorts logged at their post for the whole standoff, three bot-only matches, two caps in 25 minutes in the best one).
+    bool const standoff = !node_play && !kotmogu && (have_carriers + ctx.external_carriers) > 0 && !ctx.enemy_carrier.IsEmpty();
+    {
+        uint64 const so_key = (uint64(ctx.instance_id) << 2) | ctx.team;
+        auto so = standoff_since_.find(so_key);
+        if (standoff && so == standoff_since_.end())
+            standoff_since_.emplace(so_key, ctx.in_progress_ms);
+        else if (!standoff && so != standoff_since_.end())
+        {
+            TC_LOG_INFO("playerbot.v2", "[bgcoord] bg_type={} instance={} team={} standoff over after {} s (both flags were out) score_delta={}",
+                ctx.type_id, ctx.instance_id, uint32(ctx.team),
+                ctx.in_progress_ms >= so->second ? (ctx.in_progress_ms - so->second) / 1000u : 0u, ctx.score_delta);
+            standoff_since_.erase(so);
+        }
+    }
+    const int escorts_per_carrier = node_play ? 1 : (kotmogu ? 1 : (standoff ? 1 : 3));
     auto escort_to = [&](float ex, float ey, float ez, ObjectGuid focus,
                          int count, uint8 squad)
     {
@@ -1639,6 +1657,8 @@ void BgTeamCoordinator::Update(uint32 now_ms)
         it = buckets.count(it->first) ? std::next(it) : plan_sig_.erase(it);
     for (auto it = endgame_commit_.begin(); it != endgame_commit_.end();)
         it = buckets.count(it->first) ? std::next(it) : endgame_commit_.erase(it);
+    for (auto it = standoff_since_.begin(); it != standoff_since_.end();)
+        it = buckets.count(it->first) ? std::next(it) : standoff_since_.erase(it);
     for (auto it = mid_state_.begin(); it != mid_state_.end();)
         it = buckets.count(it->first) ? std::next(it) : mid_state_.erase(it);
     for (auto it = captain_wipes_.begin(); it != captain_wipes_.end();)

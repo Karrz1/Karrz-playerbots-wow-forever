@@ -63,6 +63,7 @@ Status: compile-checked on Linux (GCC 13, Ninja, Release, static scripts): `-DBU
 5. Add `Logger.playerbot.v2=3` to see the module's log lines (written to `Playerbot.log`).
 6. Install the addon: copy `src/modules/PlayerbotV2/Addon/ForeverBots` into `Interface/AddOns/`, and
    make your account a GM account for the `.bot` commands.
+   Copy the ForeverBots and ForeverBotsLang folders into Interface/AddOns. ForeverBots needs ForeverBotsLang next to it to load its texts.
 
 The server prints "WoW Forever Bots ..." at start-up, `.bot about` shows the same line, and the in-game addon (folder `ForeverBots`, slash command `/fb`) is titled "WoW Forever Bots".
 

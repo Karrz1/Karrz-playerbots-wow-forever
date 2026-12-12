@@ -315,7 +315,13 @@ void DoBackOffDeadZone(ApPredicateContext const& ctx, BotIntentEmitter& e)
     }
     float const stand = s.spell_min_range(ARCANE_SHOT, *v) + 4.0f;
     TC_LOG_INFO("playerbot.v2", "[hunter_backoff] {} steps back from {} ({:.1f} y, shooting spot {:.1f} y)", s.name(), v->entry, DistToVictim(ctx), stand);
-    e.move_to(v->x + dx / len * stand, v->y + dy / len * stand, me.z, /*run*/ true);
+    // A step back, not a trip: the walk there may be at most twice the straight line and a few yards (corners, a pillar). Shadowfang Keep
+    // (bug 652, sfk652 r8 led runs 3 and 5): from the corridor's edge the spot 15 y from the worg lay in Deathstalker Adamant's cell
+    // behind the wall; the hunter went in, Adamant attacked, the tank chased him round through the uncleared hall and died. A spot only
+    // the long way round is refused (API::move_to max_walk) and the hunter fights where it stands until the next try.
+    float const sx = v->x + dx / len * stand, sy = v->y + dy / len * stand;
+    float const step = std::hypot(sx - me.x, sy - me.y);
+    e.move_to(sx, sy, me.z, /*run*/ true, /*direct*/ false, /*drop*/ false, /*follow_drop*/ false, /*max_walk*/ 2.0f * step + 8.0f);
 }
 
 // ======================= Cooldowns =======================

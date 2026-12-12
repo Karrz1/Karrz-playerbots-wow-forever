@@ -22,6 +22,10 @@ public:
     // A hit a grouped player took inside an instance, for the member's damage_taken_per_s. From Module::OnDamageTaken, on the map's
     // thread; takes its own lock, and returns before it for everything else (open world, ungrouped, creatures).
     static void NoteDamageTaken(Unit* victim, int32 amount);
+
+    // `u` sits with a drink: a food-and-drink or drink aura (the test of the bot's own Classic::IsDrinking). GroupMemberSummary::is_drinking
+    // and the scenario samples read it. World thread.
+    static bool IsSittingWithDrink(Unit const* u);
 };
 
 } // namespace Playerbot

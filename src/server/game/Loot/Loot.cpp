@@ -1054,6 +1054,31 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     return true;
 }
 
+// FillLoot gives the looters their access while it fills the items, so a corpse with only money (creature_template_difficulty
+// LootID 0 or a loot id without rows, GoldMin/GoldMax set) had no allowed looter and could not be opened by anyone. Same
+// access rules as FillLoot: the group members in reward range, or only the owner for personal loot.
+void Loot::FillLooterAccessWithoutItems(Player* lootOwner, bool personal)
+{
+    if (!lootOwner)
+        return;
+
+    Group const* group = lootOwner->GetGroup();
+    if (!personal && group)
+    {
+        if (loot_type == LOOT_CORPSE)
+            roundRobinPlayer = lootOwner->GetGUID();
+
+        for (GroupReference const& itr : group->GetMembers())
+        {
+            Player* member = itr.GetSource();
+            if (member->IsAtGroupRewardDistance(lootOwner))
+                FillNotNormalLootFor(member);
+        }
+    }
+    else
+        FillNotNormalLootFor(lootOwner);
+}
+
 // Inserts the item into the loot (called by LootTemplate processors)
 void Loot::AddItem(LootStoreItem const& item)
 {

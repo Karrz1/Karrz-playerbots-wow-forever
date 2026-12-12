@@ -25,6 +25,7 @@ Applied in ascending numeric order; each file records itself in
 - `0041_bot_text_fixes.sql` — (shared DB) removes stock lines that read as nonsense or as a bot: the `suggest_something` line that was only `%zone_name`, and "dont ask me %s, im just a bot"
 - `0042_bot_text_meta_lines.sql` — (shared DB) removes four "not understood" replies that talk about the chat like a program ("getting confused from chat again", "i will attempt to understand that comment", ...)
 - `0060_companion_owner_orders.sql` — `playerbot_v2_character.owner_orders`: a companion's standing "loot all" and "gather on" orders, kept across relog, `.bot call` and restart
+- `0076_bot_won_item.sql` — `playerbot_v2_bot_won_item`: the equipment pieces a companion looted itself, which the live gear re-roll (`.bot regear`) leaves on
 
 ## Discipline
 - Never edit a numbered migration after it ships. Add a new one to amend.

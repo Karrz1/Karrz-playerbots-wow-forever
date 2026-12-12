@@ -16,6 +16,7 @@
 // World thread only. All the work is a no-op while the feature is disabled.
 
 #pragma once
+#include "LiveLevelMix.h"
 
 #include "Bot/BotTypes.h"
 #include "AsyncCallbackProcessor.h"
@@ -37,6 +38,7 @@
 #include "PoolBalance.h"
 #include "PoolBudget.h"
 
+class Map;
 class Player;
 
 namespace Playerbot::V2::Fleet {
@@ -98,6 +100,18 @@ private:
         FactionMix mix;                    // per-zone share of the anchor's faction: contested zones get enemy bots (WorldFactionMix.h)
         bool   global_fill      = false;   // spread the rest of the MaxBots budget over the whole world, not only near players
         uint32 global_per_tick  = 8;
+        // The world-wide filler follows the players' continents (Playerbot.World.FollowContinent): it only logs in pool bots
+        // saved on a continent a player is on, and bots left on a continent with no player go, a few a tick, so the budget
+        // moves to where the players are. Players on both continents: both are filled.
+        bool   follow_continent = false;
+        uint32 follow_drain_per_tick = 2;
+        // With FollowContinent the filler keeps bots together: rows saved in a map grid that is already loaded come first (no new
+        // grid, no new memory), and once a followed continent has this many grids loaded only those rows are taken. 0 = no limit.
+        uint32 follow_max_grids = 0;
+        // Playerbot.World.GlobalMaps: a fixed list of continents the world-wide filler keeps evenly filled whatever continent the
+        // players are on (e.g. "0,1": half on each). Empty = off. Same row choice as FollowContinent (loaded grids first, other
+        // faction before an empty slot, no new characters, FollowContinentMaxGrids per continent); takes precedence over it.
+        std::vector<uint32> global_maps;
         bool   filler_hub_only  = true;    // world-wide filler reuses only pool bots saved inside a quest hub / town
         uint32 rss_budget_mb    = 0;       // 0 = off. Over it the world-wide filler stops adding bots; 15% over, the bubble too
         uint32 town_pct         = 50;      // share of bots placed in a town that stay in town (profession mode)
@@ -107,6 +121,12 @@ private:
         uint32 pool_max         = 400;     // ambient characters allowed to exist (online or not)
         bool   natural_moves    = true;    // bots arrive on foot from out of sight and leave out of sight (the city gate in a capital) before they log out
         bool   idle_swap        = true;    // a bot the idle watch keeps finding standing, out of every player's sight, is placed again and walks in
+        LiveLevelMixCfg live_levels;       // Playerbot.World.LiveLevelMix*: residents' levels drawn like live players (Fleet/LiveLevelMix.h)
+        uint32 fly_in_pct       = 0;       // Playerbot.World.FlyInPct: share of residents placed near a flight master that fly in from the next town
+        bool   ride_like_live   = false;   // Playerbot.World.RideLikeLive: arrive / leave walks of bots with a mount ride as often as live players (RideChancePct)
+        uint32 fly_out_pct      = 0;       // Playerbot.World.FlyOutPct: share of leaving residents near a flight master that fly out (Fleet/WorldFlights.h)
+        bool   quest_tidy       = true;    // Playerbot.World.QuestTidy: with World.Questing on, a placed resident drops grey and other-continent quests (Fleet/WorldQuestTidy.h)
+        bool   hide_arrivals    = true;    // "seen" = any real player within the map's visibility range with a line of sight (0 = only the anchor's LOS, fixed 100 y)
         uint32 idle_swap_strikes = 2;      // idle-watch strikes before the swap
         uint32 idle_swap_cd_ms  = 180000;  // a bot is swapped at most this often
         bool   day_rhythm       = true;    // scale the bubble target by the hour of the day (Fleet/DayRhythm.h)
@@ -155,6 +175,10 @@ private:
         bool   global = false;             // world-wide filler: no placement, the setup pipeline puts it in a leveling town
         bool   wake = false;               // a sleeper woken where it was saved: stepped off a spot another bot already stands on
         bool   unstacked = false;
+        // FollowContinent: logged in at a spot whose grid was not loaded, on this map. Until the bot is in the world its grid is
+        // not in the map's count yet, so it is counted against FollowContinentMaxGrids by hand.
+        bool   new_grid = false;
+        uint32 new_grid_map = 0;
     };
 
     // A bot placed by us; not despawned until placed_ms + grace.
@@ -166,6 +190,14 @@ private:
     void LoadConfig();
     void PublishStrangers();
     void CollectAnchors(std::vector<Anchor>& out);
+    // How far a player sees units on this map: the server sends nothing past the visibility range (plus a little for the unit's size).
+    static float SightYards(Map const* map);
+    // Can any real player (this tick's anchors, and `extra`) see a unit standing at x/y/z? Inside the visibility range always: the server
+    // sends the unit there whatever stands in between, and the client shows its name plate through a wall. Past it never. `margin`
+    // widens the range for a bot that only appears a moment later (a sleeper's login), while the player keeps walking.
+    bool SeenByPlayer(Map const* map, float x, float y, float z, Player const* extra = nullptr, float margin = 0.0f) const;
+    // The same for a character's saved spot (a map id from the characters table): a bot logs in there, in front of whoever stands near.
+    bool SeenAtSavedSpot(uint32 map_id, float x, float y, float z) const;
     void PublishParties(uint32 now_ms);
     void DrivePending(uint32 now_ms, std::vector<Anchor> const& anchors);
     void DriveDespawn(uint32 now_ms, std::vector<Anchor> const& anchors);
@@ -190,6 +222,9 @@ private:
     // or sent walking).
     bool RetireBot(Player* bot, uint32 now_ms, std::vector<Anchor> const& anchors);
     void DriveLeaving(uint32 now_ms, std::vector<Anchor> const& anchors);
+    void DriveFlyIns(uint32 now_ms);
+    bool TryFlyIn(Player* bot, Player* anchor);
+    bool TryFlyOut(Player* bot, uint32 now_ms);
     // A crowd over the area cap sends its extras to other spots next to the nearest player (Fleet/AreaCap.h).
     void DriveCrowd(uint32 now_ms, std::vector<Anchor> const& anchors);
     void DriveGateDuels(uint32 now_ms, std::vector<Anchor> const& anchors);   // pairs of bots duelling outside a capital gate (GateDuels.h)
@@ -236,6 +271,20 @@ private:
     uint64 n_moving_placed_ = 0;       // bots put ahead of a moving player
     uint64 n_moving_woken_ = 0;        // sleepers woken ahead of a moving player
     uint64 n_left_behind_ = 0;         // bots logged out far behind a moving player
+    uint64 n_off_continent_ = 0;       // FollowContinent: bots logged out on a continent no player is on
+    uint64 n_follow_joined_ = 0;       // FollowContinent: filler bots logged in inside a grid that was already loaded
+    uint64 n_follow_new_grid_ = 0;     // FollowContinent: filler bots logged in inside a grid nobody had loaded
+    uint64 n_follow_grid_cap_ = 0;     // FollowContinent: rows passed over because their continent was at FollowContinentMaxGrids
+    uint64 n_follow_other_side_ = 0;   // FollowContinent: slots given to the other faction's bot (none of the wanted one saved there)
+    uint64 n_follow_no_row_ = 0;       // FollowContinent: slots left empty (no usable row on the followed continents this pass)
+    std::string FollowContinentStatus() const;
+    bool FillMapsActive() const { return cfg_.follow_continent || !cfg_.global_maps.empty(); }
+    std::unordered_map<uint32, uint32> ambient_by_map_;   // world bots online per map (last DriveDespawn census)
+    // FollowContinent: the continents the players are on (map ids). Kept while every player is in an instance, so a dungeon run
+    // does not empty the continent the player comes back to. Empty = no player seen on a continent yet: no restriction.
+    std::vector<uint32> follow_maps_;
+    void UpdateFollowMaps(std::vector<Anchor> const& anchors);
+    bool OffFollowedContinent(uint32 map_id) const;
     struct PlaceDest { float x = 0.0f, y = 0.0f; uint32 until_ms = 0; };
     std::unordered_map<uint64, PlaceDest> place_dest_;   // where a bot sent by PlaceNear is walking to, for a while: the crowd count uses it, not its position on the way
     // World bots under level 10 made before they stopped being given a generated set (migration 0031): each is stripped to its starter outfit once, on login.
@@ -254,6 +303,18 @@ private:
     bool   rss_capped_ = false;                     // the RSS budget is reached: no new bots                             // clock passed to OnWorldTick (module uptime)
     uint32 last_cfg_ms_ = 0;
     uint32 last_report_ms_ = 0;
+    // [world_quest] line every 10 min: quest progress of the residents (Fleet/WorldQuestTidy.h).
+    struct QuestProg { uint32 rewarded = 0; uint32 level = 0; uint32 xp = 0; };
+    std::unordered_map<uint64, QuestProg> quest_prog_;
+    uint32 last_quest_report_ms_ = 0;
+    uint32 last_sight_ms_ = 0;
+    std::vector<uint32> sight_capital_, sight_open_;   // bots in sight of each real player, sampled every minute, for [world_sight]
+    void SightReport(uint32 now_ms, std::vector<Anchor> const& anchors);
+    uint64 n_tidy_grey_ = 0, n_tidy_far_ = 0, n_tidy_bots_ = 0;
+    uint64 n_mix_rolled_[3] = {}, n_mix_skipped_rows_ = 0;   // LiveLevelMix: slots rolled per class (window, above, max), rows passed over
+    void QuestReport(uint32 now_ms);
+    bool LiveMixFor(Anchor const& a) const;
+    int32 LiveMixCapitalPct(Anchor const& a) const;
     uint32 last_mem_ms_ = 0;       // [mem] line every 5 min
     bool   warned_exclusive_ = false;
 
@@ -345,7 +406,19 @@ private:
     uint32 campfire_entry_ = 0;
     uint64 gather_seq_ = 0;
     std::unordered_map<uint64, uint32> leaving_;   // bot guid low -> module ms when it was sent walking away
+    struct FlyHop { uint32 from = 0; uint32 to = 0; uint32 since_ms = 0; bool airborne = false; };
+    std::unordered_map<uint64, FlyHop> fly_in_;     // set down at the next town's flight master, waiting to take off toward the player
+    std::unordered_map<uint64, FlyHop> fly_out_;    // walking to the flight master to fly out (then leaving_ logs it out)
+    uint64 n_ride_arrive_ = 0, n_ride_leave_ = 0;   // walk orders given with ride (Playerbot.World.RideLikeLive)
+    bool RollRide(Player const* bot) const;
+    uint64 n_fly_in_started_ = 0, n_fly_in_ok_ = 0, n_fly_in_failed_ = 0, n_fly_out_walk_ = 0, n_fly_out_ok_ = 0, n_fly_out_failed_ = 0;
     uint64 n_arrived_walking_ = 0;
+    uint64 n_placed_in_view_ = 0;   // placed where a player could see it appear (no hidden spot and no walk-in start found)
+    uint64 n_wake_in_view_ = 0;     // sleepers left asleep because a player could see them wake
+    uint64 n_stepoff_in_view_ = 0;  // woken bots not moved off a crowd because the new spot is in a player's sight
+    uint64 n_login_in_view_ = 0;    // pool bots not logged in because they were saved where a player can see them
+    uint64 n_place_kept_ = 0;       // bots set down past every player's sight with no walk-in path (no hidden spot near the player)
+    std::vector<Anchor> viewers_;   // this tick's anchors: the players whose sight counts for SeenByPlayer
     uint64 n_left_walking_ = 0;
     uint64 n_idle_swaps_ = 0;
     uint64 n_pickup_broken_ = 0;    // bots' own pickup groups broken up with no player near (Fleet/PickupGroups.h)

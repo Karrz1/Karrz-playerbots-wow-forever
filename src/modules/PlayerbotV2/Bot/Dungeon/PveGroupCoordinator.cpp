@@ -3778,8 +3778,11 @@ void PveGroupCoordinator::PlanSightPull(uint64 bkey, uint64 group_low, uint32 ma
     Map* map = tank->GetMap();
     if (!map || !map->IsDungeon())
         return end("not in an instance");
-    // A player in the group leads where it fights (the player, or a scenario's stand-in for one).
-    if (Group const* grp = tank->GetGroup())
+    // A player in the group leads where it fights (the player, or a scenario's stand-in for one), unless the player has handed the
+    // lead to the tank ("lead on", BotAI::TankLead): then the tank's pulls are the group's, and this is one of them. st_full 10 Dec
+    // (tank lead): an Atal'ai High Priest of a pulled pack stayed 32 y off casting at the tank, no line-of-sight pull came because a
+    // player was in the group, and the tank walked out to it into the next pack.
+    if (Group const* grp = tank->GetGroup(); grp && !tank_ai->tank_lead_engaged())
         for (GroupReference const& r : grp->GetMembers())
             if (Player const* m = r.GetSource(); m && Scenario::PlaysAsHuman(m))
                 return end("a player is in the group");

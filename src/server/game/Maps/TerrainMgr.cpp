@@ -34,6 +34,7 @@
 #include "VMapManager.h"
 #include "World.h"
 #include <G3D/g3dmath.h>
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -466,6 +467,118 @@ void TerrainInfo::LoadVMap(int32 gx, int32 gy)
     }
 }
 
+namespace
+{
+    // The off-mesh connections of a map's .mmap file (offmesh.txt, authored by hand), read once per map.
+    std::mutex g_authoredOffMeshMutex;
+    std::unordered_map<uint32, std::vector<OffMeshData>> g_authoredOffMesh;
+
+    std::vector<OffMeshData> const& AuthoredOffMeshConnections(uint32 mapId)
+    {
+        std::lock_guard<std::mutex> lock(g_authoredOffMeshMutex);
+        auto [itr, inserted] = g_authoredOffMesh.try_emplace(mapId);
+        if (inserted)
+        {
+            dtNavMeshParams params;
+            if (MMAP::MMapManager::parseNavMeshParamsFile(sWorld->GetDataPath(), mapId, &params, &itr->second) != MMAP::LoadResult::Success)
+                itr->second.clear();
+        }
+        return itr->second;
+    }
+
+    bool SameOffMeshEnds(OffMeshData const& authored, float const* a, float const* b)
+    {
+        auto endsMatch = [](float const* p, float const* q) { return std::fabs(p[0] - q[0]) < 1.0f && std::fabs(p[1] - q[1]) < 1.0f && std::fabs(p[2] - q[2]) < 1.0f; };
+        return (endsMatch(authored.From, a) && endsMatch(authored.To, b)) || (endsMatch(authored.From, b) && endsMatch(authored.To, a));
+    }
+
+    // The navmesh generator links a small piece of mesh to the main mesh with an off-mesh connection when the two lie level and at
+    // most 30 y apart (TileBuilder: the canopy holes of Teldrassil, where the ground is real but its raycast was hidden). It does not
+    // look at what lies between. In the Sunken Temple (map 109) such a link crosses the open pit of the central hall, 20 y with no
+    // floor under it: the server's path ran straight over it, the bots walked across the air, and the hunter and the tank stood stuck
+    // at its far end (st_full 11 Dec, -525.2,-43.5 -> -518.5,-61.9).
+    // Each tile of a map that is loaded gets its generated links checked against the map's own floor (terrain and vmaps, loaded for
+    // the grid just before its tile): a link with a stretch over open air (see below) is switched off (poly flags 0, no
+    // path takes it). Links written by hand (offmesh.txt, kept in the map's .mmap) are not touched: jumps and drops are made on purpose.
+    void DisableVoidOffMeshLinks(TerrainInfo& terrain, uint32 mapId, uint32 instanceId, int32 gx, int32 gy)
+    {
+        dtNavMesh* navMesh = MMAP::MMapManager::instance()->GetNavMesh(mapId, instanceId);
+        if (!navMesh)
+            return;
+
+        // the middle of the grid (Map::EnsureGridLoaded: gx = 63 - x_coord, x_coord = floor(x / SIZE_OF_GRIDS + 32)), in Detour's (y, z, x)
+        float const centre[3] = { (31.5f - float(gy)) * SIZE_OF_GRIDS, 0.0f, (31.5f - float(gx)) * SIZE_OF_GRIDS };
+        int tx = 0, ty = 0;
+        navMesh->calcTileLoc(centre, &tx, &ty);
+        dtMeshTile const* tiles[4] = {};
+        int const ntiles = navMesh->getTilesAt(tx, ty, tiles, 4);
+
+        std::vector<OffMeshData> const& authored = AuthoredOffMeshConnections(mapId);
+        PhaseShift const& phaseShift = PhasingHandler::GetEmptyPhaseShift();
+        uint32 disabled = 0;
+        for (int t = 0; t < ntiles; ++t)
+        {
+            dtMeshTile const* tile = tiles[t];
+            if (!tile || !tile->header)
+                continue;
+            for (int i = 0; i < tile->header->offMeshConCount; ++i)
+            {
+                dtOffMeshConnection const& con = tile->offMeshCons[i];
+                // world (x, y, z) of both ends
+                float const a[3] = { con.pos[2], con.pos[0], con.pos[1] };
+                float const b[3] = { con.pos[5], con.pos[3], con.pos[4] };
+                if (std::any_of(authored.begin(), authored.end(), [&](OffMeshData const& o) { return SameOffMeshEnds(o, a, b); }))
+                    continue;
+                float const len = std::hypot(b[0] - a[0], b[1] - a[1]);
+                if (len < 6.0f)
+                    continue;   // a short step: its ends lie on the mesh either side
+                // Both ends lie on walkable mesh, so the map's floor data must show a floor at each of them. Where it does not, that data
+                // cannot judge the ground here (maps that reuse another map's navmesh without its terrain: on dev the map 0 copies 2868,
+                // 2902, 2959, 2980, 3001 and 3039 found no floor anywhere and switched off about 20 links each that map 0 itself keeps).
+                auto floorAtEnd = [&](float const* p)
+                {
+                    float const floor = terrain.GetStaticHeight(phaseShift, mapId, p[0], p[1], p[2] + 4.0f, true, 8.0f);
+                    return floor > INVALID_HEIGHT && floor >= p[2] - 4.0f;
+                };
+                if (!floorAtEnd(a) || !floorAtEnd(b))
+                    continue;
+                // every 2 y, from 2 y after one end to 2 y before the other
+                // A stretch is open air when nothing solid lies from 8 y under the link to 10 y over it (the search starts over it: a
+                // link that runs through a hump of ground or under a roof is not over a pit) and no water lies within 8 y under it (a
+                // pier's link over a narrow strip of sea is the generator's own aim: that is a swim, not a fall).
+                bool hasVoid = false;
+                float voidX = 0.0f, voidY = 0.0f, voidZ = 0.0f, voidFloor = INVALID_HEIGHT;
+                for (float d = 2.0f; d <= len - 2.0f && !hasVoid; d += 2.0f)
+                {
+                    float const f = d / len;
+                    float const x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f, z = a[2] + (b[2] - a[2]) * f;
+                    float const floor = terrain.GetStaticHeight(phaseShift, mapId, x, y, z + 10.0f, true, 18.0f);
+                    if (floor > INVALID_HEIGHT && floor >= z - 8.0f)
+                        continue;
+                    LiquidData liquid{};
+                    if (terrain.GetLiquidStatus(phaseShift, mapId, x, y, z - 8.0f, {}, &liquid) != LIQUID_MAP_NO_WATER && liquid.level >= z - 8.0f)
+                        continue;
+                    hasVoid = true;
+                    voidX = x; voidY = y; voidZ = z; voidFloor = floor;
+                }
+                if (!hasVoid)
+                    continue;
+                dtPolyRef const ref = navMesh->getPolyRefBase(tile) | dtPolyRef(con.poly);
+                {
+                    MMAP::NavMeshTileChangeLock tileChange;   // bot logic threads may be searching this mesh right now
+                    navMesh->setPolyFlags(ref, 0);
+                }
+                ++disabled;
+                TC_LOG_INFO("mmaps.tiles", "Map {} instance {} grid {},{}: generated off-mesh link ({:.1f},{:.1f},{:.1f}) -> ({:.1f},{:.1f},{:.1f}) "
+                    "crosses ground with no floor under it, switched off (at {:.1f},{:.1f},{:.1f} the floor is {})", mapId, instanceId, gx, gy,
+                    a[0], a[1], a[2], b[0], b[1], b[2], voidX, voidY, voidZ,
+                    voidFloor > INVALID_HEIGHT ? Trinity::StringFormat("{:.1f} y down", voidZ - voidFloor) : std::string("not found"));
+            }
+        }
+        (void)disabled;
+    }
+}
+
 void TerrainInfo::LoadMMapImpl(uint32 instanceId, int32 gx, int32 gy)
 {
     if (!DisableMgr::IsPathfindingEnabled(GetId()))
@@ -483,6 +596,7 @@ void TerrainInfo::LoadMMapImpl(uint32 instanceId, int32 gx, int32 gy)
     {
         case MMAP::LoadResult::Success:
             TC_LOG_DEBUG("mmaps.tiles", "MMAP loaded name:{}, id:{}, x:{}, y:{} (mmap rep.: x:{}, y:{})", GetMapName(), GetId(), gx, gy, gx, gy);
+            DisableVoidOffMeshLinks(*this, GetId(), instanceId, gx, gy);   // a generated link over a pit (see its comment)
             ApplyHandcraftedRoadsIfNeeded(GetId(), instanceId);    // idempotent per (map, instance), see its comment
             return;
         case MMAP::LoadResult::AlreadyLoaded:

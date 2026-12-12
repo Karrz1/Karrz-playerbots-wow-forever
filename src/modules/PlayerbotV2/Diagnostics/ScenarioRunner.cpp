@@ -12,6 +12,7 @@
 #include "../Bot/BotSnapshotView.h"
 #include "../Bot/Gear/OwnedGearPolicy.h"
 #include "../Group/GroupSnapshot.h"
+#include "../Group/GroupSnapshotBuilder.h"   // IsSittingWithDrink: the samples' drinking
 #include "../Api/ClassicSpec.h"
 #include "../Api/ClassicSupplies.h"
 #include "../Bot/World/HunterPetsByRace.h"
@@ -330,6 +331,9 @@ std::vector<std::unique_ptr<Run>> g_runs;
 std::size_t g_parallel = 1;        // runs started together by one wave of runall (1) / runbatch (5)
 bool g_halt_on_fail = false;       // runbatch: a wave with a FAIL stops the batch (the next wave waits for the fix)
 bool g_wave_failed = false;
+// runsweep: no waves. A finished run's slot is refilled at once with the next queued scenario on a map no running squad is on (two
+// squads in one map would share NoteCreatureKilled, which names a run by its map), and a FAIL stops nothing.
+bool g_rolling = false;
 
 // The name of a squad member in a slot: slot 0 keeps the catalogue's name (the characters that already exist), the others carry the
 // slot's letter after the first two letters ("Scnwarrior" -> "Scbnwarrior"), so no name is a substring of another slot's.
@@ -582,6 +586,23 @@ bool StageMember(Run& run, Member& m)
         // and was out of mana in the first pulls (0.1.24 rfc_oggleflint and wc_cobrahn healer_oom).
         if (uint32 const unlearned = ::Playerbot::API(p).unlearn_spells_above_level())
             TC_LOG_INFO("playerbot.v2", "[scenario] {} {}: {} spells above level {} unlearned", def.name, m.def.name, unlearned, def.level);
+        // And the gear: a piece worn above the new level stayed on, and the next login's inventory load refused it and mailed it to the
+        // character ("There were problems with equipping item(s)"): 186 such mails on the five Scn characters by 12-11, nearly all raid
+        // trinkets, rings and necks from the level-60 rows that a low-level row has no pick to replace. They come off here; the setup
+        // pipeline and the regear fill the slots for the level.
+        uint32 removed = 0;
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* worn = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!worn || !worn->GetTemplate() || p->CanUseItem(worn->GetTemplate()) != EQUIP_ERR_CANT_EQUIP_LEVEL_I)
+                continue;
+            TC_LOG_INFO("playerbot.v2", "[scenario] {} {}: took off {} (slot {}, needs level {})", def.name, m.def.name, worn->GetEntry(),
+                        uint32(slot), uint32(worn->GetTemplate()->GetBaseRequiredLevel()));
+            p->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+            ++removed;
+        }
+        if (removed)
+            p->AutoUnequipOffhandIfNeed();
         m.kit_learned = false;
     }
     // The pipeline's SetLevel step returns early for a bot already at the level (levelled just above, or by an earlier run), so it
@@ -3726,6 +3747,9 @@ void Sample(Run& run, std::vector<ScenarioSample>& out)
         }
         if (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0)
             s.mana_pct = 100.f * float(p->GetPower(POWER_MANA)) / float(p->GetMaxPower(POWER_MANA));
+        s.drinking = ::Playerbot::GroupSnapshotBuilder::IsSittingWithDrink(p);   // the tank-lead mana_hold check (bug 648)
+        if (run.def->limits.under_floor_ms && s.alive)
+            s.under_floor = ::Playerbot::BotMovement::UnderModelFloor(p, s.floor_z);   // bug 652
         if (run.def->limits.water_under_ms || run.def->limits.water_flips || run.def->limits.water_noswim_ms)
         {
             float swim_z = 0.f;
@@ -3849,7 +3873,44 @@ void StartNext()
         TC_LOG_INFO("playerbot.v2", "[scenario_all] the last wave had a FAIL: the batch stops here with {} scenario(s) not started; fix, then `runbatch` again", g_queue.size());
         g_queue.clear();
     }
-    if (g_all && g_runs.empty())
+    if (g_all && g_rolling)
+    {
+        while (!g_queue.empty() && g_runs.size() < g_parallel)
+        {
+            std::set<std::uint32_t> maps_in_use;
+            std::set<int> slots_in_use;
+            for (auto const& r : g_runs)
+            {
+                if (r->def)
+                    maps_in_use.insert(r->def->map);
+                slots_in_use.insert(r->slot);
+            }
+            auto pick = g_queue.end();
+            for (auto it = g_queue.begin(); it != g_queue.end(); ++it)
+            {
+                ScenarioDef const* d = FindScenario(*it);
+                if (!d || !maps_in_use.count(d->map))
+                {
+                    pick = it;
+                    break;
+                }
+            }
+            if (pick == g_queue.end())
+                break;   // every queued one is on a map in use: it starts when that squad is done
+            std::string const name = *pick;
+            g_queue.erase(pick);
+            int slot = 0;
+            while (slots_in_use.count(slot))
+                ++slot;
+            std::string error;
+            if (BeginScenario(name, slot, error))
+                continue;
+            std::string const line = fmt::format("{} FAIL cannot start: {}", name, error);
+            g_summary.push_back(line);
+            TC_LOG_INFO("playerbot.v2", "[scenario_all] {}", line);
+        }
+    }
+    else if (g_all && g_runs.empty())
     {
         g_wave_failed = false;
         while (!g_queue.empty() && g_runs.size() < g_parallel)
@@ -3869,6 +3930,7 @@ void StartNext()
     if (g_all && g_runs.empty() && g_queue.empty())
     {
         g_all = false;
+        g_rolling = false;
         std::size_t pass = 0;
         for (std::string const& l : g_summary)
             if (l.find(" PASS") != std::string::npos)
@@ -3939,6 +4001,7 @@ bool Start(std::string const& name, std::string& error)
     g_all = false;
     g_queue.clear();
     g_parallel = 1;
+    g_rolling = false;
     return BeginScenario(name, 0, error);
 }
 
@@ -3977,9 +4040,70 @@ static bool StartWaves(std::string const& filter, std::size_t parallel, bool hal
         if (ScenarioDef const* d = FindScenario(n); d && (d->arrive_near_entry || d->full_clear))
             parallel = 1;
     g_parallel = parallel;
+    g_rolling = false;
     g_halt_on_fail = halt_on_fail && parallel > 1;
     g_wave_failed = false;
     g_all = true;
+    StartNext();
+    return true;
+}
+
+bool StartSweep(std::string const& filter, std::size_t size, std::string& error)
+{
+    if (!g_runs.empty())
+    {
+        error = fmt::format("scenario '{}' is already running", g_runs.front()->def->name);
+        return false;
+    }
+    // The filter: comma-separated name parts; a name is taken when it holds one of the plain parts (all names when there is none) and
+    // none of the parts written with a leading '!' ("_full_tanklead,!st_full,!ubrs_full").
+    std::vector<std::string> want, skip;
+    std::size_t at = 0;
+    while (at <= filter.size())
+    {
+        std::size_t const comma = filter.find(',', at);
+        std::string part = filter.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        if (!part.empty())
+        {
+            if (part[0] == '!')
+            {
+                if (part.size() > 1)
+                    skip.push_back(part.substr(1));
+            }
+            else
+                want.push_back(part);
+        }
+        if (comma == std::string::npos)
+            break;
+        at = comma + 1;
+    }
+    g_queue.clear();
+    g_summary.clear();
+    for (ScenarioDef const& d : ScenarioCatalogue())
+    {
+        std::string const n = d.name;
+        bool take = want.empty() ? (d.arrive_near_entry == 0) : false;
+        for (std::string const& w : want)
+            if (n.find(w) != std::string::npos)
+                take = true;
+        for (std::string const& k : skip)
+            if (n.find(k) != std::string::npos)
+                take = false;
+        // A raid (forty bots) is never run beside other squads: a sweep is for the five-man runs.
+        if (take && d.arrive_near_entry == 0 && d.squad.size() <= 5)
+            g_queue.push_back(n);
+    }
+    if (g_queue.empty())
+    {
+        error = "no five-man scenario matches '" + filter + "'";
+        return false;
+    }
+    g_parallel = std::clamp<std::size_t>(size ? size : 4, 1, 8);
+    g_rolling = true;
+    g_halt_on_fail = false;
+    g_wave_failed = false;
+    g_all = true;
+    TC_LOG_INFO("playerbot.v2", "[scenario_all] sweep of {} scenario(s), {} side by side", g_queue.size(), g_parallel);
     StartNext();
     return true;
 }

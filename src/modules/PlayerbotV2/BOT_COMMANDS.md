@@ -105,6 +105,19 @@ talents are never touched). For example `pull off` starts no new fight, `engage 
 | `.playerbot self help` | The command words and features. |
 | `.playerbot self off` | Stops it and gives you full control back: the bot's last move stops and the movement keys are yours. |
 
+Questing (scoon). Every `on` starts **held**: the self bot fights, heals, buffs, loots and follows, but goes nowhere on its own
+(no questing, travel, grinding, vendor or hearth runs) until you start it. `/fbself` opens a small panel for these.
+
+| Command | What it does |
+|---|---|
+| `.playerbot self go [native]` | Turns the self bot on if needed and starts questing: the Polestar levelling guide for your race and level when one fits, else (or with `native`) its own questing in zones that fit your level. |
+| `.playerbot self stop` | Holds it again (fights and follows only); `go` carries on where the guide was. |
+| `.playerbot self quest on\|native\|off\|status` | The questing switch on its own. `quest until <level>\|<N>h\|<N>m` stops by itself at that level or time; `quest zone <name>\|off` keeps it in one zone that fits your level. |
+| `.playerbot self guide on [guide id]\|off\|status\|skip\|reload` | The Polestar guide (data in the world table `scoon_guide`, GPL-3.0, see `tools/polestar/README.md`). |
+| `.playerbot self announce off\|me\|party` | Says what it is doing when that changes (to you, default, or in party chat). |
+
+`quest` is no longer a name for the `npc` feature: use `npc on|off` for that.
+
 The ForeverBots addon speaks the same thing over its channel: `SELF|set|<mask>` and `SELF|on|<mask>`, where `<mask>` is the sum of
 the feature bits (combat 1, heal 2, pull 4, move 8, npc 16, loot 32, autoattack 64, engage 128, aoe 256, taunt 512, resurrect 1024,
 dispel 2048, cleanse 4096, pet 8192, autobuff 16384, autopotion 32768, autorecovery 65536, targeting 131072, facing 262144, autodefense 524288, interrupt 1048576,
@@ -332,8 +345,10 @@ A group chat order reaches every bot of yours; to address only some, whisper the
   tank bot leads instead, as it does in a group of bots alone: it walks the dungeon's route, pulls pack by pack (a big pack is
   pulled back to the group, the mage holds one of it first), goes boss to boss, and the others fight its pulls even in the
   Defensive stance. Before every pull and every step on it waits until nobody is dead, everyone has 70 % health, the healer is
-  near and has drunk to the pull mark, the other mana users (you too) have drunk, and you are inside, alive and within 60 yards;
-  in party chat it says `waiting for mana` or `waiting for you`. `lead pause` holds it where it stands (it still fights what
+  near, no bot (healer or not) is under 60 % mana, nobody who sat down to drink (you too) is still drinking, a healer player is not
+  nearly out of mana (under 30 %, then it waits until 60 %), and you are inside, alive and within 60 yards; in party chat it says
+  `waiting for mana` or `waiting for you`. The mana wait ends after one drink (45 s, 90 s for the healer) so a bot with nothing to
+  drink never stops the group for good. `lead pause` holds it where it stands (it still fights what
   comes); `go` (also `lead on`, `вперед`) goes on. `lead off`, or leaving the dungeon, gives the lead back to you. `follow`,
   `stay`, `hold` and `come` (the buttons too) pause the lead and do their own thing; `go` picks it up again. `go` is the lead's
   word only while the lead is on or paused. It needs one of your bots in the tank role.

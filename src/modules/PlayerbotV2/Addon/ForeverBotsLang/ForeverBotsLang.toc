@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: WoW Forever Bots - Language
+## Notes: Stores the language chosen in WoW Forever Bots 1.0.0 Remastered. Must sit next to the ForeverBots folder.
+## Author: Remastered edition
+## Version: 1.0.0 Remastered
+## SavedVariables: ForeverBotsLangDB
+
+ForeverBotsLang.lua

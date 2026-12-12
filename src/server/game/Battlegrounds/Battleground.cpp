@@ -47,6 +47,7 @@
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "SpellAuras.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include "TemporarySummon.h"
 #include "TerrainMgr.h"
@@ -1213,7 +1214,8 @@ void Battleground::AddPlayer(Player* player, BattlegroundQueueTypeId queueId)
     }
     else
     {
-        if (GetStatus() == STATUS_WAIT_JOIN)                 // not started yet
+        // Preparation (44521) is not in the 1.60.1 client data: skip it there instead of casting an unknown spell
+        if (GetStatus() == STATUS_WAIT_JOIN && sSpellMgr->GetSpellInfo(SPELL_PREPARATION, DIFFICULTY_NONE)) // not started yet
             player->CastSpell(player, SPELL_PREPARATION, true);   // reduces all mana cost of spells.
 
         if (bp.Mercenary)

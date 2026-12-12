@@ -1,0 +1,156 @@
+ForeverGM Panel — Changelog
+===========================
+
+v1.3.0
+------
+ENGLISH
+
+  * New "Events" page: search world events by name or with the festival quick pick (Darkmoon Faire,
+    Fishing Extravaganza and the yearly festivals), list the events that are running right now, and start,
+    stop or show the details of the selected event. Every start and stop asks first. The list shows
+    whether an event runs; after Start / Stop the panel notes the new state until you check again with
+    "Show Active Events".
+  * The side bar buttons sit a little closer together to make room for the new page.
+  * Added the new interface text in all supported panel languages.
+
+DEUTSCH
+
+  * Neue Seite "Events": Weltevents per Name oder über die Schnellauswahl der Feste suchen (Dunkelmond-
+    Jahrmarkt, Angelwettbewerb und die Jahresfeste), die gerade laufenden Events anzeigen und das gewählte
+    Event starten, stoppen oder Details zeigen. Starten und Stoppen fragen immer nach. Die Liste zeigt, ob
+    ein Event läuft; nach Start / Stopp merkt sich das Panel den neuen Stand, bis du mit
+    "Aktive Events anzeigen" erneut nachsiehst.
+  * Die Knöpfe der Seitenleiste rücken etwas zusammen, damit die neue Seite Platz hat.
+  * Die neuen Texte gibt es in allen unterstützten Panelsprachen.
+
+v1.2.0
+------
+ENGLISH
+
+  * Spells & Talents: new "Professions" tab. It lists all twelve professions (names and icons from
+    your WoW client) and works for you or your current player target, bots included:
+      - "Learn Profession" teaches the profession at Apprentice rank (skill 1).
+      - "Set Level" sets the skill to the level you type (1-300); the ranks that level needs are learned first.
+      - "Max (300)" teaches every rank (Apprentice to Artisan) and sets the skill to 300.
+      - "Max Out + All Recipes" does the same and also teaches every recipe the server knows
+        (not offered for gathering professions and Fishing).
+      - "Remove Profession" removes the profession with its skill and all of its recipes.
+    Each action asks first and checks the target again before sending. Your own skill is shown.
+    Learning ignores the two-primary-professions limit.
+  * Added the new interface text in all supported panel languages.
+
+DEUTSCH
+
+  * Zauber & Talente: neuer Reiter "Berufe". Er listet alle zwölf Berufe (Namen und Symbole aus dem
+    WoW-Client) und wirkt auf dich oder dein aktuelles Spielerziel, auch auf Bots:
+      - "Beruf lernen" bringt den Beruf im Rang Lehrling bei (Fertigkeit 1).
+      - "Stufe setzen" setzt die Fertigkeit auf die eingegebene Stufe (1-300); fehlende Ränge werden vorher gelernt.
+      - "Max (300)" bringt alle Ränge bei (Lehrling bis Fachmann) und setzt die Fertigkeit auf 300.
+      - "Maximieren + alle Rezepte" macht dasselbe und lehrt zusätzlich jedes Rezept, das der Server kennt
+        (nicht bei Sammelberufen und Angeln).
+      - "Beruf entfernen" entfernt den Beruf samt Fertigkeit und allen Rezepten.
+    Jede Aktion fragt vorher nach und prüft das Ziel vor dem Senden erneut. Deine eigene Fertigkeit wird angezeigt.
+    Das Lernen ignoriert die Grenze von zwei Hauptberufen.
+  * Die neuen Texte gibt es in allen unterstützten Panelsprachen.
+
+v1.1.2
+------
+ENGLISH
+
+  * Spells & Talents: new "Learn All Class Spells" button. It teaches every spell of the class list
+    (all ranks, every level) to you or to your current player target, after one confirmation.
+    The recipient's own class is used, so a warrior never gets mage spells. When you teach yourself,
+    spells you already know are skipped. The target is checked again before sending; talents are not included.
+  * All learn commands go out in the same click (no command history spam); not possible in combat.
+  * Added the new interface text in all supported panel languages.
+
+v1.1.1
+------
+ENGLISH
+
+  * Added a Spells & Talents page with global ForeverCore search and a client-localized class spell list.
+    Selected spells can be taught to you or your target after confirmation; talent searches do not allocate
+    talent points.
+  * Added item type filters for armour, weapons and mounts alongside the existing quality filter.
+  * Fixed item and spell icon loading with client API fallbacks; unavailable icons use a clear placeholder.
+  * Updated the creature “Go There” tooltip to explain ForeverCore's current-map match and saved-spawn fallback.
+  * Checked the spell browser against ForeverCore 0.1.41. Server spell-value fixes do not change the class
+    spell ID list; global search continues to use the server database.
+  * Added and updated the related interface text in all supported panel languages.
+
+v1.1.0
+------
+  * New: eight more Quick Actions on the GM Tools page, each checked against ForeverCore 0.1.40:
+    - Kill (.die): kills your target; you confirm it first.
+    - Respawn (.respawn): your dead target, or without a target every dead creature around you.
+    - Reset Cooldowns (.cooldown): every spell cooldown of your target or you.
+    - Remove Auras (.unaura): every buff and debuff of your target, or yours without a target.
+    - List Auras (.list auras): the buffs and debuffs of your target or you, in chat.
+    - Dismount (.dismount): your target (a player) or you.
+    - Unstuck (.unstuck): back to your hearthstone location.
+    - Save Character (.save): saves your character right now.
+  * All new texts in all 12 languages.
+
+1.0.4 (2026-11-28)
+  * New: live 3D view on the Objects page. Pick an object and its model appears, turn it by dragging and
+    zoom with the mouse wheel, like creatures. The panel asks the server for the object's display ID in the
+    background (.gobject info, its reply stays out of your chat) and finds the model in a table of 3,256
+    WoW Forever object models. Some objects have no model the game can draw in a window; they keep the
+    icon, and "Try in the World" still shows them for 30 seconds.
+  * Placed objects show their 3D model too. After "Select Nearest Object", click the view to load it.
+  * The display ID is shown under the object's name.
+  * New: "Buy Me a Coffee" button under the Discord button (and in Options > AddOns). My add-ons are free
+    and always will be; the button opens a window with the PayPal link to copy.
+  * The Bank and Mailbox buttons (GM Tools) are greyed out for now. On WoW Forever, .bank and .mailbox open
+    no window yet (no error either). The tooltip says so; the buttons come back once it is fixed on the
+    server side.
+
+1.0.3 (2026-11-27) — Hotfix
+  * Fix: clicking the OK button of a confirmation window did nothing. The window closed before the
+    command was sent, and on the Forever client that silently blocks the send ("Interface action failed
+    because of an AddOn"). The command is now sent first and the window closes afterwards.
+    This affected every confirmation: the Teleport search, spawning creatures and objects, and
+    dangerous commands such as kick, ban, kill, delete and restart.
+  * New: after a login or /reload the panel knows your GM state again. Visibility and the GM badge are
+    kept by the server, but the panel showed old values until you switched something. The first time
+    you open the panel or send a command, it asks the server once (.gm visible and .gm chat without an
+    argument only report, nothing is switched). In combat it waits for your next click after combat.
+  * The GM badge is also read from your own chat messages.
+  * More of the server's GM-mode replies are recognised ("GM mode: ON", "GM is ON").
+  * New: the minimap button turns green and pulses while GM mode is on.
+  * Thanks to the player who reported the bug and sent both fixes!
+
+1.0.2 (2026-11-27)
+  * New: clicking a result in the Teleport search no longer teleports you straight away. A confirmation
+    window shows the location and the exact command first, like spawns do.
+  * Fix: Moonglade was listed under Horde. It is neutral now, together with GM Island, which was under
+    Alliance.
+  * Fix: the Orgrimmar tile could drop you under the city (the server's stock location belongs to the
+    Cataclysm city). It now uses the Valley of Strength spot that ForeverCore uses for Teleport: Orgrimmar.
+  * Fix: the Dalaran tile used a guessed spot (DalaranCityForever). It now uses CityOfDalaran, a recorded
+    location.
+  * Krol'dok Stronghold is spelled as in the game.
+  * Every teleport tile was checked against the ForeverCore database files.
+  * Thanks to @Guard3259 for reporting the Moonglade entry!
+
+1.0.1 (2026-11-25) — Hotfix
+  * Fix: "Save Here" (Teleport > My Bookmarks) stored the wrong position — X and Y were swapped and
+    the height was missing, so recalling a bookmark dropped you into the void. The panel now asks the
+    server for the position (.gps): X, Y, height, map and facing are exact. If the server does not
+    answer, nothing is saved and a message says so.
+  * New: bookmarks now work inside dungeons and raids too.
+  * Old bookmarks without height: the server finds the ground itself; you need to be on the same map,
+    otherwise you get a hint instead of a teleport.
+  * Thanks to @Zapgun for reporting and fixing the bug!
+
+1.0.0 (2026-11-24)
+  * First release: large GM window with a side bar, icons, GM status in the header (click to switch
+    GM mode) and a footer with the last command and your target.
+  * Nine sections: GM Tools, Players, Items, Creatures, Objects (builder), Teleport, Server,
+    Bots (PlayerbotV2) and Console.
+  * Live previews: items are tried on your character, creatures shown as a rotatable 3D model,
+    objects tried in the world for 30 seconds.
+  * Confirmation window for every spawn and every dangerous command (with a 3D model for creatures).
+  * Settings in the game's Options (Options > AddOns > ForeverGM Panel), like the ForeverBots Panel.
+  * 12 languages using each WoW client's own terms.
+  * Every command checked against the ForeverCore command tables.

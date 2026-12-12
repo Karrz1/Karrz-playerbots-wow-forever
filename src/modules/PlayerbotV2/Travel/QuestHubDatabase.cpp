@@ -2,6 +2,7 @@
 
 #include "Bot/BotSnapshot.h"
 #include "Bot/ClassTables.h"   // MaxPlayerLevel()
+#include "Bot/World/ZonePicker.h"   // VanillaZoneLevelRange: strict hub level caps (scoon)
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
 #include "DB2Structure.h"
@@ -201,8 +202,42 @@ bool LevelingBandAllowsContinent(uint8 level, uint64 guid_low, uint32 map_id)
 // QuestHub
 // ============================================================================
 
+// scoon: the level band a hub is for. A hub's own min/max come from every quest its givers hold, so one late or event quest
+// makes a starter hub "L1-60" and a level 60 was sent to Durotar (2026-11-30). On a classic realm a hub in a vanilla zone takes the
+// zone's 1.12 range instead.
+static void HubLevelBand(QuestHub const& h, int32& lo, int32& hi)
+{
+    lo = int32(h.minLevel);
+    hi = h.maxLevel > 0 ? int32(h.maxLevel) : 0x7fff;
+    if (!::Playerbot::IsVanillaRealm())
+        return;
+    uint8 zlo = 0, zhi = 0;
+    if (::Playerbot::V2::World::VanillaZoneLevelRange(h.zoneId, zlo, zhi))
+    {
+        lo = zlo;
+        hi = zhi;
+    }
+}
+
+static constexpr int32 kHubUnderLevel = 2;   // a character may start a zone this many levels below its range
+static constexpr int32 kHubOverLevel  = 3;   // and keep questing in it this many levels above its top
+
 bool QuestHub::IsAppropriateFor(BotSnapshot const& snap) const
 {
+    // scoon: strict level cap. On a classic realm the hub's zone must fit the character's level (zone range -2/+3), and from
+    // level 10 a capital is no questing hub. A bot that outgrows its zone so finds no hub there and walks, flies or sails to one
+    // of its level. Hubs outside the vanilla zones (Forever's new zones) keep their own quest range below.
+    // scoon: `.playerbot self quest zone <name>` keeps a self bot's questing in that zone.
+    if (snap.self_zone_lock && zoneId != snap.self_zone_lock) return false;
+    if (::Playerbot::IsVanillaRealm())
+    {
+        int32 const lvl = int32(snap.identity.level);
+        if (lvl >= 10 && ::Playerbot::V2::World::IsVanillaCapitalZone(zoneId)) return false;
+        int32 lo = 0, hi = 0;
+        HubLevelBand(*this, lo, hi);
+        if (lvl < lo - kHubUnderLevel || lvl > hi + kHubOverLevel) return false;
+    }
+
     // Cross-map hubs ARE allowed at the data level — but GetDistanceFrom returns
     // +inf cross-map, so the nearest-hub picker naturally filters them out
     // unless no in-map alternative exists. (V1's intent: long-range navigation
@@ -250,8 +285,10 @@ float QuestHub::CalculateSuitabilityScore(BotSnapshot const& snap) const
     float score = 100.0f;
 
     // Level fit: ±2 levels = full score, ±10 levels ≈ 0.
-    const uint32 hubMid = (minLevel + maxLevel) / 2;
-    const int32  diff   = std::abs(int32(snap.identity.level) - int32(hubMid));
+    int32 band_lo = 0, band_hi = 0;
+    HubLevelBand(*this, band_lo, band_hi);   // the zone's range on a classic realm, not the hub's L1-60 quest spread
+    const int32  hubMid = band_hi >= 0x7fff ? band_lo : (band_lo + band_hi) / 2;
+    const int32  diff   = std::abs(int32(snap.identity.level) - hubMid);
     score *= std::max(0.0f, 1.0f - diff / 10.0f);
 
     // Distance penalty (closer = better). Same-map only at this point because

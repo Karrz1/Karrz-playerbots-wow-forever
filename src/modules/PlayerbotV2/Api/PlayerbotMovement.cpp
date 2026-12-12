@@ -12,7 +12,10 @@
 #include "FollowMovementGenerator.h"
 #include "Group.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "MovementPackets.h"
+#include "Opcodes.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
@@ -26,6 +29,8 @@
 #include "Log.h"
 #include "Config.h"
 #include "GameTime.h"
+#include "Random.h"
+#include <limits>
 #include "Fleet/CityLayer.h"
 #include "BotSwim.h"
 #include <unordered_map>
@@ -396,6 +401,8 @@ bool MeshIslandExit(Player* p, float maxYd, Position& out, int* islandPolys)
 
 // ---- SnapToGround -----------------------------------------------------------
 
+static bool JudgeGridBelow(Map* m, Player* p, float x, float y, float zHint, float& g);
+
 bool SnapToGround(Player* p, float x, float y, float& z)
 {
     if (!p)
@@ -419,11 +426,26 @@ bool SnapToGround(Player* p, float x, float y, float& z)
     // model under (x, y) it returns the grid's height however far below (Hall of Thanes: the floor at z 500, the grid at 0). Where the
     // navmesh has a walkable surface at the asked level, that surface is the ground: hot_faldrim (0.1.26 RC8) sent the tank's advance
     // steps to z 0, Detour found no polygon there, and the group stood 50-60 s twice while the tank refused the same step.
+    // In a dungeon the same holds for a grid a few yards under a floor model (JudgeGridBelow, as GroundZ judges it): the floor beside
+    // the gap is the ground, and grid with no walkable polygon on it is none; the asked height stays. Shadowfang Keep (bug 652, sfk652
+    // r9): GroundZ refused that filler, and move_to's SnapToGround right after put the goal back on it. The hunter's steps back went to
+    // 73.8-77.2 under the floors ("[move_detour] Scnhunter refused a step to (-193.6,2148.6,77.2): behind a wall").
     auto const far_below = [&](float found)
     {
         constexpr float kMaxDownwardSnapY = 40.0f;   // GroundZ's search depth
         if (found >= original - kMaxDownwardSnapY)
-            return false;
+        {
+            float g = found;
+            if (!JudgeGridBelow(m, p, x, y, original, g))
+            {
+                z = original;
+                return true;
+            }
+            if (g == found)
+                return false;
+            z = g;
+            return true;
+        }
         Position np;
         if (!NearestNavPoint(p, x, y, original, 3.0f, 6.0f, np))
             return false;
@@ -511,19 +533,60 @@ bool SnapToGround(Player* p, float x, float y, float& z)
 
 // ---- GroundZ ----------------------------------------------------------------
 
-// A height Map::GetHeight took from the terrain grid (no model under the probe) that lies well below the caller's z, on a dungeon map.
-// Under a dungeon's buildings the grid is filler, not ground: where the probe falls through a gap in the floor model it hands back the
-// grid however near it lies. SM Library (map 189, the hall floor at z 18.5 over a grid at 0): move targets at the edge of the entrance
-// hall's open middle came back at z 0 ("[ground] Scnmage move_to z hint=18.6 ground=0.0", smlibrary_loksey 0.1.28h), and in 0.1.28g
-// the tank and the priest stood at z 0.0 under the floor for ten minutes while the navmesh there lies at z 19-21. A gap of a few yards
-// is a step or a stair; more is not a floor the caller asked about.
-static bool GridFillerBelow(Map* m, Player* p, float x, float y, float zHint, float g)
+// A height Map::GetHeight took from the terrain grid (no model under the probe) that lies below the caller's z, on a dungeon map. Under a
+// dungeon's buildings the grid is filler, not ground: where the probe falls through a gap in the floor model it hands back the grid however
+// near it lies.
+//  - The floor beside the gap. Shadowfang Keep (map 33, bug 652): Rethilgore's room floor is a model at z 81.18 over the grid at 77.21,
+//    and the model has gaps (by the lever at -246.0,2130.7; at -234.2,2138.6). The navmesh there has both layers, joined by a walk
+//    route, so a move target at a gap that came back on the grid ("[ground] Scnhunter move_to z hint=80.3 ground=77.2") walked the
+//    group down under the room, where it stood and fought below the boss. Where the navmesh has a walkable surface within a step of the
+//    asked z and a few yards across, that surface is the floor nearest the hint, and its height is the answer: the path to (x, y) at that
+//    height ends on the floor beside the gap, not on the layer under it.
+//  - No floor at the asked level: the grid is ground only where the navmesh has a walkable polygon on it (a passage whose floor is the
+//    grid itself: Shadowfang Keep's corridor at 77.0). Anywhere else it is filler under the building or a layer mmap_closed_area closed.
+//    SM Library (map 189, the hall floor at z 18.5 over a grid at 0): move targets at the edge of the entrance hall's open middle came
+//    back at z 0 ("[ground] Scnmage move_to z hint=18.6 ground=0.0", smlibrary_loksey 0.1.28h), and in 0.1.28g the tank and the priest
+//    stood at z 0.0 under the floor for ten minutes while the navmesh there lies at z 19-21. Until sfk652 r9 a grid less than 6 y down
+//    was taken as a step or a stair, which sent bots under Shadowfang Keep's floors ("[ground] Scnpriest move_to z hint=79.8
+//    ground=73.9", "[ground] Scnrogue move_to z hint=78.7 ground=77.2", the hunter's [raid_los] step to 75.2 and its 5 s at 73.8, r8).
+//  - Filler near the asked height, or above it: a step asked at the bot's own height from a lower floor. Shadowfang Keep (sfk652 r10
+//    run 2): the priest in the corridor at 76.9 asked for (-204.8, 2113.5) at 76.9 (combat:opener_approach); there the hall floor is
+//    a model at 81.06 over the grid at 75.2. The grid answer was within a step of the hint, taken as ground, and the path's last point
+//    went onto it (PathGenerator's NormalizePath settles each point with UpdateAllowedPositionZ, which finds the grid under an asked
+//    point that lies under the floor model): the priest stood at 75.2, and the tank's [tank_sight] then walked the fight down to her.
+//    Grid with no walkable polygon on it is filler however near the hint it lies; the ground is then the navmesh floor over it near
+//    the asked height (closed layers have no walkable flag and are never found).
+// False when `g` is that filler and no ground at all; otherwise true, with `g` moved up to the floor at the asked level where there is one.
+// The same judgement serves a still bot's fall (HoverGap): over a gap in a floor model it does not fall to the grid.
+static bool JudgeGridBelow(Map* m, Player* p, float x, float y, float zHint, float& g)
 {
-    constexpr float kGridFillerGap = 6.0f;
-    if (!m->IsDungeon() || g >= zHint - kGridFillerGap)
-        return false;
+    constexpr float kStepDown = 1.5f;         // less below the hint than this is the ground under the asked spot
+    constexpr float kFloorAcross = 3.0f;      // how far beside the gap the floor may lie (the SFK gaps are 1-2 y from the floor's edge)
+    constexpr float kFloorUpDown = 2.0f;      // and how far above or below the asked z: the layer under the floor stays out of the box
+    constexpr float kOnGrid = 1.0f;           // a walkable polygon this near the grid's height at (x, y) makes the grid the ground
+    constexpr float kFloorOverUp = 6.0f;      // filler: a floor up to this far over the asked height (SFK hall 4.2 y over the corridor)
+    if (!m->IsDungeon())
+        return true;
     float const grid = m->GetGridHeight(p->GetPhaseShift(), x, y);
-    return grid > INVALID_HEIGHT && std::fabs(g - grid) < 0.05f;
+    if (grid <= INVALID_HEIGHT || std::fabs(g - grid) >= 0.05f)
+        return true;   // a model's surface: ground
+    Position floor;
+    if (g < zHint - kStepDown && NearestNavPoint(p, x, y, zHint, kFloorAcross, kFloorUpDown, floor) &&
+        floor.GetPositionZ() > g + kStepDown)
+    {
+        g = floor.GetPositionZ();
+        return true;
+    }
+    if (NearestNavPoint(p, x, y, g, kOnGrid, kOnGrid, floor))
+        return true;   // a passage on the grid itself
+    // Filler: the floor over it, from a step under the asked height to kFloorOverUp over it.
+    float const lo = std::max(zHint, g) - kFloorUpDown, hi = std::max(zHint, g) + kFloorOverUp;
+    if (NearestNavPoint(p, x, y, (lo + hi) * 0.5f, kFloorAcross, (hi - lo) * 0.5f, floor) && floor.GetPositionZ() > g + kStepDown)
+    {
+        g = floor.GetPositionZ();
+        return true;
+    }
+    return false;
 }
 
 float GroundZ(Player* p, float x, float y, float zHint, char const* where, bool* ok)
@@ -554,17 +617,21 @@ float GroundZ(Player* p, float x, float y, float zHint, char const* where, bool*
     // Map::GetHeight bounds only its vmap probe by the search distance: when that finds nothing it hands back the terrain grid's height
     // however far below it lies. Over a floating hall that is no ground at all (Hall of Thanes, the floor at z 500 and the grid at 0:
     // a stand point beside the boss came back at z 0, and the mage sent there left the hall and the run).
-    if (g <= INVALID_HEIGHT || g < zHint - kGroundProbeDown || GridFillerBelow(m, p, x, y, zHint, g))
+    if (g <= INVALID_HEIGHT || g < zHint - kGroundProbeDown || !JudgeGridBelow(m, p, x, y, zHint, g))
         return zHint;
     if (ok)
         *ok = true;
 
     if (std::fabs(g - zHint) > 1.0f)
     {
+        // Once a minute per bot (25,600 lines an hour at every 10 s, stress3fix 12-09). Map threads run this side by side:
+        // the table is locked (it was not, and a rehash on one thread under a lookup on another is a crash).
+        static std::mutex s_groundLogMx;
         static std::unordered_map<uint64, uint32> s_groundLogAt;
         uint32 const now = GameTime::GetGameTimeMS();
+        std::lock_guard<std::mutex> groundLock(s_groundLogMx);
         uint32& at = s_groundLogAt[p->GetGUID().GetCounter()];
-        if (at == 0 || now - at >= 10000u)
+        if (at == 0 || now - at >= 60000u)
         {
             at = now ? now : 1u;
             TC_LOG_INFO("playerbot.v2", "[ground] {} {} z hint={:.1f} ground={:.1f}",
@@ -594,9 +661,38 @@ bool ProbeGround(Player* p, float x, float y, float zHint, float& out)
     {
         g = INVALID_HEIGHT;   // BIH churn race (see SnapToGround)
     }
-    if (g <= INVALID_HEIGHT || g < zHint - kProbeDown || GridFillerBelow(m, p, x, y, zHint, g))   // the terrain grid far below (see GroundZ)
+    if (g <= INVALID_HEIGHT || g < zHint - kProbeDown || !JudgeGridBelow(m, p, x, y, zHint, g))   // the terrain grid under a floor (see GroundZ)
         return false;
     out = g;
+    return true;
+}
+
+bool UnderModelFloor(Player* p, float& floorZ)
+{
+    if (!p || !p->IsInWorld())
+        return false;
+    Map* m = p->GetMap();
+    if (!m || !m->IsDungeon())
+        return false;
+    float const x = p->GetPositionX(), y = p->GetPositionY(), z = p->GetPositionZ();
+    float const grid = m->GetGridHeight(p->GetPhaseShift(), x, y);
+    if (grid <= INVALID_HEIGHT || std::fabs(z - grid) > 0.5f)
+        return false;   // not standing on the grid
+    constexpr float kAbove = 1.5f, kUpTo = 8.0f;
+    float h = INVALID_HEIGHT;
+    try
+    {
+        // From kUpTo above it down to kAbove above it: a model's surface there is a floor over its head (GetHeight returns the higher of
+        // the grid and the model; the grid is under it).
+        h = m->GetHeight(p->GetPhaseShift(), x, y, z + kUpTo, /*vmap*/ true, kUpTo - kAbove);
+    }
+    catch (...)
+    {
+        return false;   // BIH churn race (see SnapToGround)
+    }
+    if (h <= INVALID_HEIGHT || h < z + kAbove || std::fabs(h - grid) < 0.05f)
+        return false;
+    floorZ = h;
     return true;
 }
 
@@ -1019,10 +1115,19 @@ bool HoverGap(Player* p, float minGap, float maxGap, float& ground)
     float const y = p->GetPositionY();
     float const z = p->GetPositionZ();
     ground = p->GetMapHeight(x, y, z + 0.5f, true, maxGap + 1.0f);
-    if (ground <= INVALID_HEIGHT)
+    // Over a gap in a dungeon's floor model the answer is the terrain grid under the building (sfk652 r7: the mage on the stairs at 80.6
+    // dropped 6.9 y onto the layer under the corridor): JudgeGridBelow puts the ground on the floor beside the gap, or there is none.
+    if (ground <= INVALID_HEIGHT || !JudgeGridBelow(p->GetMap(), p, x, y, z, ground))
         return false;
     float const gap = z - ground;
     if (gap < minGap || gap > maxGap)
+        return false;
+    // A bot a little under a walkable surface (an arched bridge: the move it came by ran a straight line under the arch) is in that
+    // surface, not over the floor below it: the search from half a yard over its head passes through the bridge and finds the hall
+    // 12 y under it. Searched again from 3 y higher, the bridge is found; the bot is not hanging in the air and must not be dropped
+    // through it (UBRS bridges by the Rookery, row 676 "bots fall off the bridges to the lower level": dev 11 Dec, a priest at z 115.5
+    // under the south bridge's deck at 118.1 was "12.1 y over the ground" and dropped).
+    if (float const over = p->GetMapHeight(x, y, z + 3.0f, true, maxGap + 4.0f); over > INVALID_HEIGHT && over > ground + 1.0f && over > z - minGap)
         return false;
     // On deep water a bot's z is the surface (WATER_WALK: IsInWater() is false there), and the floor is the lake bed: that is a swim,
     // not a fall (a BG river: the bot sank to the bed and drowned).
@@ -1050,7 +1155,7 @@ bool SettleToGround(Player* p, float minGap, float maxGap)
 
 // ---- SwimLevel / UpdateSwimState -------------------------------------------
 
-bool SwimLevel(Player* p, float x, float y, float zHint, float& swimZ)
+bool SwimLevel(Player* p, float x, float y, float zHint, float& swimZ, float keepMargin)
 {
     if (!p || !p->IsInWorld())
         return false;
@@ -1078,7 +1183,7 @@ bool SwimLevel(Player* p, float x, float y, float zHint, float& swimZ)
     // A liquid that hurts is not swum: the flee and refuse rules deal with it.
     if (LiquidCanHurt(ld))
         return false;
-    if (!Swim::IsDeep(ld.level, floor_z, p->GetCollisionHeight()) || Swim::AskedFromAbove(zHint, ld.level))
+    if (!Swim::IsDeep(ld.level, floor_z, Swim::DeepNeeded(p->GetCollisionHeight(), keepMargin)) || Swim::AskedFromAbove(zHint, ld.level))
         return false;
     swimZ = Swim::SwimZ(ld.level, p->GetCollisionHeight());
     return true;
@@ -1089,8 +1194,16 @@ void UpdateSwimState(Player* p)
     if (!p || !p->IsInWorld() || p->IsBeingTeleported())
         return;
     bool const flagged = p->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
-    // Cheap first: no liquid at all here (the status the core keeps from the last relocation) and not swimming.
-    if (!flagged && p->GetLiquidStatus() == LIQUID_MAP_NO_WATER)
+    // What the viewers were last told (the start / stop swim packets below). The flag can also go without a packet: a teleport resets
+    // a player's movement flags (a real client sends its new state; a bot has none), and so do a flight or hover aura. In swimexit
+    // r3 (11 Dec) both bots logged "starts swimming" twice in a row in the lake with no stop between, and a bot whose flag went that
+    // way kept swimming in the viewers' eyes on land (row 677). Tell them, and log where it happened.
+    static std::unordered_map<uint64, bool> s_toldSwimming;
+    if (s_toldSwimming.size() > 8192)
+        s_toldSwimming.clear();
+    bool& told = s_toldSwimming[p->GetGUID().GetCounter()];
+    // Cheap first: no liquid at all here (the status the core keeps from the last relocation), not swimming and not told so.
+    if (!flagged && !told && p->GetLiquidStatus() == LIQUID_MAP_NO_WATER)
         return;
 
     // Twice a second per bot is enough: the flag only changes the animation and the speed of the next spline. World thread only.
@@ -1106,12 +1219,48 @@ void UpdateSwimState(Player* p)
     // A ghost walks the lake bed to its corpse (no breath, no drowning); flying, a taxi, a ship, a vehicle and water walking keep
     // their own movement.
     bool const deep = p->IsAlive() && !p->IsFlying() && !p->IsInFlight() && !p->GetTransport() && !p->GetVehicle() &&
-        !p->HasAuraType(SPELL_AURA_WATER_WALK) && !p->HasAuraType(SPELL_AURA_HOVER) && SwimLevel(p, x, y, z, swimZ);
+        !p->HasAuraType(SPELL_AURA_WATER_WALK) && !p->HasAuraType(SPELL_AURA_HOVER) &&
+        SwimLevel(p, x, y, z, swimZ, flagged ? Swim::kSwimExitMargin : 0.0f);
+    if (told && !flagged)
+    {
+        static uint32 s_lostLogged = 0;
+        if (s_lostLogged++ < 300)
+            TC_LOG_INFO("playerbot.v2", "[swim] {} lost its swimming flag without a stop at ({:.1f},{:.1f},{:.1f}), generator {}, {}",
+                        p->GetName(), x, y, z, uint32(p->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+                        deep ? "still in deep water (swims on)" : "out of the water: stop sent");
+        if (!deep)
+        {
+            WorldPackets::Movement::MoveSplineSetFlag packet(SMSG_MOVE_SPLINE_STOP_SWIM);
+            packet.MoverGUID = p->GetGUID();
+            p->SendMessageToSet(packet.Write(), true);
+            told = false;
+        }
+    }
     if (p->SetSwim(deep))
     {
-        static uint32 s_flagLogged = 0;
-        if (s_flagLogged++ < 500)
-            TC_LOG_INFO("playerbot.v2", "[swim] {} {} swimming at ({:.1f},{:.1f},{:.1f})", p->GetName(), deep ? "starts" : "stops", x, y, z);
+        told = deep;
+        // A move in flight was sent with the old state: launched in the water it goes on at swim speed after the bot is out, and the
+        // viewers kept seeing it swim up the bank and along the shore (Discord bugru 12-04, row 677: "after swimming with bots they
+        // keep moving as if they still swim"). A player's own client changes its speed the moment it leaves the water. The same as a
+        // speed change: the follow, chase and point generators send the rest of the move again, now with the speed and state of land
+        // (or of water, going in). A route spline is replaced by the bot's next step of its walk.
+        bool const moving = !p->movespline->Finalized();
+        if (moving)
+            p->GetMotionMaster()->PropagateSpeedChange();
+        // At most 6 lines a minute per bot. A cap of 500 lines for the whole server was spent in the first 12 minutes after a start
+        // (dev 11 Dec) and the swim test half an hour later had none.
+        static std::unordered_map<uint64, std::pair<uint32, uint32>> s_flagLog;   // bot -> (minute start, lines in it)
+        if (s_flagLog.size() > 8192)
+            s_flagLog.clear();
+        auto& [logFrom, logCount] = s_flagLog[p->GetGUID().GetCounter()];
+        if (!logFrom || now - logFrom >= 60000u)
+        {
+            logFrom = now ? now : 1u;
+            logCount = 0;
+        }
+        if (logCount++ < 6)
+            TC_LOG_INFO("playerbot.v2", "[swim] {} {} swimming at ({:.1f},{:.1f},{:.1f}){}", p->GetName(), deep ? "starts" : "stops", x, y, z,
+                        moving ? Trinity::StringFormat(" moving, generator {}", uint32(p->GetMotionMaster()->GetCurrentMovementGeneratorType())) : "");
     }
     if (!deep)
         return;
@@ -1158,6 +1307,305 @@ void UpdateSwimState(Player* p)
     if (s_settleLogged++ < 500)
         TC_LOG_INFO("playerbot.v2", "[swim_settle] {} at ({:.1f},{:.1f}) z {:.1f} -> {:.1f} ({})", p->GetName(), x, y, z, swimZ,
                     z < swimZ ? "up from the floor" : "down from the surface");
+}
+
+// ---- LaunchRoute / travel jumps ---------------------------------------------
+
+namespace {
+
+// The route a headless bot runs as one spline, and a travel jump in the air. World thread only.
+//
+// MotionMaster::LaunchMoveSpline does not start the spline at once: it adds a GenericMovementGenerator that launches it at the unit's
+// next motion master update. Right after the call, movespline is still the old spline (the route before, or the finished one of a bot
+// that stood). So the id of a new spline is learnt at the first look after it started (SplineIsOurs), never read at the launch: read
+// there, it was the old id, the next UpdateTravelJump saw "another spline" and forgot the route, and no bot ever jumped (dev 11 Dec:
+// 0 [travel_jump] lines in a whole Playerbot.log at TravelJumpsPerMinute 3).
+struct RouteRun
+{
+    uint32 splineId = 0;             // 0 until the route spline is seen running
+    uint32 priorId = 0;              // the spline that ran when the route was asked for
+    uint32 launchMs = 0;
+    std::vector<G3D::Vector3> pts;
+    bool run = true;
+    uint32 lastCheckMs = 0;
+    uint32 lastJumpMs = 0;
+    bool inAir = false;
+    uint32 jumpSplineId = 0;         // 0 until the jump spline is seen running
+    uint32 jumpPriorId = 0;
+    G3D::Vector3 jumpLand;
+    float jumpLen = 0.0f;
+    std::vector<G3D::Vector3> after;
+    bool afterRun = true;
+};
+
+// A spline that started after `priorId` and ends where we sent the bot (2D, within 1 y).
+bool SplineIsOurs(Player const* p, uint32 priorId, G3D::Vector3 const& dest)
+{
+    if (p->movespline->Finalized() || p->movespline->GetId() == priorId || !p->movespline->Initialized())
+        return false;
+    G3D::Vector3 const& end = p->movespline->FinalDestination();
+    return (end.x - dest.x) * (end.x - dest.x) + (end.y - dest.y) * (end.y - dest.y) <= 1.0f;
+}
+
+// How long a spline asked for may take to start: the generator launches it at the bot's next update (a world tick or two).
+constexpr uint32 kSplineStartMs = 1500;
+
+std::unordered_map<uint64, RouteRun>& RouteRuns()
+{
+    static std::unordered_map<uint64, RouteRun> s_runs;
+    return s_runs;
+}
+
+float TravelJumpsPerMinute()
+{
+    static float const s_rate = std::clamp(float(sConfigMgr->GetFloatDefault("Playerbot.World.TravelJumpsPerMinute", 0.0f, true)), 0.0f, 30.0f);
+    return s_rate;
+}
+
+// A player's jump: up at 7.96 y/s under the client's gravity, so 0.825 s in the air and 1.64 y high at the top.
+constexpr float kJumpAirSec = 0.825f;
+constexpr uint32 kJumpGapMs = 4000;       // no second jump within 4 s
+constexpr float kJumpMaxTurn = 0.35f;     // the jumped stretch turns by at most 20 degrees
+constexpr float kJumpMaxRise = 1.0f;      // and rises or falls by at most 1 y
+constexpr float kJumpRunAfter = 5.0f;     // and leaves at least 5 y of the route to run after it
+
+void LaunchRouteSpline(Player* p, std::vector<G3D::Vector3> const& pts, bool run)
+{
+    p->GetMotionMaster()->LaunchMoveSpline([pts, run](Movement::MoveSplineInit& init)
+    {
+        init.MovebyPath(pts);
+        init.SetWalk(!run);
+    }, 0, MOTION_PRIORITY_NORMAL, WAYPOINT_MOTION_TYPE);
+}
+
+// Where along the route the bot stands: the segment whose line is nearest (2D) and the point on it.
+bool RouteProgress(std::vector<G3D::Vector3> const& pts, float x, float y, size_t& seg, G3D::Vector3& at)
+{
+    float best = std::numeric_limits<float>::max();
+    for (size_t i = 0; i + 1 < pts.size(); ++i)
+    {
+        G3D::Vector3 const& a = pts[i];
+        G3D::Vector3 const& b = pts[i + 1];
+        float const dx = b.x - a.x, dy = b.y - a.y;
+        float const len2 = dx * dx + dy * dy;
+        float t = len2 > 0.0001f ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0.0f;
+        t = std::clamp(t, 0.0f, 1.0f);
+        G3D::Vector3 const q(a.x + dx * t, a.y + dy * t, a.z + (b.z - a.z) * t);
+        float const d2 = (q.x - x) * (q.x - x) + (q.y - y) * (q.y - y);
+        if (d2 < best)
+        {
+            best = d2;
+            seg = i;
+            at = q;
+        }
+    }
+    return best <= 3.0f * 3.0f;   // more than 3 y off its own route: the spline is not this route any more
+}
+
+} // namespace
+
+void LaunchRoute(Player* p, std::vector<G3D::Vector3>&& pts, bool run)
+{
+    if (!p)
+        return;
+    if (TravelJumpsPerMinute() <= 0.0f)
+    {
+        LaunchRouteSpline(p, pts, run);
+        return;
+    }
+    auto& runs = RouteRuns();
+    if (runs.size() > 4096)
+        runs.clear();
+    RouteRun& r = runs[p->GetGUID().GetCounter()];
+    if (r.inAir && !p->movespline->Finalized() && p->movespline->GetId() == r.jumpSplineId)
+    {
+        // in the air: this is the route from where it lands (the first point is its place now, the spline puts the real one there)
+        r.after = std::move(pts);
+        r.afterRun = run;
+        return;
+    }
+    r.inAir = false;
+    r.after.clear();
+    r.priorId = p->movespline->GetId();
+    r.splineId = 0;
+    r.launchMs = GameTime::GetGameTimeMS();
+    LaunchRouteSpline(p, pts, run);
+    r.pts = std::move(pts);
+    r.run = run;
+}
+
+void UpdateTravelJump(Player* p)
+{
+    float const rate = TravelJumpsPerMinute();
+    if (rate <= 0.0f || !p || !p->IsInWorld())
+        return;
+    auto& runs = RouteRuns();
+    auto it = runs.find(p->GetGUID().GetCounter());
+    if (it == runs.end() || it->second.inAir)
+        return;
+    RouteRun& r = it->second;
+    uint32 const now = GameTime::GetGameTimeMS();
+    if (!r.splineId)
+    {
+        if (r.pts.size() >= 2 && SplineIsOurs(p, r.priorId, r.pts.back()))
+            r.splineId = p->movespline->GetId();   // the route has started
+        else
+        {
+            // not started yet: wait for it, unless another spline took over or it never came
+            if ((!p->movespline->Finalized() && p->movespline->GetId() != r.priorId) || now - r.launchMs > kSplineStartMs)
+                runs.erase(it);
+            return;
+        }
+    }
+    if (p->movespline->Finalized() || p->movespline->GetId() != r.splineId)
+    {
+        runs.erase(it);   // the route is over or something else moves the bot now
+        return;
+    }
+    uint32 const dt = r.lastCheckMs ? std::min<uint32>(now - r.lastCheckMs, 1000u) : 0u;
+    r.lastCheckMs = now;
+    if (dt == 0 || (r.lastJumpMs && now - r.lastJumpMs < kJumpGapMs) || !r.run)
+        return;
+    if (!p->IsAlive() || p->IsInCombat() || p->IsInWater() || p->IsFlying() || p->IsFalling() || p->IsInFlight() || p->GetTransport() ||
+        p->GetVehicle() || p->HasUnitState(UNIT_STATE_NOT_MOVE) || p->IsNonMeleeSpellCast(false) || p->HasUnitMovementFlag(MOVEMENTFLAG_WALKING))
+        return;
+    // Poisson at the configured rate per minute of running
+    if (rand_norm() >= 1.0 - std::exp(-double(rate) / 60.0 * double(dt) / 1000.0))
+        return;
+
+    size_t seg = 0;
+    G3D::Vector3 at;
+    if (!RouteProgress(r.pts, p->GetPositionX(), p->GetPositionY(), seg, at))
+        return;
+    float const jumpLen = p->GetSpeed(MOVE_RUN) * kJumpAirSec;
+    // Walk the route on from here for jumpLen yards: the landing spot, and the stretch must stay straight.
+    float left = jumpLen;
+    G3D::Vector3 from = at;
+    float const heading = std::atan2(r.pts[seg + 1].y - at.y, r.pts[seg + 1].x - at.x);
+    size_t landSeg = seg;
+    G3D::Vector3 land;
+    bool found = false;
+    for (size_t i = seg; i + 1 < r.pts.size(); ++i)
+    {
+        G3D::Vector3 const& b = r.pts[i + 1];
+        float const len = std::hypot(b.x - from.x, b.y - from.y);
+        if (len > 0.05f && std::fabs(Position::NormalizeOrientation(std::atan2(b.y - from.y, b.x - from.x) - heading + float(M_PI)) - float(M_PI)) > kJumpMaxTurn)
+            return;
+        if (len >= left)
+        {
+            float const t = left / len;
+            land = G3D::Vector3(from.x + (b.x - from.x) * t, from.y + (b.y - from.y) * t, from.z + (b.z - from.z) * t);
+            landSeg = i;
+            found = true;
+            break;
+        }
+        left -= len;
+        from = b;
+    }
+    if (!found)
+        return;
+    float runAfter = std::hypot(r.pts[landSeg + 1].x - land.x, r.pts[landSeg + 1].y - land.y);
+    for (size_t i = landSeg + 1; i + 1 < r.pts.size() && runAfter < kJumpRunAfter; ++i)
+        runAfter += std::hypot(r.pts[i + 1].x - r.pts[i].x, r.pts[i + 1].y - r.pts[i].y);
+    if (runAfter < kJumpRunAfter || std::fabs(land.z - p->GetPositionZ()) > kJumpMaxRise)
+        return;
+
+    Map* m = p->GetMap();
+    if (!m)
+        return;
+    float groundLand = INVALID_HEIGHT, groundMid = INVALID_HEIGHT;
+    float const mx = (p->GetPositionX() + land.x) * 0.5f, my = (p->GetPositionY() + land.y) * 0.5f, mz = (p->GetPositionZ() + land.z) * 0.5f;
+    try
+    {
+        groundLand = m->GetHeight(p->GetPhaseShift(), land.x, land.y, land.z + 2.0f, true, 5.0f);
+        groundMid = m->GetHeight(p->GetPhaseShift(), mx, my, mz + 2.0f, true, 5.0f);
+    }
+    catch (...)
+    {
+        return;   // BIH churn race (see SnapToGround)
+    }
+    // Solid ground under the landing and under the middle of the arc (no gap or drop to clear), no water there, and a clear arc.
+    if (groundLand <= INVALID_HEIGHT || std::fabs(groundLand - land.z) > 0.6f || groundMid <= INVALID_HEIGHT || std::fabs(groundMid - mz) > 1.5f)
+        return;
+    land.z = groundLand;
+    ZLiquidStatus const wet = m->GetLiquidStatus(p->GetPhaseShift(), land.x, land.y, land.z, map_liquidHeaderTypeFlags::AllLiquids, nullptr,
+                                                 p->GetCollisionHeight());
+    if (wet != LIQUID_MAP_NO_WATER && wet != LIQUID_MAP_ABOVE_WATER)
+        return;
+    if (!p->IsWithinLOS(land.x, land.y, land.z + 2.0f) || !p->IsWithinLOS(mx, my, mz + 3.2f))
+        return;
+
+    std::vector<G3D::Vector3> after;
+    after.reserve(r.pts.size() - landSeg + 1);
+    after.push_back(land);
+    for (size_t i = landSeg + 1; i < r.pts.size(); ++i)
+        after.push_back(r.pts[i]);
+
+    float const height = Movement::gravity * kJumpAirSec * kJumpAirSec / 8.0f;
+    float const speedXY = std::hypot(land.x - p->GetPositionX(), land.y - p->GetPositionY()) / kJumpAirSec;
+    p->GetMotionMaster()->LaunchMoveSpline([land, height, speedXY](Movement::MoveSplineInit& init)
+    {
+        init.MoveTo(land.x, land.y, land.z, /*generatePath*/ false);
+        init.SetParabolic(height, 0);
+        init.SetVelocity(speedXY);
+    }, 0, MOTION_PRIORITY_NORMAL, WAYPOINT_MOTION_TYPE);
+    // The jump starts at the bot's next update (see RouteRun); FinishTravelJump sees it start, logs it, and runs the rest on landing.
+    r.inAir = true;
+    r.jumpPriorId = r.splineId;
+    r.jumpSplineId = 0;
+    r.jumpLand = land;
+    r.jumpLen = jumpLen;
+    r.launchMs = now;
+    r.after = std::move(after);
+    r.afterRun = r.run;
+    r.lastJumpMs = now ? now : 1u;
+}
+
+void FinishTravelJump(Player* p)
+{
+    if (!p || TravelJumpsPerMinute() <= 0.0f)
+        return;
+    auto& runs = RouteRuns();
+    auto it = runs.find(p->GetGUID().GetCounter());
+    if (it == runs.end() || !it->second.inAir)
+        return;
+    RouteRun& r = it->second;
+    if (!r.jumpSplineId)
+    {
+        if (SplineIsOurs(p, r.jumpPriorId, r.jumpLand))
+        {
+            r.jumpSplineId = p->movespline->GetId();   // in the air now
+            // One line per jump; the rate is bounded by the config (at most 30 per bot-minute of running, one per 4 s).
+            TC_LOG_INFO("playerbot.v2", "[travel_jump] {} jumps {:.1f} y along its route at ({:.1f},{:.1f},{:.1f}) -> ({:.1f},{:.1f},{:.1f})",
+                p->GetName(), r.jumpLen, p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), r.jumpLand.x, r.jumpLand.y,
+                r.jumpLand.z);
+            return;
+        }
+        // not in the air yet: wait for the jump, unless another spline took over or it never came (the route runs on as it was)
+        uint32 const now = GameTime::GetGameTimeMS();
+        if ((p->movespline->GetId() != r.jumpPriorId) || now - r.launchMs > kSplineStartMs)
+            runs.erase(it);
+        return;
+    }
+    if (p->movespline->GetId() != r.jumpSplineId)
+    {
+        runs.erase(it);   // a fight, a stop or a teleport took over in the air: its own movement goes on
+        return;
+    }
+    if (!p->movespline->Finalized())
+        return;
+    // landed: the rest of the route at once, so the run goes on without a stand
+    r.inAir = false;
+    std::vector<G3D::Vector3> after = std::move(r.after);
+    bool const run = r.afterRun;
+    r.after.clear();
+    if (after.size() < 2 || !p->IsAlive())
+    {
+        runs.erase(it);
+        return;
+    }
+    after.front() = G3D::Vector3(p->GetPositionX(), p->GetPositionY(), p->GetPositionZ());
+    LaunchRoute(p, std::move(after), run);
 }
 
 // ---- PostTeleportSnap -------------------------------------------------------

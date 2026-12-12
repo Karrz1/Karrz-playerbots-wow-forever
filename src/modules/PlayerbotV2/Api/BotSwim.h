@@ -39,6 +39,19 @@ inline bool IsDeep(float level, float floor_z, float collision_height)
     return level - floor_z > collision_height;
 }
 
+// A bot already swimming stops only once the water is this much shallower than its height. Without the margin a bot swimming over a
+// shelf whose depth is about its height switched between swim and walk every second or two (swimexit r3, 11 Dec, Lake Everstill by
+// Lakeshire: Zindle and Otti, "starts swimming" / "stops swimming" six times a minute going out), and each switch re-sent its move.
+constexpr float kSwimExitMargin = 0.6f;
+
+// The depth that counts as deep, less `keep_margin` for a bot already swimming; never so shallow that its swim z lies under the floor.
+inline float DeepNeeded(float collision_height, float keep_margin)
+{
+    if (keep_margin <= 0.0f)
+        return collision_height;
+    return std::max(collision_height - keep_margin, std::min(collision_height, SwimDepth(collision_height) + 0.2f));
+}
+
 // The asked z is from above the water (a bridge, a pier, a deck, a ledge over a pool): not a goal in the water.
 constexpr float kAboveSurfaceAsk = 3.0f;
 inline bool AskedFromAbove(float ask_z, float level)

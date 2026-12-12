@@ -402,6 +402,10 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
 
         uint32 newPetIndex = std::distance(petStable->ActivePets.begin(), activePetItr);
 
+        // Cancel the previous load while its stable identity still matches the old pet.
+        if (petStable->CurrentPetIndex && !owner->GetPetGUID().IsEmpty())
+            owner->RemovePet(nullptr, PET_SAVE_NOT_IN_SLOT);
+
         petStable->SetCurrentActivePetIndex(newPetIndex);
     }
 
@@ -447,8 +451,8 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
             // The owner's pet guid was assigned synchronously when the load began, before the pet
             // entered the world. Release it so the parked-pet retry can resummon — a dangling guid
             // would block ResummonPetTemporaryUnSummonedIfAny until relog or manual summon. This is
-            // a no-op if a newer pet already claimed the slot or RemovePet already cleared it.
-            if (ownerValid)
+            // RemovePet already detached a cancelled load. Only its callback may delete it.
+            if (ownerValid && !m_removed)
                 owner->SetMinion(this, false);
 
             delete this;
@@ -559,9 +563,53 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         // must be after SetMinion (owner guid check)
         LoadTemplateImmunities(0);
         m_loading = false;
+
+        // Revive Pet was cast while this dead pet was still loading (see Spell::EffectResurrectPet)
+        if (m_pendingRevivePct >= 0)
+        {
+            int32 healthPct = m_pendingRevivePct;
+            m_pendingRevivePct = -1;
+            if (!IsAlive())
+                ReviveFromSpell(owner, healthPct, false);
+        }
     });
 
     return true;
+}
+
+void Pet::ReviveFromSpell(Player* owner, int32 healthPct, bool reposition)
+{
+    // If player did have a pet before reviving, teleport it
+    if (reposition)
+    {
+        // Reposition the pet's corpse before reviving so as not to grab aggro
+        // We can use a different, more accurate version of GetClosePoint() since we have a pet
+        float x, y, z; // Will be used later to reposition the pet if we have one
+        owner->GetClosePoint(x, y, z, GetCombatReach(), PET_FOLLOW_DIST, GetFollowAngle());
+        NearTeleportTo(x, y, z, owner->GetOrientation());
+        Relocate(x, y, z, owner->GetOrientation()); // This is needed so SaveStayPosition() will get the proper coords.
+    }
+
+    ReplaceAllDynamicFlags(UNIT_DYNFLAG_NONE);
+    RemoveUnitFlag(UNIT_FLAG_SKINNABLE);
+    setDeathState(ALIVE);
+    ClearUnitState(UNIT_STATE_ALL_ERASABLE);
+    SetHealth(CountPctFromMaxHealth(healthPct));
+
+    // Reset things for when the AI to takes over
+    if (CharmInfo* ci = GetCharmInfo())
+    {
+        // In case the pet was at stay, we don't want it running back
+        ci->SaveStayPosition();
+        ci->SetIsAtStay(ci->HasStayCommand());
+
+        ci->SetIsFollowing(false);
+        ci->SetIsCommandAttack(false);
+        ci->SetIsCommandFollow(false);
+        ci->SetIsReturning(false);
+    }
+
+    SavePetToDB(PET_SAVE_AS_CURRENT);
 }
 
 void Pet::SavePetToDB(PetSaveMode mode)
@@ -627,6 +675,17 @@ void Pet::SavePetToDB(PetSaveMode mode)
     // current/stable/not_in_slot
     if (mode != PET_SAVE_AS_DELETED)
     {
+        // Only the stable's current pet is written back: the stable entry filled below belongs to it. A pet that is not it (a
+        // stray or still-loading pet reached from another path) is logged and left unsaved instead of failing an assertion
+        // that stopped the whole worldserver.
+        PetStable::PetInfo const* stableCurrentPet = owner->GetPetStable()->GetCurrentPet();
+        if (!stableCurrentPet || stableCurrentPet->PetNumber != m_charmInfo->GetPetNumber())
+        {
+            TC_LOG_ERROR("entities.pet", "Pet::SavePetToDB: pet number {} (entry {}) of {} is not the stable's current pet ({}), not saved",
+                m_charmInfo->GetPetNumber(), GetEntry(), owner->GetName(), stableCurrentPet ? int64(stableCurrentPet->PetNumber) : int64(-1));
+            return;
+        }
+
         ObjectGuid::LowType ownerLowGUID = GetOwnerGUID().GetCounter();
         trans = CharacterDatabase.BeginTransaction();
         // remove current data
@@ -638,7 +697,6 @@ void Pet::SavePetToDB(PetSaveMode mode)
         // save pet
         std::string actionBar = GenerateActionBarData();
 
-        ASSERT(owner->GetPetStable()->GetCurrentPet() && owner->GetPetStable()->GetCurrentPet()->PetNumber == m_charmInfo->GetPetNumber());
         FillPetInfo(owner->GetPetStable()->GetCurrentPet(), owner->GetTemporaryPetReactState());
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_PET);
@@ -753,7 +811,7 @@ void Pet::setDeathState(DeathState s)                       // overwrite virtual
         // reacts to the happiness *level* on its 12 s tick, an exempt death costs no loyalty either.
         // `IsInWorld()` keeps the penalty off the load path: LoadFromDB revives a pet that was saved
         // dead by going through JUST_DIED -> CORPSE, which is not a death that just happened.
-        if (HasHappiness() && IsInWorld() && !GetMap()->IsBattlegroundOrArena())
+        if (HasHappiness() && IsHappinessOn() && IsInWorld() && !GetMap()->IsBattlegroundOrArena())
             ModifyPower(POWER_HAPPINESS, -HAPPINESS_MAX / 3);
     }
     else if (getDeathState() == ALIVE)
@@ -830,9 +888,13 @@ void Pet::Update(uint32 diff)
             }
 
             // Classic 1.60: hunter pets slowly lose happiness, 1.5 times as fast in combat (VMaNGOS Pet::LooseHappiness)
+            // Rate.PetHappiness.Decay = 0 turns happiness off (the client is told PetHappinessEnabled = false and cannot
+            // show it): the pet is held at full, like a bot's pet, so a pet saved or tamed unhappy cannot lose loyalty.
             if (HasHappiness())
             {
-                if (Player const* owner = GetOwner(); owner && owner->GetSession() && owner->GetSession()->IsBot())
+                if (!IsHappinessOn())
+                    SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                else if (Player const* owner = GetOwner(); owner && owner->GetSession() && owner->GetSession()->IsBot())
                     SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
                 else if (m_happinessTimer > diff)
                     m_happinessTimer -= diff;
@@ -1074,9 +1136,15 @@ Pet::HappinessState Pet::GetHappinessState() const
     return CONTENT;
 }
 
+bool Pet::IsHappinessOn()
+{
+    return sWorld->getRate(RATE_PET_HAPPINESS_DECAY) > 0.0f;
+}
+
 float Pet::GetHappinessDamageMod() const
 {
-    if (!HasHappiness())
+    // With happiness off the pet is held at full; it gets no happy bonus either
+    if (!HasHappiness() || !IsHappinessOn())
         return 1.0f;
 
     switch (GetHappinessState())
@@ -1530,6 +1598,10 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
         SetCreateStat(STAT_STAMINA, 25);
         SetCreateStat(STAT_INTELLECT, 28);
     }
+
+    // WoW Forever hotfix 8 Dec 2026: hunter pets and warlock demons have 25% more base health (Pet::FOREVER_PET_HEALTH_MOD)
+    if (petType == HUNTER_PET || (petType == SUMMON_PET && GetOwner()->GetClass() == CLASS_WARLOCK))
+        SetCreateHealth(std::max(1u, uint32(GetCreateHealth() * Pet::FOREVER_PET_HEALTH_MOD + 0.5f)));
 
     // Power
     SetPowerType(powerType, true, true);

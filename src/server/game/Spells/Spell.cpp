@@ -3060,7 +3060,11 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
         {
             if (Unit* unitCaster = spell->m_caster->ToUnit())
             {
-                unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
+                // A spell that only threatens on a miss (Pick Pocket, Mind Soothe, Soothe Animal) does not engage the target when it lands,
+                // here as in PreprocessTarget: a picked pocket put the mob in combat with the unseen rogue, so Sap then failed ("target is
+                // in combat") and the mob ran at the rogue from afar once Stealth ended (Discord 12-07, dmnyks).
+                if (!NoCombatOnHit(spell->m_spellInfo, MissCondition))
+                    unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
 
                 if (spell->m_spellInfo->HasAttribute(SPELL_ATTR6_TAPS_IMMEDIATELY))
                     if (Creature* targetCreature = unit->ToCreature())
@@ -3276,6 +3280,13 @@ SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, TargetInfo& hitInfo)
             hitInfo.AuraDuration = *m_spellValue->Duration;
         else
             hitInfo.AuraDuration = Aura::CalcMaxDuration(m_spellInfo, origCaster, &m_powerCost);
+
+        // Classic: a passive aura put on by an item lasts while the item is worn, even if its spell has a duration. The Green Tower's
+        // equip spell 18097 (1% on being struck -> 17154) has a 30 s duration in the client data, so it fell off 30 s after equipping
+        // and the shield never procced again (row 681, greentower-1211 r2). vMaNGOS makes the same aura permanent (SpellAuraHolder,
+        // passive without a visual). 18097 is the only passive item spell with a set duration in the 1.60 data.
+        if (!m_castItemGUID.IsEmpty() && m_spellInfo->IsPassive() && hitInfo.AuraDuration > 0)
+            hitInfo.AuraDuration = -1;
 
         // unit is immune to aura if it was diminished to 0 duration
         if (!hitInfo.Positive && !unit->ApplyDiminishingToDuration(m_spellInfo, hitInfo.AuraDuration, origCaster, diminishLevel))
@@ -6112,8 +6123,9 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             if ((IsAutoRepeat() || m_spellInfo->CategoryId == 76) && !m_caster->ToUnit()->isAttackReady(RANGED_ATTACK))
                 return SPELL_FAILED_DONT_REPORT;
 
-            // Classic 1.60: Auto Shot waits for its half-second wind-up like it waits for the swing timer (queued, shot on a later update)
-            if (m_spellInfo->Id == ClassicAutoShot::SpellId && !m_caster->ToUnit()->IsClassicAutoShotWindupDone())
+            // Classic 1.60: Auto Shot and a wand's Shoot wait for their half-second wind-up like they wait for the swing timer (queued,
+            // shot on a later update)
+            if (ClassicAutoShot::HasWindup(m_spellInfo->Id) && !m_caster->ToUnit()->IsClassicAutoShotWindupDone(m_spellInfo->Id))
                 return SPELL_FAILED_DONT_REPORT;
         }
     }
@@ -6321,9 +6333,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
     }
 
     // Check for line of sight for spells with dest
+    // A game object that needs no line of sight skips it here too, as it does for a unit target above and per target in CheckEffectTarget:
+    // an object has no height, so its ray runs along the floor, and on a cave or building floor (vmap) that ray hits the floor. Hunter traps
+    // in Razorfen Kraul went off and vanished without casting their blast (Explosive Trap 14315 takes the triggering unit's spot as dest).
     if (m_targets.HasDst())
-        if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
-            return SPELL_FAILED_LINE_OF_SIGHT;
+    {
+        GameObject const* gobCaster = m_caster->ToGameObject();
+        if (!gobCaster || gobCaster->GetGOInfo()->GetRequireLOS())
+            if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
+                return SPELL_FAILED_LINE_OF_SIGHT;
+    }
 
     // check pet presence
     if (Unit* unitCaster = m_caster->ToUnit())
@@ -6850,7 +6869,8 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                 {
                     if (unitCaster->GetTypeId() == TYPEID_PLAYER)
                     {
-                        if (strict)                         //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
+                        // the pet stun (32752) is not in the 1.60.1 client data: only cast it on a build that has it
+                        if (strict && sSpellMgr->GetSpellInfo(PET_SUMMONING_DISORIENTATION, DIFFICULTY_NONE)) //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
                             if (Pet* pet = unitCaster->ToPlayer()->GetPet())
                                 pet->CastSpell(pet, PET_SUMMONING_DISORIENTATION, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
                                     .SetOriginalCaster(pet->GetGUID())

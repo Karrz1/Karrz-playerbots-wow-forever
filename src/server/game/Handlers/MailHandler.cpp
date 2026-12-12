@@ -419,6 +419,13 @@ void WorldSession::HandleMailDelete(WorldPackets::Mail::MailDelete& mailDelete)
         }
 
         m->state = MAIL_STATE_DELETED;
+
+        // Save the delete at once, as taking money or an item does. Left to the next character save, it was lost whenever the
+        // worldserver stopped first (a repack's server window closed, a crash), and the deleted letters came back at the next login
+        // (row 695: emptied auction house letters returning every login).
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        player->_SaveMail(trans);
+        CharacterDatabase.CommitTransaction(trans);
     }
     player->SendMailResult(mailDelete.MailID, MAIL_DELETED, MAIL_OK);
 }

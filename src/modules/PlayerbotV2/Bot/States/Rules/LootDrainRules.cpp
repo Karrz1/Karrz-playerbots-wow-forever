@@ -142,7 +142,11 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
     if (!p) return false;
     float bx, by, bz; s.position(bx, by, bz);
     bool emitted = false;
-    const bool quest_only = s.is_led_by_player();
+    // Told "loot all" (BotCommandParser: "looting everything, greys included"), it loots the corpses for itself too; the order only
+    // changed its rolls before, so the bot said it would loot everything and still walked past every corpse (OmegaXis, Discord
+    // 2026-12-07: "why don't bots loot anything that isn't a quest item").
+    const bool led = s.is_led_by_player();
+    const bool quest_only = led && !ai.loot_all();
     // A bot its player told "gather on" also skins what the group kills once the player has looted the corpse (Alex Black Cat,
     // Discord 2026-11-19: alts with Skinning never skinned). Only the skin: the corpse's loot stays the player's.
     const bool skin_for_player = quest_only && ai.gather_ordered() && p->HasSkill(SKILL_SKINNING_LOCAL);
@@ -159,6 +163,11 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
                 // Led by a player: a corpse with nothing of the bot's quest on it is the player's, never walked to.
                 if (quest_only && !HasPendingQuestLoot(p, c) && !(skin_for_player && SkinnableForBot(p, c)))
                 {
+                    // The group's loot rules gave this corpse to the bot (round-robin looter): until it opens and closes it the player
+                    // cannot take its gold or grey items, and an unlooted corpse cannot be skinned (Mansen, Discord 8 Dec: "bots no
+                    // longer loot animals"). The bot closes it without taking anything, from wherever it stands (API::loot_corpse).
+                    if (Loot const* rl = c->GetLootForPlayer(p); rl && !rl->isLooted() && rl->roundRobinPlayer == p->GetGUID())
+                        emit.emit(LootIntent{c->GetGUID(), true});
                     // Say so when it is a quest drop of the bot's that it leaves to the player (row 308): the corpse is dropped from the
                     // queue without a walk or a loot call, so nothing else in the log shows the bot had a share in it.
                     if (uint32 const left = QuestLootLeftForPlayer(p, c->GetLootForPlayer(p)))
@@ -325,6 +334,9 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
                         // queued if it is still skinnable so the skin step
                         // gets a turn next tick once this loot is released.
                         emit.emit(LootIntent{c->GetGUID(), quest_only});
+                        if (led && !quest_only)
+                            TC_LOG_INFO("playerbot.v2", "[loot_all] {} loots corpse {} (entry {}) for itself: its player said loot all", s.name(),
+                                        c->GetGUID().GetCounter(), c->GetEntry());
                         // Keep the corpse queued if it's a skinnable TYPE
                         // (can_skin), not only if the SKINNABLE flag is already
                         // set: the flag may not appear until the normal loot is
@@ -433,7 +445,7 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
                     // A human leads the instance group: the bots follow him (Follow / Stay obeyed), so a corpse far from him waits
                     // in the queue until he walks near it. The owner, Deadmines 2026-10-10: he hit Follow and two bots stayed down
                     // the tunnel - the loot walk leased the follow-recall away (grant_detour below).
-                    if ((s.is_in_instance() || quest_only) && !g.leader_is_bot())
+                    if ((s.is_in_instance() || led) && !g.leader_is_bot())
                         if (auto const* mems = g.members())
                             for (GroupMemberSummary const& m : *mems)
                                 if (!m.is_bot && m.online && m.is_alive && m.map_id == s.map_id())
@@ -465,7 +477,7 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
                         }
                     // A bot group in the open world: the walk goes only where the follow recall lets it finish, a corpse near the leader
                     // and nobody in the group fighting. Others wait in the queue (the group moves on, the walk deadline drops them).
-                    if (s.in_group() && !s.is_in_instance() && !quest_only)
+                    if (s.in_group() && !s.is_in_instance() && !led)
                         if (auto const* mems = g.members())
                         {
                             bool fight = false;

@@ -1,4 +1,42 @@
-# WoW Forever Bots (folder `ForeverBots`)
+# WoW Forever Bots - 1.0.1 Remastered
+
+Remastered edition of the ForeverBots add-on by Karrz (GPL-2.0, like the rest of the project). All bot logic, orders, secure
+buttons and server messages are unchanged from 0.6.22; 1.0.0 Remastered renews how the add-on looks and speaks. Remastered by Oxide
+(Tempritscher).
+
+1.0.1 Remastered = 1.0.0 Remastered with the fixes of 0.6.23 to 0.6.25 put back in: the custom arena buttons are gone (the 2v2/3v3
+arenas were taken out of the server), Housing and Adventure Guide stay off the micro menu, the bot spec picker, the WoW Forever
+dungeons and City of Dalaran in the dungeon finder, lazy keys for every class, the window shares the bags' layer, a boss-fight
+/w hint, the licence lines, and the Russian texts for these.
+
+**Discord:** https://discord.gg/QJBM6tR3E4 (help, news, bug reports) - the Discord button in the title bar, on the Style tab and in
+the minimap menu opens a window with the link selected; press Ctrl+C and paste it in your browser (an add-on cannot open a browser).
+
+## What is new in 1.0.0 Remastered
+
+- **Themes** (Style tab, `/fb style <name>`): Warcraft (gold dialog border, the game's red buttons), Dark, Light, Horde,
+  Alliance and Game default (the window exactly as before). Saved for all characters. Applies to the main window, the bot manager,
+  the minimap menu and the bot panel.
+- **Languages tab** (`/fb lang <code|auto>`): English, Deutsch, Francais, Espanol (EU), Espanol (LA), Italiano, Portugues (BR),
+  Russian, Korean, Chinese (Simplified), Chinese (Traditional) - every language the game client supports - or Automatic.
+  A change needs a reload of the interface (the button does it). The choice is stored by the small `ForeverBotsLang` add-on, which must sit next to `ForeverBots`. Orders sent to the server always stay English.
+  Short labels, tab names and the main tooltips are translated in every language; German also has the long tooltips. Text a language
+  does not hold shows in English (the lists in `Locales\` can be extended: add `["English text"] = "translation"`).
+  On a client whose font lacks the glyphs of the chosen language (for example Korean on a German client) the add-on switches its
+  own text to that language's client font.
+- **Style tab**: theme, window size (- / +, same as `/fb scale`), Discord button, version.
+- Tab column re-spaced for the two new tabs; `/fb discord`, `/fb style`, `/fb lang` added.
+- Folder layout: `Locales\` (one file per language), `ForeverBots_Theme.lua`, `ForeverBots_Panels.lua`.
+
+Install: copy BOTH folders, `ForeverBots` and `ForeverBotsLang` (it only stores the chosen language), to `<WoW folder>\_classic_beta_\Interface\AddOns\` (the folder name must stay `ForeverBots`).
+If the AddOns list marks it out of date, tick "Load out of date AddOns". Then `/reload` and `/fb`.
+If a theme ever looks wrong, `/fb style client` returns to the game's own window.
+
+---
+
+# Original documentation (0.6.22)
+
+## WoW Forever Bots (folder `ForeverBots`)
 
 A small Classic 1.60 addon with buttons for the server's `.bot` commands. It only sends ordinary chat, so it
 does not depend on the addon-message protocol PlayerbotControl uses.

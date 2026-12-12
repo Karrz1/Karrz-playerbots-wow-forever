@@ -112,6 +112,7 @@ local function MakeButton(parent, text, w)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
     b:SetSize(w or 90, 22)
     b:SetText(text)
+    if ns.Theme then ns.Theme.Mark(b) end
     return b
 end
 local function Tip(b, title, body)
@@ -330,6 +331,7 @@ local function Build()
     local portrait = f.PortraitContainer and f.PortraitContainer.portrait or f.portrait
     if portrait and portrait.SetTexture then portrait:SetTexture("Interface\\Icons\\INV_Misc_GroupNeedMore") end
     tinsert(UISpecialFrames, "ForeverBotsManager")
+    if ns.Theme then ns.Theme.Register(f, { title = L["Your bots"] }) end
 
     -- the roster list
     f.rows = {}

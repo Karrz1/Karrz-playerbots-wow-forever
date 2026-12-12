@@ -29,6 +29,14 @@ constexpr float kInnInteract = 5.0f;
 bool WalkInnkeeperGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,uint32)
 {
     const uint32 zid = s.zone_id();
+    // Scoon's Polestar patch: a self bot binds its hearth only in a zone that fits its level, and walks to that zone's inn as soon
+    // as its hearth is bound somewhere it has outgrown (a level 60 bound in the Valley of Trials hearthed back there, 2026-11-30).
+    if (s.raw().self_bot)
+    {
+        if (!s.raw().self_zone_fits) return false;
+        if (!s.raw().self_home_fits)
+            return !s.has_actionable_quest() || s.nearest_npc_with_flag(UNIT_NPC_FLAG_INNKEEPER) != nullptr;
+    }
     if (!ai.hearth_rebind_due(zid)) return false;
     if (s.has_actionable_quest()) return false;   // quest work in reach wins; the quest walkers would pull the bot back over the 80 y line
     // A capital's resident binds on its errand to the inn (idle:town_errand picks the inn while a rebind is due, idle:homebind binds
@@ -114,6 +122,8 @@ bool WalkInnkeeperFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView co
 // ---------- idle:homebind ----------
 bool HomebindGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,uint32)
 {
+    // Scoon's Polestar patch: a self bot binds only in a zone that fits its level (not at every inn it passes).
+    if (s.raw().self_bot && !s.raw().self_zone_fits) return false;
     auto const* inn = s.nearest_npc_with_flag(UNIT_NPC_FLAG_INNKEEPER);
     if (!inn)
     {

@@ -57,6 +57,7 @@ with a builder script that is not part of this branch. Without them the bots and
 6. **Install the addon.** Copy the folder `src\modules\PlayerbotV2\Addon\ForeverBots` into
    `<your WoW folder>\_forever_\Interface\AddOns\` (so you have `...\AddOns\ForeverBots\ForeverBots.toc`).
    On the character screen open AddOns and tick "Load out of date AddOns" if it is greyed out.
+   Copy the ForeverBots and ForeverBotsLang folders into Interface/AddOns. ForeverBots needs ForeverBotsLang next to it to load its texts.
 
 ## Using the bots in game
 

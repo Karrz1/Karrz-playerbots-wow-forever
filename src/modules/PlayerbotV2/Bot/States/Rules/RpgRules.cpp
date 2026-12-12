@@ -40,6 +40,7 @@
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotIntentEmitter.h"
+#include "Bot/LiveIdle.h"
 #include "Bot/BotIntent.h"
 #include "Bot/ClassicUpkeep.h"
 #include "Services.h"
@@ -319,7 +320,8 @@ bool Arrive(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, NearbyU
             EMOTE_ONESHOT_EXCLAMATION, EMOTE_ONESHOT_QUESTION, EMOTE_ONESHOT_LAUGH, EMOTE_ONESHOT_POINT,
         };
         const uint32 e = kTalkEmotes[ai.rng().int_range(0, int32(std::size(kTalkEmotes)))];
-        emit.perform_emote(e, live ? live->guid : ObjectGuid::Empty);
+        if (LiveIdle::NpcGestureOk(s, now_ms))   // Playerbot.World.LiveIdle: live players rarely animate at NPCs
+            emit.perform_emote(e, live ? live->guid : ObjectGuid::Empty);
     }
     st.phase           = 2;
     st.phase_start_ms  = now_ms;

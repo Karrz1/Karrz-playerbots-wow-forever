@@ -31,6 +31,7 @@
 #include "Log.h"
 #include "Services.h"
 #include "Util/ConfigReader.h"
+#include "Player.h"                 // EQUIPMENT_SLOT_MAINHAND
 
 #include <array>
 
@@ -626,12 +627,34 @@ bool EquipUpgradeFire(BotSnapshotView const& s, BotAI& ai,
         // item level, often the shield's: this rule alone skipped the filter and put the weapon over the shield (DoctorSun 11-21).
         uint8 const dst = ::Playerbot::V2::Gear::AutoEquipSlot(uint16(s.spec()), it.equip_slot, it.entry);
         if (dst == 0xFF || dst >= s.raw().inventory.equipped.size()) continue;
+        // A tool in the hand for the moment (a station's hammer, a fishing pole while the bot fishes): the weapon waits.
+        if (dst == EQUIPMENT_SLOT_MAINHAND && ai.station_prop_out(equip_now_ms)) continue;
         EquippedItem const& cur = s.equipped(dst);
         if (ai.gear_slot_held(dst, s.map_id(), cur.entry)) continue;
         // A piece a player chose for the bot (trade or "equip <item>") stays on.
         if (ai.worn_is_kept(dst, cur.entry)) continue;
+        uint32 const cur_entry = ::Playerbot::V2::Gear::IsFishingPole(cur.entry) ? 0u : cur.entry;
+        // A player's own alt wears what its player put on it: a piece from its bags only fills an empty slot (Discord 12-10).
+        if (s.raw().players_own_character && cur_entry != 0) continue;
+        int32 bag_sc = 0, worn_sc = 0;   // SpellWeaponUpgrade's two scores, for the [spell_weapon] line
         if (::Playerbot::V2::Gear::ShieldGoesOnShieldTank(uint16(s.spec()), dst, it.entry, cur.entry))
         {
+            emit.equip_item(it.bag, it.slot, dst);
+            ai.note_equip_try(it.entry, equip_now_ms);
+            ai.set_last_rule_fired("idle:equip_upgrade");
+            return true;
+        }
+        // A caster's or healer's weapon: the role score decides, spell power and +damage / +healing equip spells included (the stat
+        // score below has neither).
+        if (int8 const sw = ::Playerbot::V2::Gear::SpellWeaponUpgrade(s.cls(), uint16(s.spec()), s.level(), dst,
+                                                                      it.entry, cur_entry, s.equipped(EQUIPMENT_SLOT_OFFHAND).entry, &bag_sc, &worn_sc); sw >= 0)
+        {
+            // An owned bot's caster weapon decision is logged with both scores, so a test can tell which weapon the role score
+            // prefers. A kept weapon waits out the retry window, so the line comes once per window.
+            if (!s.raw().owner_guid.IsEmpty())
+                TC_LOG_INFO("playerbot.v2", "[spell_weapon] {} slot {}: bag {} scores {}, worn {} (+off hand for a two-hander) scores {} -> {}", s.name(),
+                            uint32(dst), it.entry, bag_sc, cur_entry, worn_sc, sw ? "wear" : "keep");
+            if (sw == 0) { ai.note_equip_try(it.entry, equip_now_ms); continue; }
             emit.equip_item(it.bag, it.slot, dst);
             ai.note_equip_try(it.entry, equip_now_ms);
             ai.set_last_rule_fired("idle:equip_upgrade");
@@ -662,10 +685,74 @@ bool EquipUpgradeFire(BotSnapshotView const& s, BotAI& ai,
     return false;
 }
 
+// ---------- idle:open_container ----------
+// Loot inside an item (a clam, a sack, a lockbox) is opened out of combat, as a player right-clicks it: the API opens it through the
+// session's own handler and takes the loot. A shut lockbox is first picked by a rogue whose Lockpicking reaches its lock (Pick Lock
+// 1804 on the item; Thieves' Tools come with the rogue's setup); any other bot leaves it shut in the bags.
+constexpr uint32 kPickLock = 1804;
+
+InventoryItem const* NextContainer(BotSnapshotView const& s, BotAI const& ai, uint32 now_ms, bool& pick)
+{
+    bool const can_pick = s.cls() == CLASS_ROGUE && s.knows_spell(kPickLock);
+    for (auto const& it : s.raw().inventory.bag_items)
+    {
+        if (!it.openable || it.guid.IsEmpty()) continue;
+        uint64 const low = it.guid.GetCounter();
+        if (!it.locked)
+        {
+            if (ai.action_recently_tried(BotAI::ActionKind::OpenContainer, low, now_ms)) continue;
+            pick = false;
+            return &it;
+        }
+        if (!can_pick || ai.action_recently_tried(BotAI::ActionKind::OpenContainer, low | (1ull << 62), now_ms)) continue;
+        if (it.lock_pick_skill < 0 || int32(s.skill_value(SKILL_LOCKPICKING)) < it.lock_pick_skill) continue;
+        pick = true;
+        return &it;
+    }
+    return nullptr;
+}
+
+bool OpenContainerGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    if (!s.is_alive() || s.in_combat() || s.recently_in_combat(3000) || s.is_casting() || s.is_moving()) return false;
+    if (s.bag_free_slots() < 2) return false;   // the loot needs room
+    bool pick = false;
+    return NextContainer(s, ai, now_ms, pick) != nullptr;
+}
+
+bool OpenContainerFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    bool pick = false;
+    InventoryItem const* it = NextContainer(s, ai, now_ms, pick);
+    if (!it) return false;
+    uint64 const low = it->guid.GetCounter();
+    if (pick)
+    {
+        ai.note_action_retry(BotAI::ActionKind::OpenContainer, low | (1ull << 62), now_ms);
+        if (!emit.cast_on_item(kPickLock, it->guid)) return false;
+        ai.set_last_rule_fired("idle:open_container_pick");
+        return true;
+    }
+    ai.note_action_retry(BotAI::ActionKind::OpenContainer, low, now_ms);
+    if (!emit.emit(UseItemIntent{ it->bag, it->slot, ObjectGuid::Empty })) return false;
+    ai.set_last_rule_fired("idle:open_container");
+    return true;
+}
+
 } // anonymous namespace
 
 void RegisterOocConsumableRules(IdleRuleRegistry& r)
 {
+    {
+        // Under the loot drain (222) and the trainer/hearth errands: the bags are sorted out when nothing else is going on.
+        IdleRule rule;
+        rule.name     = "idle:open_container";
+        rule.priority = 221;
+        rule.gate     = &OpenContainerGate;
+        rule.fire     = &OpenContainerFire;
+        rule.min_interval_ms = 2000;
+        r.register_rule(std::move(rule));
+    }
     {
         IdleRule rule;
         rule.name     = "idle:always_buff";

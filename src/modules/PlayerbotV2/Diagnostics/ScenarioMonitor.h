@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "../Bot/RecoverRules.h"   // Classic::kLedDrinkDoneManaPct: the mana_hold check (pure header, no game types)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -57,9 +58,12 @@ struct ScenarioSample
     bool head_under = false;               // its head is under the water (LIQUID_MAP_UNDER_WATER)
     bool swim_flag = false;                // it has the swimming movement flag
     bool mana_hold = false;                // a leading tank that told the group "waiting for mana" this second (BotAI::tank_lead_said)
+    bool drinking = false;                 // sitting with a drink (GroupSnapshotBuilder::IsSittingWithDrink)
+    bool under_floor = false;              // on a dungeon's terrain grid under a room's floor model (BotMovement::UnderModelFloor)
+    float floor_z = 0.f;                   // and that floor's height
 };
 
-enum class ScenarioFailKind : std::uint8_t { Idle, Stray, OutOfBounds, WrongMap, HealerOom, Death, GroupStalled, Wipe, Timeout, SetupFailed, GroupBroken, BossReset, DpsHold, HealerNoRest, SupportMissing, GroupIdle, FollowLost, Water, BossSkipped, ManaHold };
+enum class ScenarioFailKind : std::uint8_t { Idle, Stray, OutOfBounds, WrongMap, HealerOom, Death, GroupStalled, Wipe, Timeout, SetupFailed, GroupBroken, BossReset, DpsHold, HealerNoRest, SupportMissing, GroupIdle, FollowLost, Water, BossSkipped, ManaHold, UnderFloor };
 
 inline char const* ToString(ScenarioFailKind k)
 {
@@ -85,6 +89,7 @@ inline char const* ToString(ScenarioFailKind k)
         case ScenarioFailKind::Water:        return "water";
         case ScenarioFailKind::BossSkipped:  return "boss_skipped";
         case ScenarioFailKind::ManaHold:     return "mana_hold";
+        case ScenarioFailKind::UnderFloor:   return "under_floor";
     }
     return "?";
 }
@@ -169,6 +174,11 @@ struct ScenarioLimits
     std::uint32_t water_flips = 0;
     std::uint32_t water_flip_window_ms = 60000;
     std::uint32_t water_noswim_ms = 0;
+    // Under the floor (bug 652, Shadowfang Keep): alive and under a room's floor this long in one go; 0 = off. With under_floor_boxes (each
+    // a room's floor plan, its top just under that floor's height) that is anywhere in any of them; without, on the terrain grid with a
+    // floor model over its head. A failure even on a run whose pass is the kill.
+    std::uint32_t under_floor_ms = 0;
+    std::vector<ScenarioBounds> under_floor_boxes;
 };
 
 class ScenarioMonitor
@@ -306,6 +316,7 @@ public:
             }
 
             CheckWater(s, b, now_ms);
+            CheckUnderFloor(s, b, now_ms);
 
             // idle
             bool const recovering = !s.in_combat && (s.hp_pct < limits_.recover_hp_pct || (s.mana_pct >= 0.f && s.mana_pct < limits_.recover_mana_pct));
@@ -408,8 +419,25 @@ public:
                 b.oom_reported = false;
             }
 
-            // a leading tank that holds a trash pull for mana: a player's five-man does not stop for it.
-            if (limits_.no_mana_hold && s.mana_hold && !b.mana_hold_reported)
+            // a leading tank that holds a trash pull for mana: a player's five-man does not stop for it (GitHub #23), unless a member is
+            // under the mark it drinks at (pull_ready_mana_pct in a tank-lead run: a bot, or a nearly dry player healer the tank holds for
+            // until that mark, Classic::kLedTrashHealerManaPct) or still sits with a drink (bug 648, Classic::LedMemberHoldsPull). A hold
+            // with everyone at or above that mark and nobody drinking is the wait a player's group does not make.
+            bool hold_explained = false;
+            for (ScenarioSample const& h : samples)
+                if (h.alive && h.mana_pct >= 0.f &&
+                    (h.mana_pct < limits_.pull_ready_mana_pct || (h.drinking && h.mana_pct < float(::Playerbot::Classic::kLedDrinkDoneManaPct))))
+                    hold_explained = true;
+            // A healer out of mana stops the leading tank, as her "oom" stops a group of players, until her drink has her at 80 %
+            // (Classic::kLedHealerOomManaPct / kLedHealerOomDoneManaPct, Bot/RecoverRules.h): that stop is no fault, only a top-up is.
+            if (s.role == ScenarioRoleKind::Healer && s.mana_pct >= 0.f)
+            {
+                if (s.mana_pct < 25.f)
+                    healer_oom_stop_ = true;
+                else if (s.mana_pct >= 80.f || s.in_combat)
+                    healer_oom_stop_ = false;
+            }
+            if (limits_.no_mana_hold && s.mana_hold && !hold_explained && !b.mana_hold_reported && !healer_oom_stop_)
             {
                 b.mana_hold_reported = true;
                 Fail(ScenarioFailKind::ManaHold, s.name, "the leading tank holds the pull for mana (\"waiting for mana\")", now_ms);
@@ -562,7 +590,8 @@ public:
             bool const ends_run = f.kind == ScenarioFailKind::Wipe || f.kind == ScenarioFailKind::Timeout || f.kind == ScenarioFailKind::SetupFailed ||
                                   f.kind == ScenarioFailKind::GroupBroken || f.kind == ScenarioFailKind::BossReset || f.kind == ScenarioFailKind::GroupStalled ||
                                   f.kind == ScenarioFailKind::WrongMap || f.kind == ScenarioFailKind::SupportMissing ||   // a wrong map or an unmet support check is not about the bots' play
-                                  f.kind == ScenarioFailKind::BossSkipped;   // a dungeon with a boss left standing is not completed
+                                  f.kind == ScenarioFailKind::BossSkipped ||   // a dungeon with a boss left standing is not completed
+                                  f.kind == ScenarioFailKind::UnderFloor;      // a kill made from under the floor is no pass (bug 652)
             if (ends_run)
                 kept.push_back(std::move(f));
             else
@@ -642,6 +671,9 @@ private:
         std::uint32_t noswim_since_ms = 0;
         bool noswim_active = false;
         bool water_reported = false;              // once per bot per run
+        std::uint32_t under_floor_since_ms = 0;
+        bool under_floor_active = false;
+        bool under_floor_reported = false;        // once per bot per run
         std::string name;
         std::vector<std::pair<std::uint32_t, std::string>> trace;   // (ms, rule) at each change
 
@@ -659,6 +691,28 @@ private:
     static constexpr std::uint32_t kBossResetMs = 5000;
     static constexpr std::uint32_t kEffectiveWipeMs = 15000;
     static constexpr std::uint32_t kFewAliveMs = 30000;
+
+    void CheckUnderFloor(ScenarioSample const& s, BotState& b, std::uint32_t now_ms)
+    {
+        if (!limits_.under_floor_ms)
+            return;
+        // With a box (the room's floor plan) anywhere in it is under the floor: the gaps in the floor model have no model over them
+        // (sfk652 r4: bots stood in them). Without one, a floor model over the bot's head (ScenarioSample::under_floor).
+        bool const under = limits_.under_floor_boxes.empty() ? s.under_floor
+            : std::any_of(limits_.under_floor_boxes.begin(), limits_.under_floor_boxes.end(), [&s](ScenarioBounds const& box) { return InBox(s, box); });
+        if (!s.alive || !under)
+        {
+            b.under_floor_active = false;
+            return;
+        }
+        if (!b.under_floor_active) { b.under_floor_active = true; b.under_floor_since_ms = now_ms; }
+        if (!b.under_floor_reported && now_ms - b.under_floor_since_ms >= limits_.under_floor_ms)
+        {
+            b.under_floor_reported = true;
+            Fail(ScenarioFailKind::UnderFloor, s.name, "under the floor (z " + Trim(s.floor_z) + ") for " + std::to_string((now_ms - b.under_floor_since_ms) / 1000u) +
+                 " s, at " + Pos(s), now_ms);
+        }
+    }
 
     void CheckWater(ScenarioSample const& s, BotState& b, std::uint32_t now_ms)
     {
@@ -716,9 +770,9 @@ private:
     }
     static std::string Pos(ScenarioSample const& s) { return Trim(s.x) + "," + Trim(s.y) + "," + Trim(s.z); }
 
-    bool InBounds(ScenarioSample const& s) const
+    bool InBounds(ScenarioSample const& s) const { return InBox(s, limits_.bounds); }
+    static bool InBox(ScenarioSample const& s, ScenarioBounds const& b)
     {
-        ScenarioBounds const& b = limits_.bounds;
         return s.x >= b.min_x && s.x <= b.max_x && s.y >= b.min_y && s.y <= b.max_y && s.z >= b.min_z && s.z <= b.max_z;
     }
 
@@ -759,7 +813,8 @@ private:
                 }
         // The ends of a run stay failures; the rest are what the bots did wrong on the way to a kill.
         bool const ends_run = kind == ScenarioFailKind::Wipe || kind == ScenarioFailKind::Timeout || kind == ScenarioFailKind::SetupFailed ||
-                              kind == ScenarioFailKind::GroupBroken || kind == ScenarioFailKind::BossReset || kind == ScenarioFailKind::GroupStalled;
+                              kind == ScenarioFailKind::GroupBroken || kind == ScenarioFailKind::BossReset || kind == ScenarioFailKind::GroupStalled ||
+                              kind == ScenarioFailKind::UnderFloor;   // standing under the floor is never a warning (bug 652, sfk652 r4 passed with one)
         if (limits_.kill_is_pass && !ends_run)
             warnings_.push_back({ kind, std::move(bot), std::move(detail), now_ms });
         else
@@ -777,6 +832,7 @@ private:
     std::vector<ScenarioFailure> failures_;
     std::vector<ScenarioFailure> warnings_;
     std::unordered_map<std::uint64_t, std::pair<float, float>> stall_anchor_;
+    bool healer_oom_stop_ = false;   // a healer of the squad went under 25 % mana and has not drunk back to 80 % (mana_hold check)
     std::uint32_t stall_since_ms_ = 0;
     bool stall_reported_ = false;
     bool wipe_reported_ = false;

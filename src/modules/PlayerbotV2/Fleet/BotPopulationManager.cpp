@@ -770,7 +770,9 @@ static BagCopy WearBagCopy(Player* p, uint8 slot, uint32 entry)
 // slot. World-thread only (mutates the Player) — called from RunGearBackfill.
 static bool EnsureShieldTankWeapon(Player* p)
 {
-    if (!p) return false;
+    // A player's own alt is never given gear (see BackfillOne): set as a tank without a shield, it got a new blue one-hander and
+    // shield out of nowhere and its own weapon went to the bags (Discord 12-10).
+    if (!p || IsPlayersOwnCharacter(p)) return false;
     uint32 const spec = uint32(::Playerbot::Classic::EffectiveSpecId(p));
     if (spec != 73 && spec != 66) return false;       // Prot Warrior / Prot Paladin
     Item* mh = p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
@@ -1283,6 +1285,7 @@ void BotPopulationManager::RunGearBackfill(uint32 now_ms)
         BotId const id = gear_scan_[gear_scan_pos_++];
         Player* p = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
         if (!p || !p->IsInWorld()) continue;
+        if (!p->GetSession() || !p->GetSession()->IsBot()) continue;   // a self bot: its spells and gear are up to its player
         TopUpSpellsOnce(p);
         // Before the re-gear cap and gate: a well-geared companion still needs its new spells.
         CompanionUpkeep(id, p);
@@ -2436,7 +2439,43 @@ static int32 OwnerGearCap(Player const* bot)
 // where the slot is empty or the pick scores at least kRaidUpgradeRatio above the worn piece (Gear::ScoreItemRaid, the
 // same score the generator ranks by), so existing gear is only ever upgraded. A two-hander replaces a mainhand + offhand
 // pair only when it beats their combined score. Logs one "[gear]" line. Returns the number of slots changed. World thread.
-static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = false, bool reroll_all = false, bool vary = false)
+// The equipment pieces a companion looted itself (NoteCompanionLoot), by item guid. Read once per live re-roll (`.bot regear`).
+static std::unordered_set<uint64> CompanionWonItems(Player const* p)
+{
+    std::unordered_set<uint64> won;
+    if (QueryResult r = CharacterDatabase.PQuery("SELECT item_guid FROM playerbot_v2_bot_won_item WHERE bot_guid = {}", p->GetGUID().GetCounter()))
+        do won.insert(r->Fetch()[0].GetUInt64()); while (r->NextRow());
+    return won;
+}
+
+// A worn piece the live re-roll may swap for the bot's own pick: one the gear passes made. Never an epic or better (one the bot won
+// before its loot was recorded can't be told from a generated one, and a player losing a won epic is worse than a bot keeping one),
+// a piece the bot looted (`won`), one a player traded it (the trade sets the gift creator) or chose for it (BotAI::keep_worn), or a
+// crafted one.
+static bool LiveRerollMaySwap(Item const* cur, std::unordered_set<uint64> const& won, BotAI const* ai)
+{
+    ItemTemplate const* tpl = cur ? cur->GetTemplate() : nullptr;
+    if (!tpl || tpl->GetQuality() >= ITEM_QUALITY_EPIC)
+        return false;
+    if (!cur->GetGiftCreator().IsEmpty() || !cur->GetCreator().IsEmpty() || won.contains(cur->GetGUID().GetCounter()))
+        return false;
+    return !(ai && cur->GetBagSlot() == INVENTORY_SLOT_BAG_0 && ai->worn_is_kept(cur->GetSlot(), cur->GetEntry()));
+}
+
+void BotPopulationManager::NoteCompanionLoot(Player* p, Item const* item)
+{
+    ItemTemplate const* tpl = item ? item->GetTemplate() : nullptr;
+    if (!p || !tpl || tpl->GetQuality() < ITEM_QUALITY_UNCOMMON || tpl->GetInventoryType() == INVTYPE_NON_EQUIP)
+        return;
+    BotId const id = p->GetGUID().GetCounter();
+    if (!Services::Lifecycle().is_bot(id) || Services::Owners().GetOwner(id).account_id == 0)
+        return;
+    CharacterDatabase.PExecute("INSERT IGNORE INTO playerbot_v2_bot_won_item (item_guid, bot_guid, item_entry) VALUES ({}, {}, {})",
+                               item->GetGUID().GetCounter(), id, item->GetEntry());
+}
+
+static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = false, bool reroll_all = false, bool vary = false,
+                             bool live = false)
 {
     refused_any = false;
     uint8 const lvl = p->GetLevel();
@@ -2489,6 +2528,8 @@ static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = 
     // A world bot keeps on a piece a player chose for it (a traded upgrade or an "equip <item>" order, BotAI::keep_worn), even
     // above the world cap: the scrub and the one-time re-roll took it off again within seconds (Gremloc 11-08).
     BotAI const* keeper = ctx.world_bot() ? Services::Registry().ai(p->GetGUID().GetCounter()) : nullptr;
+    std::unordered_set<uint64> const won = live ? CompanionWonItems(p) : std::unordered_set<uint64>{};
+    BotAI const* const own_ai = live ? Services::Registry().ai(p->GetGUID().GetCounter()) : nullptr;
     // A pick can be refused only because of the order the slots go on in (a unique ring still worn in the paired slot, a
     // shield next to a two-hander): a second pass picks those up.
     for (uint32 pass = 0; pass < 2 && (pass == 0 || refused_any); ++pass)
@@ -2527,7 +2568,10 @@ static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = 
             Item* off_for_2h = nullptr;
             if (g.slot == EQUIPMENT_SLOT_MAINHAND && gtpl->GetInventoryType() == INVTYPE_2HWEAPON)
                 off_for_2h = p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
-            if (cur)
+            // The live re-roll swaps only pieces the gear passes made (the off hand a two-hander pick takes off too).
+            if (live && ((cur && !LiveRerollMaySwap(cur, won, own_ai)) || (off_for_2h && !LiveRerollMaySwap(off_for_2h, won, own_ai))))
+                continue;
+            if (cur && !live)
             {
                 int32 cur_score = slot_score(cur, g.slot) + slot_score(off_for_2h, EQUIPMENT_SLOT_OFFHAND);
                 // A worn PvP piece goes whatever it scores. Otherwise only a clear upgrade: 10% more, never less.
@@ -2939,7 +2983,7 @@ uint32 BotPopulationManager::SwapFightCloak(Player* p, bool on)
     return 1;
 }
 
-BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Player* p, uint32& changed_slots)
+BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Player* p, uint32& changed_slots, bool live)
 {
     changed_slots = 0;
     if (!p || !p->IsInWorld())
@@ -2956,7 +3000,17 @@ BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Pla
     // Classic weapon skills are trained: without them every weapon pick of an untrained type is filtered out.
     ::Playerbot::API(p).learn_weapon_skills_free();
 
+    live = live && Gear::LiveGearPoolOn();
     // A level-cap companion is raid-geared instead (role stat weights, upgrades only; see RaidRegearPass).
+    if (Gear::RaidGearActive(p->GetLevel()) && live)
+    {
+        bool refused = false;
+        changed_slots = RaidRegearPass(p, refused, /*only_over_cap=*/false, /*reroll_all=*/false, /*vary=*/false, /*live=*/true);
+        if (EnsureShieldTankWeapon(p))
+            ++changed_slots;
+        TC_LOG_INFO("playerbot.v2", "[gear_live] {} L{}: live re-roll, {} slot(s) changed", p->GetName(), uint32(p->GetLevel()), changed_slots);
+        return RerollResult::Done;
+    }
     if (Gear::RaidGearActive(p->GetLevel()))
     {
         bool refused = false;
@@ -2993,8 +3047,13 @@ BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Pla
     // The worn piece stays when it is better than the pick: a higher quality (looted or owner-given blues and
     // epics), or the same quality and more than the variety band above it. Within the band the two are peers, which
     // is exactly the choice the generator varies over, so the swap is never a downgrade.
+    std::unordered_set<uint64> const won = live ? CompanionWonItems(p) : std::unordered_set<uint64>{};
+    BotAI const* const own_ai = live ? Services::Registry().ai(id) : nullptr;
     auto worn_is_better = [&](Item const* cur, ItemTemplate const* gtpl)
     {
+        // The live re-roll keeps only what the gear passes did not make (LiveRerollMaySwap), whatever it scores.
+        if (live)
+            return !LiveRerollMaySwap(cur, won, own_ai);
         ItemTemplate const* ctpl = cur->GetTemplate();
         if (!ctpl)
             return false;
@@ -3131,9 +3190,11 @@ void BotPopulationManager::CompanionGroupHygiene(uint32 now_ms)
         Group* g = p->GetGroup();
         if (!g || g->isBGGroup() || g->isBFGroup() || g->isLFGGroup())
             return;
-        // The owner is in the group when a member is the bound character, or, for an account-wide binding, any character of the owning account
-        // (offline members count: the slots are read, not the online references). Not a bot: a companion's own account may be the owner's.
-        // The owner's own character driven as a self-bot is marked as a bot for the session and still counts: it is on the owner's client.
+        // The owner is in the group when a member is a character of the owning account (offline members count: the slots are read, not the
+        // online references). Any character, not only the bound one: the companion commands find companions by account, so another character
+        // of the account calls and groups them, and the bound character missing from that group let them go the moment they joined (12-11).
+        // Not a bot: a companion's own account may be the owner's. The owner's own character driven as a self-bot is marked as a bot for the
+        // session and still counts: it is on the owner's client.
         bool owner_in = false;
         for (auto const& slot : g->GetMemberSlots())
         {
@@ -3141,8 +3202,7 @@ void BotPopulationManager::CompanionGroupHygiene(uint32 now_ms)
                 continue;
             if (Services::Lifecycle().is_bot(slot.guid.GetCounter()) && !OnRealClient(ObjectAccessor::FindConnectedPlayer(slot.guid)))
                 continue;
-            if (ob.player_guid != 0 ? slot.guid.GetCounter() == ob.player_guid
-                                    : sCharacterCache->GetCharacterAccountIdByGuid(slot.guid) == ob.account_id)
+            if (slot.guid.GetCounter() == ob.player_guid || sCharacterCache->GetCharacterAccountIdByGuid(slot.guid) == ob.account_id)
             { owner_in = true; break; }
         }
         if (owner_in)
@@ -3305,6 +3365,13 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     // ilvl-1 gear IS level-appropriate and quest greens arrive within minutes.
     if (p->GetLevel() < 5) return;
 
+    // A player's own character (a summoned alt) wears what its player gave it and nothing else: no generated piece, not even in an
+    // empty slot. The old weapon-only fill put a generated weapon into any empty weapon slot of an alt below its level's average
+    // (Egan's Blaster in an empty ranged slot, blue weapons nobody gave it: Discord 12-10, omegaxiss / vempire_ghost). Adopted
+    // pool bots are geared normally, see IsPlayersOwnCharacter.
+    if (IsPlayersOwnCharacter(p))
+        return;
+
     // Shield-tank weapon correction runs for EVERY online shield-tank each
     // pass (cheap spec/slot pre-check inside), INDEPENDENT of the under-gear
     // gate below: a prot tank on a 2H is "geared" by average ilvl yet
@@ -3317,17 +3384,10 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     const bool weaponless =
         !p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
 
-    // A player's own characters (summoned alts) keep the SAFE legacy behavior:
-    // fill an empty mainhand only, never touch armor. A real player's alt may run
-    // intentional transmog / twink gear (owner decision 2026-06-10 keeps
-    // them combat-functional, but we must not overwrite owner choices).
-    // Adopted pool bots are geared normally, see IsPlayersOwnCharacter.
-    const bool is_altbot = IsPlayersOwnCharacter(p);
-
     // A companion (bound to an owner, not the player's own character) is regeared when it levels up and when it enters an
     // instance, whatever its average says. Not in combat or dead (nothing can be equipped then): it stays due.
     ::Playerbot::Pool::BotRole const bot_role = ::Playerbot::Pool::RoleOf(id);
-    bool const companion = !is_altbot && Services::Owners().GetOwner(id).account_id != 0;
+    bool const companion = Services::Owners().GetOwner(id).account_id != 0;
     uint64 const refresh_key = Gear::Owned::RefreshKey(lvl, (p->GetMap() && (p->GetMap()->IsDungeon() || p->GetMap()->IsRaid())) ? p->GetMap()->GetInstanceId() : 0u,
                                                        companion ? CompanionGearMode(p) : Gear::Owned::GearMode::Match);
     bool refresh_due = false;
@@ -3340,13 +3400,13 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     bool const owned_lv = companion && Gear::OwnedLevelGearActive(lvl, bot_role);
 
     // Raid enchants a bot was given below the cap (older builds enchanted levelling bots too) come off again.
-    if (!is_altbot && lvl < MaxPlayerLevel() && p->IsAlive() && !p->IsInCombat())
+    if (lvl < MaxPlayerLevel() && p->IsAlive() && !p->IsInCombat())
         ::Playerbot::Gear::StripRaidEnchants(p);
 
     // Level-cap bots: raid-ready gear (Playerbot.Behavior.RaidGear). Role stat weights decide, an occupied slot is only
     // upgraded when the pick scores 10% higher; the under-gear tests below (average item level against the level) are
-    // blind to a bot in full level-60 greens. A player's own alt keeps its own gear (is_altbot).
-    if (!is_altbot && Gear::RaidGearActive(lvl))
+    // blind to a bot in full level-60 greens.
+    if (Gear::RaidGearActive(lvl))
     {
         if (!ignore_cooldown && !refresh_due)
         {
@@ -3387,7 +3447,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
         // A piece the bot is too low a level to wear (a bot levelled down by command keeps the gear of its old level, and the
         // item level of such a piece would lift the average above its level, hiding that it wears nothing it can use): it is
         // out of the averages and is replaced by any pick it can wear.
-        if (!is_altbot && eq->GetTemplate() && p->CanUseItem(eq->GetTemplate()) == EQUIP_ERR_CANT_EQUIP_LEVEL_I)
+        if (eq->GetTemplate() && p->CanUseItem(eq->GetTemplate()) == EQUIP_ERR_CANT_EQUIP_LEVEL_I)
         {
             unusable_mask |= 1u << s;
             continue;
@@ -3471,23 +3531,19 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     // An owned bot below the cap is kept current by its refresh points instead (level-up, instance entry).
     const bool dungeon_undergear = in_instance_run && !owned_lv && (avg_eff < dungeon_bar);
     // An EMPTY slot is invisible to both tests above: the average and the worst slot only look at what is worn, so a
-    // companion with a full set but no belt (Testwar, 2026-10-05) was "geared" forever. Altbots never get armor, so
-    // only bots count. A slot the pool has nothing for is retried at most once per failed-backfill cooldown.
+    // companion with a full set but no belt (Testwar, 2026-10-05) was "geared" forever. A slot the pool has nothing for is retried at most once per failed-backfill cooldown.
     uint8 empty_slot = 0xFF;
-    if (!is_altbot)
-    {
-        static constexpr std::array<uint8, 14> kMustWear = {
-            EQUIPMENT_SLOT_HEAD, EQUIPMENT_SLOT_NECK, EQUIPMENT_SLOT_SHOULDERS, EQUIPMENT_SLOT_CHEST, EQUIPMENT_SLOT_WAIST,
-            EQUIPMENT_SLOT_LEGS, EQUIPMENT_SLOT_FEET, EQUIPMENT_SLOT_WRISTS, EQUIPMENT_SLOT_HANDS, EQUIPMENT_SLOT_FINGER1,
-            EQUIPMENT_SLOT_FINGER2, EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2, EQUIPMENT_SLOT_BACK };
-        for (uint8 s : kMustWear)
-            if (!p->GetItemByPos(INVENTORY_SLOT_BAG_0, s)) { empty_slot = s; break; }
-        // Classic: paladins, shamans and druids have no ranged weapon (their relics are not generated)
-        uint8 const cls = p->GetClass();
-        if (empty_slot == 0xFF && cls != CLASS_PALADIN && cls != CLASS_SHAMAN && cls != CLASS_DRUID &&
-            !p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
-            empty_slot = EQUIPMENT_SLOT_RANGED;
-    }
+    static constexpr std::array<uint8, 14> kMustWear = {
+        EQUIPMENT_SLOT_HEAD, EQUIPMENT_SLOT_NECK, EQUIPMENT_SLOT_SHOULDERS, EQUIPMENT_SLOT_CHEST, EQUIPMENT_SLOT_WAIST,
+        EQUIPMENT_SLOT_LEGS, EQUIPMENT_SLOT_FEET, EQUIPMENT_SLOT_WRISTS, EQUIPMENT_SLOT_HANDS, EQUIPMENT_SLOT_FINGER1,
+        EQUIPMENT_SLOT_FINGER2, EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2, EQUIPMENT_SLOT_BACK };
+    for (uint8 s : kMustWear)
+        if (!p->GetItemByPos(INVENTORY_SLOT_BAG_0, s)) { empty_slot = s; break; }
+    // Classic: paladins, shamans and druids have no ranged weapon (their relics are not generated)
+    uint8 const cls = p->GetClass();
+    if (empty_slot == 0xFF && cls != CLASS_PALADIN && cls != CLASS_SHAMAN && cls != CLASS_DRUID &&
+        !p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
+        empty_slot = EQUIPMENT_SLOT_RANGED;
     const bool under_geared =
         weaponless || (avg_eff < uint32(lvl)) || dungeon_undergear || slot_outlier || empty_slot != 0xFF || unusable_mask != 0 || (owned_lv && refresh_due);
     if (!under_geared) return;
@@ -3520,17 +3576,12 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     // historical backlog drains overnight without spiking the tick.
     ++regear_count;
 
-    // For altbots we only ever fill an empty weapon slot (legacy-safe).
-    const bool armor_ok = !is_altbot;
     // Classic weapon skills are trained; a bot that never met a weapon master would have every weapon pick of a skill
     // it lacks filtered out (Testwar kept a starter sword at 60). A player's own alt keeps its own skills.
-    if (!is_altbot)
-    {
-        ::Playerbot::API api(p);
-        api.learn_weapon_skills_free();
-        api.learn_riding_free();
-        // A companion's spells, talents and repairs: CompanionUpkeep, every pass whatever its gear.
-    }
+    ::Playerbot::API api(p);
+    api.learn_weapon_skills_free();
+    api.learn_riding_free();
+    // A companion's spells, talents and repairs: CompanionUpkeep, every pass whatever its gear.
 
     Gear::GearGenerationContext ctx;
     ctx.level  = lvl;
@@ -3553,23 +3604,8 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
     {
         bool const is_worst = (slot_outlier && g.slot == worst_slot) || (empty_slot != 0xFF && g.slot == empty_slot);
         if (is_worst) { worst_slot_reason = "reached equip"; worst_slot_pick = g.item_entry; }
-        const bool is_weapon = (g.slot == EQUIPMENT_SLOT_MAINHAND ||
-                                g.slot == EQUIPMENT_SLOT_OFFHAND ||
-                                g.slot == EQUIPMENT_SLOT_RANGED);
-        if (!is_weapon && !armor_ok)
-        {
-            if (is_worst) worst_slot_reason = "altbot: armor slots not touched";
-            continue;   // altbot: weapon-only
-        }
 
         Item const* cur = p->GetItemByPos(INVENTORY_SLOT_BAG_0, g.slot);
-        // Altbots NEVER have an occupied slot replaced (legacy invariant:
-        // owner alts only ever got an EMPTY weapon filled, never a swap).
-        if (is_altbot && cur)
-        {
-            if (is_worst) worst_slot_reason = "altbot: occupied slot never replaced";
-            continue;
-        }
         // Entry-equality guard: never re-store the item already worn
         // (the generator is deterministic — without this the pass would
         // re-buy the same piece forever -> unbounded bag growth).
@@ -3635,7 +3671,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
         // offhand can go to the bags, so a bot with full bags kept its starter mainhand next to an offhand forever
         // (Testwar, 2026-10-05). The generator gives no offhand with a two-hander, so take the worn one off first: to
         // the bags when there is room, otherwise it is destroyed, like any piece a generated upgrade replaces.
-        if (g.slot == EQUIPMENT_SLOT_MAINHAND && !is_altbot && gtpl && gtpl->GetInventoryType() == INVTYPE_2HWEAPON &&
+        if (g.slot == EQUIPMENT_SLOT_MAINHAND && gtpl && gtpl->GetInventoryType() == INVTYPE_2HWEAPON &&
             p->CanUseItem(gtpl) == EQUIP_ERR_OK)
         {
             if (Item* off = p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
@@ -3669,7 +3705,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
         }
         ItemPosCountVec dest;
         bool staged = (p->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, g.item_entry, 1) == EQUIP_ERR_OK);
-        if (!staged && !is_altbot && FreeOneJunkBagSlot(p))
+        if (!staged && FreeOneJunkBagSlot(p))
         {
             // Bags full — first try the least-destructive route: drop ONE grey
             // vendor-trash item (a player clears junk to equip an upgrade) and
@@ -3689,30 +3725,27 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
             // swapping an upgrade with a full pack); for an empty slot just
             // equip. Validate equippability (proficiency/level/unique) BEFORE
             // destroying anything so a refusal never leaves the slot naked.
-            if (!is_altbot)
+            uint16 eq_dest_direct;
+            InventoryResult dmsg =
+                p->CanEquipNewItem(g.slot, eq_dest_direct, g.item_entry, /*swap*/ cur != nullptr);
+            if (dmsg == EQUIP_ERR_OK)
             {
-                uint16 eq_dest_direct;
-                InventoryResult dmsg =
-                    p->CanEquipNewItem(g.slot, eq_dest_direct, g.item_entry, /*swap*/ cur != nullptr);
-                if (dmsg == EQUIP_ERR_OK)
+                if (cur)
+                    p->DestroyItem(INVENTORY_SLOT_BAG_0, g.slot, true);
+                if (p->EquipNewItem(eq_dest_direct, g.item_entry, ItemContext::NONE, true))
                 {
-                    if (cur)
-                        p->DestroyItem(INVENTORY_SLOT_BAG_0, g.slot, true);
-                    if (p->EquipNewItem(eq_dest_direct, g.item_entry, ItemContext::NONE, true))
-                    {
-                        p->AutoUnequipOffhandIfNeed();
-                        ++swapped;
-                        continue;
-                    }
-                    if (is_worst) worst_slot_reason = "bags full, direct EquipNewItem returned null";
+                    p->AutoUnequipOffhandIfNeed();
+                    ++swapped;
+                    continue;
                 }
-                else if (is_worst)
-                {
-                    static thread_local std::string s_reason;
-                    s_reason = "bags full, direct-equip refused: CanEquipNewItem="
-                             + std::to_string(uint32(dmsg));
-                    worst_slot_reason = s_reason.c_str();
-                }
+                if (is_worst) worst_slot_reason = "bags full, direct EquipNewItem returned null";
+            }
+            else if (is_worst)
+            {
+                static thread_local std::string s_reason;
+                s_reason = "bags full, direct-equip refused: CanEquipNewItem="
+                         + std::to_string(uint32(dmsg));
+                worst_slot_reason = s_reason.c_str();
             }
             continue;   // bags full and direct-equip not possible — skip slot
         }
@@ -3749,9 +3782,9 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
             gear_refresh_key_[id] = refresh_key;
         TC_LOG_INFO("playerbot.v2",
             "[GearBackfill] re-geared under-geared bot {} (class {} L{}): {} slot(s), "
-            "avg_eff_ilvl {} (was below level){}",
+            "avg_eff_ilvl {} (was below level)",
             p->GetName(), uint32(p->GetClass()), uint32(lvl), swapped,
-            avg_eff, is_altbot ? " [altbot weapon-only]" : "");
+            avg_eff);
     }
     else if (owned_lv && refresh_due)
     {

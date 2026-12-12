@@ -32,6 +32,11 @@
       "ra_port": 3446
     }
   },
+  "public_realms": {
+    "ids": [],
+    "join_url": "",
+    "discord_url": ""
+  },
   "ra": {
     "host": "127.0.0.1",
     "user": "",

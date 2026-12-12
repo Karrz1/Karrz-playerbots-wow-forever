@@ -286,6 +286,13 @@ struct classic_npc_squire_rowe : public ScriptedAI
     {
         // Squire Rowe also takes Stormwind Rendezvous (Wowhead WoW Forever lists him as a second turn-in), so a completed quest is not
         // stranded when Windsor's event fails or reloads (ntlf9t, ForeverCore fork, 3dcd8652).
+        // Speaking with him fills Stormwind Rendezvous' "Speak with Squire Rowe" objective. On the live client that objective is
+        // type 0 (monster) on Rowe (QuestObjective 476346), which only kill credit fills: the gossip hello's talk-to credit
+        // (WorldSession::HandleGossipHelloOpcode) covers type 3 alone, so without this the quest never completes and the menu below
+        // never offers to call Windsor. Credit first, so the quest menu and the checks below see the quest complete.
+        if (player->GetQuestStatus(QUEST_STORMWIND_RENDEZVOUS) == QUEST_STATUS_INCOMPLETE)
+            player->KilledMonsterCredit(NPC_ROWE, me->GetGUID());
+
         player->PrepareQuestMenu(me->GetGUID());
 
         if (ClassicIsQuestDone(player, QUEST_STORMWIND_RENDEZVOUS) && !ClassicIsQuestDone(player, QUEST_THE_GREAT_MASQUERADE))
@@ -487,12 +494,18 @@ struct classic_npc_reginald_windsor : public ScriptedAI
         DragsGUIDs.fill(ObjectGuid::Empty);
     }
 
-    // VMaNGOS constructor / JustRespawned -> ResetCreature()
+    // VMaNGOS JustRespawned -> ResetCreature(). The constructor already reset him, and TC calls JustAppeared on his first update,
+    // after Squire Rowe has handed over the player and himself (SetGUID right after the summon): resetting there wiped both, so
+    // Windsor never greeted the player or turned quest giver at the gate, and Rowe stayed busy (Discord ysy0312 12-07).
     void JustAppeared() override
     {
         ScriptedAI::JustAppeared();
-        ResetCreature();
+        if (_appeared)
+            ResetCreature();
+        _appeared = true;
     }
+
+    bool _appeared = false;
 
     // Squire Rowe hands over the player and himself (VMaNGOS writes playerGUID / m_squireRoweGuid directly)
     void SetGUID(ObjectGuid const& guid, int32 id) override

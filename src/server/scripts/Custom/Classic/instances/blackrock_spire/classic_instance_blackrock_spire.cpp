@@ -255,6 +255,7 @@ enum ClassicBlackrockSpireEncounterBosses : uint32
     CBRS_ENC_BEAST = 11,
     CBRS_ENC_DRAKKISATH = 12,
     CBRS_ENC_VALTHALAK = 13,
+    CBRS_ENC_MOR_GRAYHOOF = 14,
     CBRS_ENC_MAX
 };
 
@@ -274,7 +275,8 @@ constexpr ClassicDungeonBossEntry ClassicBlackrockSpireEncounterBossEntries[] =
     { CBRS_ENC_REND, 10339, CLASSIC_DUNGEON_BOSS_ENGAGE_ONLY }, // Gyth
     { CBRS_ENC_BEAST, 10430 }, // The Beast
     { CBRS_ENC_DRAKKISATH, 10363 }, // General Drakkisath
-    { CBRS_ENC_VALTHALAK, 16042 } // Lord Valthalak
+    { CBRS_ENC_VALTHALAK, 16042 }, // Lord Valthalak
+    { CBRS_ENC_MOR_GRAYHOOF, 16080 } // Mor Grayhoof (Dungeon Set 2 summon, client 71346)
 };
 }
 
@@ -304,7 +306,8 @@ public:
                 { CBRS_ENC_REND, {{ 3063 }} },
                 { CBRS_ENC_BEAST, {{ 3068 }} },
                 { CBRS_ENC_DRAKKISATH, {{ 3069 }} },
-                { CBRS_ENC_VALTHALAK, {{ 3070 }} }
+                { CBRS_ENC_VALTHALAK, {{ 3070 }} },
+                { CBRS_ENC_MOR_GRAYHOOF, {{ 3761 }} }
             };
             LoadDungeonEncounterData(encounters);
 

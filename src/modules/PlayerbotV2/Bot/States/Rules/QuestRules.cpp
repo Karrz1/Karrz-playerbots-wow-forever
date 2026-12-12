@@ -585,6 +585,8 @@ bool WalkToKnownHubGate(BotSnapshotView const& s, BotAI& ai,
     // No reachable offer to grab. Already have at least one quest? Let the
     // existing quest-walk rules pull us toward the objective POI / ender — the
     // far-hub seek below is only for the genuine "nothing to do" (questless) case.
+    // A Polestar guide decides where a questless character goes (idle:guide_follow@699), not the hub seek.
+    if (s.raw().guide.active && !s.raw().guide.allow_native) return false;
     if (!s.raw().quest_log.quests.empty()) return false;
     // NOTE (2026-06-17): the old "no offer/turn-in in scan -> return false" gate
     // was REMOVED. It deferred near-giver bots to wander_to_quest_hub, which is

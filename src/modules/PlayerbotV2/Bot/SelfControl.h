@@ -134,7 +134,8 @@ inline Mask ParseFeature(std::string_view w)
     if (w == "heal" || w == "heals" || w == "healing")                  return Heal;
     if (w == "pull" || w == "pulling")                                  return Pull;
     if (w == "move" || w == "movement" || w == "walk" || w == "follow") return Move;
-    if (w == "npc" || w == "npcs" || w == "quest" || w == "quests" || w == "interact") return Npc;
+    // "quest" is not an alias: `.playerbot self quest on|off` is the self bot's questing switch (scoon, cs_playerbot_v2 HandleSelfQuesting).
+    if (w == "npc" || w == "npcs" || w == "interact")                  return Npc;
     if (w == "loot" || w == "looting" || w == "autoloot")               return Loot;
     if (w == "autoattack" || w == "attack" || w == "melee")             return AutoAttack;
     if (w == "engage" || w == "assist")                                 return Engage;

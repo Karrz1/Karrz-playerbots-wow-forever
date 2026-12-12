@@ -4,6 +4,7 @@
 
 #include "StateBase.h"
 #include "Bot/BotAI.h"
+#include "Bot/TravelForm.h"
 #include "Diagnostics/DamageParity.h"
 #include "Bot/Formation.h"                      // StableJitter / MeleeArcSpot (SpreadOut)
 #include "Bot/BotSnapshotView.h"
@@ -56,6 +57,7 @@
 #include <cmath>
 #include <algorithm>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 
 namespace Playerbot::States {
@@ -1771,7 +1773,10 @@ struct HelpRunnerStopper
     bool   combo;         // needs a combo point
 };
 // Vanilla first ranks (the cast resolves the known rank): Concussive Shot, Wing Clip, Hamstring, Kidney Shot, Hammer of Justice,
-// Frost Shock.
+// Frost Shock, Curse of Exhaustion (talent; skipped when not known), Entangling Roots, Frostbolt. The mage and the druid had none: in
+// st_full (11 Dec) an Atal'ai High Priest ran from the Jammal'an stairs at 14 %, the hunter's Concussive Shot was the only stop, the
+// mage switched to it and shot nothing that slows, and it came back with Jammal'an and eight Deathwalkers (the wipe of that run).
+// The instant ones first; Roots and Frostbolt have a cast time, so a stopper that is instant for another class is not held up by them.
 constexpr HelpRunnerStopper kHelpRunnerStoppers[] = {
     { CLASS_HUNTER,  5116, false, false },
     { CLASS_HUNTER,  2974, false, false },
@@ -1779,6 +1784,9 @@ constexpr HelpRunnerStopper kHelpRunnerStoppers[] = {
     { CLASS_ROGUE,    408, true,  true  },
     { CLASS_PALADIN,  853, true,  false },
     { CLASS_SHAMAN,  8056, false, false },
+    { CLASS_WARLOCK, 18223, false, false },
+    { CLASS_DRUID,    339, false, false },
+    { CLASS_MAGE,     116, false, false },
 };
 
 // ---- Line-of-sight pull (PveOrder::sight_pull; PveGroupCoordinator::PlanSightPull) ----
@@ -1796,6 +1804,21 @@ constexpr int32 kSightPullHealFirstPct = 50;   // a member under this share of h
 // healed nobody, and a tank whose mobs stood just outside the 8 y circle round the spot waited while they beat it. Now a healer only walks
 // to the spot, and only while nobody is low; a bot fights any mob in its own reach or at the spot; a ranged bot shoots a mob out there
 // that it can see from where it stands; only a bot with nothing to fight waits.
+// The last tick each bot waited round the corner (combat:sight_pull_wait), for GroupIdleProbe: a wait with a reason, not idling.
+static std::mutex g_sight_wait_mu;
+static std::unordered_map<uint64, uint32> g_sight_wait_ms;
+static void NoteSightPullWait(BotSnapshotView const& s, uint32 now_ms)
+{
+    std::lock_guard<std::mutex> lock(g_sight_wait_mu);
+    g_sight_wait_ms[uint64(s.raw().guid.GetCounter())] = now_ms ? now_ms : 1u;
+}
+static uint32 SightPullWaitMs(BotSnapshotView const& s)
+{
+    std::lock_guard<std::mutex> lock(g_sight_wait_mu);
+    auto const it = g_sight_wait_ms.find(uint64(s.raw().guid.GetCounter()));
+    return it == g_sight_wait_ms.end() ? 0u : it->second;
+}
+
 static bool SightPullTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit)
 {
     PveOrder const& po = s.raw().pve_order;
@@ -1865,12 +1888,36 @@ static bool SightPullTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView
         if (vx * vx + vy * vy <= kSightPullShootYd * kSightPullShootYd)
             return false;
     }
+    // The wait round the corner is bounded: a mob out there that has not come in after kSightPullWaitCapMs will not come (it holds its
+    // spot, or it fights a pet or a member out there), and the bot goes out to it as a player would. The clock is per bot and per mob,
+    // and starts again when the bot has not waited for 3 s (the next sight pull).
+    {
+        constexpr uint32 kSightPullWaitCapMs = 10000;
+        static std::mutex wait_mu;
+        static std::unordered_map<uint64, std::tuple<uint64, uint32, uint32>> wait_clock;   // bot -> {mob, since, last}
+        std::lock_guard<std::mutex> lock(wait_mu);
+        auto& [mob, since, last] = wait_clock[uint64(s.raw().guid.GetCounter())];
+        if (mob != v->guid.GetCounter() || since == 0 || now_ms - last > 3000u)
+        {
+            mob = v->guid.GetCounter();
+            since = now_ms ? now_ms : 1u;
+        }
+        last = now_ms;
+        if (now_ms - since >= kSightPullWaitCapMs)
+        {
+            if (now_ms - since < kSightPullWaitCapMs + 1000u)
+                TC_LOG_INFO("playerbot.v2", "[sight_pull] {} waited {} s for entry {} ({}) to come round: goes out to it", s.name(),
+                            kSightPullWaitCapMs / 1000u, v->entry, v->guid.GetCounter());
+            return false;
+        }
+    }
     if (s.is_moving())
         emit.stop_movement();
     if (RaidLogDue(RaidLogKey(s, RaidLogKind::SightPull), now_ms, 4000u))
         TC_LOG_INFO("playerbot.v2", "[sight_pull] {} waits at the spot for entry {} ({}), {:.0f} y off out of sight", s.name(), v->entry,
                     v->guid.GetCounter(), std::sqrt(d2spot(v->x, v->y)));
     ai.set_last_rule_fired("combat:sight_pull_wait");
+    NoteSightPullWait(s, now_ms);
     return true;
 }
 
@@ -1995,7 +2042,7 @@ bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& 
     float bx, by, bz; s.position(bx, by, bz);
     NearbyUnit const* nearest = nullptr;
     float nearest_d2 = 0.f, cx = 0.f, cy = 0.f, near25_d2 = 25.f * 25.f;
-    uint32 n = 0, n_melee = 0;
+    uint32 n = 0, n_melee = 0, n_immune = 0;
     int32 max_hp_pct = 0;
     bool any_player = false, any_near25 = false;
     for (NearbyUnit const& u : s.attackers())
@@ -2004,6 +2051,7 @@ bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& 
         if (u.is_player) { any_player = true; continue; }
         float const ddx = u.x - bx, ddy = u.y - by, d2 = ddx * ddx + ddy * ddy;
         ++n; cx += u.x; cy += u.y;
+        if (u.damage_immune) ++n_immune;
         if (d2 <= 9.f * 9.f) ++n_melee;
         if (d2 <= near25_d2) any_near25 = true;
         if (!nearest || d2 < nearest_d2) { nearest = &u; nearest_d2 = d2; }
@@ -2034,6 +2082,10 @@ bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& 
     {
         if (n == 0 || survival_item_used) return false;
         if (snap.last_end_ms != 0 && now - snap.last_end_ms < 20'000u) return false;
+        // A mob that takes no damage of any school (Blackthorne's Ward in Hyjal until the Staff of the Mountain takes it off) is fought
+        // to the bot's death whatever its health: the bot runs at once, and the mob leashes home. Hyjal, dev 2026-12-06: bots fought
+        // warded Blackthorne cultists and adepts again and again, 54 bot deaths in 15 minutes.
+        bool const immune_run = n_immune > 0;
         int32 thr;
         switch (s.cls())
         {
@@ -2044,15 +2096,15 @@ bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& 
         bool const heals = (s.cls() == CLASS_PRIEST || s.cls() == CLASS_PALADIN || s.cls() == CLASS_DRUID ||
                             s.cls() == CLASS_SHAMAN) && s.power_pct(POWER_MANA) >= 20 && n == 1;
         if (heals) thr = std::min(thr, 15);
-        if (s.hp_pct() > thr) return false;
-        if (max_hp_pct <= 25) return false;   // it is about to die: finish it
+        if (!immune_run && s.hp_pct() > thr) return false;
+        if (!immune_run && max_hp_pct <= 25) return false;   // it is about to die: finish it
         // A paladin's Lay on Hands is the survival tool: heal to full and fight on.
         if (s.cls() == CLASS_PALADIN && s.knows_spell(633) && s.is_ready(633) && s.can_cast() && emit.cast(633, s.guid()))
         {
             ai.set_last_rule_fired("combat:solo_flee_lay_on_hands");
             return true;
         }
-        if (s.is_casting() && s.raw().cast.current_cast_remaining.count() > 0 && s.hp_pct() > 10) return false;
+        if (!immune_run && s.is_casting() && s.raw().cast.current_cast_remaining.count() > 0 && s.hp_pct() > 10) return false;
     }
 
     // ---- Commit / end ----
@@ -2092,8 +2144,8 @@ bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& 
         snap.active = true; snap.start_ms = now ? now : 1u; snap.calm_since_ms = 0;
         snap.tools = 0; snap.last_tool_ms = 0; snap.has_dest = false;
         snap.px = bx; snap.py = by; snap.progress_ms = snap.start_ms;
-        TC_LOG_INFO("playerbot.v2", "[solo_flee] {} runs: hp={}% attackers={} (melee {}) victim_hp<={}%",
-            s.name(), s.hp_pct(), n, n_melee, max_hp_pct);
+        TC_LOG_INFO("playerbot.v2", "[solo_flee] {} runs: hp={}% attackers={} (melee {}) victim_hp<={}%{}",
+            s.name(), s.hp_pct(), n, n_melee, max_hp_pct, n_immune ? fmt::format(" ({} take no damage)", n_immune) : std::string());
         if (!s.victim().IsEmpty()) ai.note_engage(s.victim(), now, 60'000u);
         if (!s.pet_guid().IsEmpty()) emit.pet_set_command_state(1 /*COMMAND_FOLLOW*/);
     }
@@ -2357,6 +2409,9 @@ bool MeleeSpreadSpot(BotSnapshotView const& s, GroupSnapshotView const& g, Nearb
     return false;
 }
 
+// GroupFightPick: a melee bot walks to a mob farther than this only when the mob does not stand in an idle pack's aggro reach.
+static constexpr float kMeleeChaseFreeYd = 8.0f;
+
 // The player a bot in the group's fight answers to (BotAI::update_group_fight picks the same one).
 static GroupMemberSummary const* GroupFightLeader(BotAI const& ai, BotSnapshotView const& s, GroupSnapshotView const& g)
 {
@@ -2378,6 +2433,19 @@ static GroupMemberSummary const* GroupFightLeader(BotAI const& ai, BotSnapshotVi
 // target, the leader's target, then the nearest mob on a member; a tank first takes a mob off a non-tank. Only mobs of the group's own
 // fight (GroupControl::LeaderFightMayJoin), never a mob in combat with someone across the map. A damage dealer keeps a live victim of the
 // fight unless the leader names another; a tank switches at most every 2 s. Returns true when it started an attack.
+// The bot's victim is a live mob running for help (HelpRunnerTick switched to it) still within the reach that rule takes runners at:
+// the target picks below keep it. One that got further away is let go (nobody runs after it into the next pack).
+static bool VictimRunsForHelp(BotSnapshotView const& s)
+{
+    NearbyUnit const* v = s.victim_info();
+    if (!v || s.victim().IsEmpty() || v->guid != s.victim() || !v->seeks_help || v->hp <= 0 || !v->unit_in_combat)
+        return false;
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    float const dx = v->x - bx, dy = v->y - by, dz = v->z - bz;
+    return dx * dx + dy * dy + dz * dz <= kHelpRunnerRangedYd * kHelpRunnerRangedYd;
+}
+
 static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit)
 {
     Role const role = ai.effective_role(s);
@@ -2450,6 +2518,19 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
         c.mob.forbidden = std::find(forbidden.begin(), forbidden.end(), u.guid) != forbidden.end() || ai.engage_shielded(u.guid, now)
             || ai.chase_unreachable(u.guid, now);   // the chase found no path to it twice in a row: the next mob, not a stand beside the fight
         c.mob.dist = std::sqrt((u.x - bx) * (u.x - bx) + (u.y - by) * (u.y - by) + (u.z - bz) * (u.z - bz));
+        // A mob that stands off out of reach inside an idle pack's aggro reach is not walked to by a bot that fights in melee: the
+        // walk pulls that pack as well. It stays the ranged bots' target and the line-of-sight pull's to bring in; the player's own
+        // order still sends the bot. st_full 10 Dec: an Atal'ai High Priest cast at the tank from 32 y beside three idle Atal'ai
+        // Deathwalkers and another mob near Jammal'an; the tank walked out to it, pulled them all, a Deathwalker's Fear ran it into
+        // Jammal'an, and the group wiped.
+        if (!c.mob.forbidden && !named && c.mob.dist > kMeleeChaseFreeYd && (role == Role::Tank || IsMeleeSpec(s.cls(), s.spec()))
+            && PointInUnpulledPackReach(s, u.x, u.y, u.z))
+        {
+            c.mob.forbidden = true;
+            if (RaidLogDue(RaidLogKey(s, RaidLogKind::PackReachLeave), now, 5000u))
+                TC_LOG_INFO("playerbot.v2", "[group_fight] {} leaves entry {} ({}) {:.0f} y off: it stands in an idle pack's aggro reach",
+                    s.name(), u.entry, u.guid.GetCounter(), c.mob.dist);
+        }
         // A mob on someone who is not a tank (a member or a member's pet): the tank's to take.
         c.on_non_tank = !on_me && (vk == ThreatVictim::MemberPet || (vk == ThreatVictim::Member && !(victim_member && victim_member->role == Role::Tank)));
         cands.push_back(c);
@@ -2461,6 +2542,12 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
         return false;
 
     ObjectGuid const cur = s.victim();
+    // A damage dealer on a mob that runs for help (combat:help_runner put it there) stays on it until it is dead or stops running: a
+    // running mob has no victim, so it is no candidate of the fight here, and the pick took the bot straight back to the fight every
+    // tick. st_full 11 Dec (1211c): the mage and the hunter switched to an Atal'ai High Priest running at 14 %, the pick took them
+    // back to a "priority add" Deathwalker within the second, the runner got away at 6 % and brought the Jammal'an room in.
+    if (role != Role::Tank && VictimRunsForHelp(s))
+        return false;
     int cur_idx = -1;
     for (size_t i = 0; i < units.size(); ++i)
         if (units[i]->guid == cur) { cur_idx = int(i); break; }
@@ -2543,7 +2630,32 @@ struct GroupIdleProbe
         bool const acting = emit.combat_action_count() != actions_before || emit.emitted_count() != emitted_before || s.is_casting() ||
                             s.gcd_active() || s.is_moving() || landing;
         bool const controlled = s.is_stunned() || s.is_feared() || s.raw().vitals.is_confused;   // a root alone is no excuse: casters still cast
-        if (acting || controlled)
+        // Waiting round the corner of a line-of-sight pull for the mobs out there to come in (SightPullTick, at most 10 s a mob) is the
+        // fight's plan, not idling: wc/rfk/zf/rfd_full_tanklead dfull-1211 counted it as group_idle after 5-6 s.
+        uint32 const sight_wait_ms = SightPullWaitMs(s);
+        bool const sight_waiting = sight_wait_ms != 0 && now - sight_wait_ms <= 1500u;
+        // Nothing of the fight can be hurt: every mob fighting the group takes no damage (NearbyUnit::damage_immune). A bot has nothing
+        // to do then, as a player has none: Sunken Temple, st_full 10 Dec, an Atal'ai Deathwalker's Spirit (8317, immune to every school)
+        // chased the priest and the mage after their Deathwalkers died, the group's fight stayed on, and three bots counted as idle
+        // in it twice (3793 s and 4057 s) with no other mob alive.
+        bool hurtable = false;
+        auto const fights_group = [](NearbyUnit const& u)
+        {
+            if (u.hp <= 0 || !u.unit_in_combat || u.damage_immune || u.no_xp_kill || u.is_pacified)
+                return false;
+            switch (ThreatVictim(u.victim_kind))
+            {
+                case ThreatVictim::Me: case ThreatVictim::Tank: case ThreatVictim::Member: case ThreatVictim::MemberPet:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        for (NearbyUnit const& u : s.raw().combat.attackers)
+            if (!hurtable && fights_group(u)) hurtable = true;
+        for (NearbyUnit const& u : s.raw().combat.nearby_enemies)
+            if (!hurtable && fights_group(u)) hurtable = true;
+        if (acting || controlled || sight_waiting || !hurtable)
         {
             ai.set_group_idle_since_ms(0);
             return;
@@ -2615,6 +2727,30 @@ void DispatchInCombat(BotAI& ai,
                       BotIntentEmitter& emit)
 {
     NoFightTick(ai, snapshot, emit);
+    // The chase leash of a led melee bot, for every enemy out of its melee reach, before any rule picks a target (BotAI::chase_leashed).
+    // The gap-close below dropped such a mob (combat:companion_leash), and the next tick a target pick took it straight back: a bear
+    // tank in Ragefire Chasm switched between the Molten Elemental on it and an Earthborer on the mage five times a second and dropped
+    // its swing each time (botfix-1206 AFTER; victimtrace-1207: Apl_Classic_Druid's loose-mob pickup started it, the leash stopped it).
+    // The same bots as the gap-close: melee, not a healer, not a battleground's flag carrier (the leash is off in battlegrounds).
+    {
+        std::vector<ObjectGuid> leashed;
+        if (snapshot.is_in_instance() && !snapshot.in_battleground() && ai.dungeon_autopilot_suspended() &&
+            ai.effective_role(snapshot) != Role::Healer && IsMeleeSpec(snapshot.cls(), snapshot.spec()))
+        {
+            float bx, by, bz;
+            snapshot.position(bx, by, bz);
+            for (NearbyUnit const& u : snapshot.raw().combat.nearby_enemies)
+            {
+                if (u.hp <= 0)
+                    continue;
+                float const reach = MeleeReach::Of(u.combat_reach);
+                float const dx = u.x - bx, dy = u.y - by, dz = u.z - bz;
+                if (dx * dx + dy * dy + dz * dz > reach * reach && CompanionChaseLeashed(ai, snapshot, group, u))
+                    leashed.push_back(u.guid);
+            }
+        }
+        ai.set_chase_leashed(std::move(leashed), snapshot.published_at_ms());
+    }
     // Reports a damage bot that ends this tick with nothing to do ([dps_idle_reason]).
     CombatIdleProbe const idle_probe{ ai, snapshot, emit, emit.combat_action_count(), ai.rule_fire_seq() };
     GroupIdleProbe const group_idle_probe{ ai, snapshot, emit, emit.combat_action_count(), emit.emitted_count(), ai.rule_fire_seq() };
@@ -2700,6 +2836,13 @@ void DispatchInCombat(BotAI& ai,
     // spells — without dismounting it just sits there while enemies kill
     // it. Fire one dismount per combat-entry; next tick the snapshot
     // reflects is_mounted=false and the rotation runs normally.
+    // Ghost Wolf / Travel Form taken for a walk (Bot/TravelForm.h) blocks every cast: drop it as a rider gets down.
+    if (uint32 const form = ::Playerbot::V2::TravelForm::Active(snapshot); form && !snapshot.is_mounted())
+    {
+        emit.cancel_aura(form);
+        ai.set_last_rule_fired("combat:leave_travel_form");
+        return;
+    }
     if (snapshot.is_mounted())
     {
         emit.dismount();
@@ -3739,7 +3882,7 @@ void DispatchInCombat(BotAI& ai,
         Role const sk_role = ai.effective_role(snapshot);
         // A boss fight script picks the target (it already honours the skull): this rule would be a second voice.
         bool const script_target = snapshot.raw().raid_order.script_names_target();
-        if (!skull.IsEmpty() && snapshot.victim() != skull && sk_role != Role::Tank && sk_role != Role::Healer &&
+        if (!skull.IsEmpty() && snapshot.victim() != skull && sk_role != Role::Tank && sk_role != Role::Healer && !VictimRunsForHelp(snapshot) &&
             !HeldByOwner(ai, snapshot) && !script_target)
             for (auto const& u : snapshot.nearby_enemies())
             {
@@ -3772,7 +3915,7 @@ void DispatchInCombat(BotAI& ai,
         auto const& kf_po = snapshot.raw().pve_order;
         if (kf_po.active && !kf_po.kill_focus.IsEmpty() &&
             snapshot.is_alive() && !snapshot.is_casting() && !on_owner_attack &&
-            snapshot.victim() != kf_po.kill_focus &&
+            snapshot.victim() != kf_po.kill_focus && !VictimRunsForHelp(snapshot) &&
             !snapshot.raw().raid_order.script_names_target())   // a boss fight script picks the target
         {
             for (auto const& u : snapshot.nearby_enemies())
@@ -5216,7 +5359,9 @@ void DispatchInCombat(BotAI& ai,
         return;
     }
     ObjectGuid t = snapshot.victim();
-    if (t.IsEmpty()) t = snapshot.current_target();
+    // The selection only when it is a live hostile: a self bot whose player had selected himself (or a friend to heal) opened on that
+    // player (immune-mobs-1206 r1: "[attack_start] Tpimmune attacks Player-...", its own guid, rule combat:fallback_attack).
+    if (t.IsEmpty() && snapshot.current_target_hostile()) t = snapshot.current_target();
     if (t.IsEmpty())
     {
         if (NearbyUnit const* a = snapshot.highest_threat_attacker())

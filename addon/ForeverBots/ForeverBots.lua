@@ -1040,6 +1040,7 @@ local function MakeSkinButton(parent, text, w, h, o)
     local b = CreateFrame("Button", nil, parent, o.order and "UIPanelButtonTemplate,SecureActionButtonTemplate" or "UIPanelButtonTemplate")
     b:SetSize(w, h)
     b:SetText(text or "")
+    if Cmd.ns.Theme then Cmd.ns.Theme.Mark(b) end   -- 1.0.0 Remastered: the theme skins every button
     local function Tint(self)
         local fs = self.GetFontString and self:GetFontString()
         if fs and self.fbTint then fs:SetTextColor(self.fbTint[1], self.fbTint[2], self.fbTint[3]) end
@@ -1058,6 +1059,7 @@ local function MakeSkinButton(parent, text, w, h, o)
             if fs then fs:SetTextColor(1, 0.82, 0) end
         end
         Tint(self)
+        if Cmd.ns.Theme then Cmd.ns.Theme.Paint(self) end
     end
     if o.order then
         b:RegisterForClicks("AnyUp", "AnyDown")
@@ -1425,10 +1427,11 @@ local LAYOUT = {
     TOP = 70,
     PANE_H = 250,     -- every tab is this tall: the window never changes size
     FOOTER = 38,
-    TAB_STEP = 44,    -- side tabs down the right edge
+    TAB_STEP = 38,    -- side tabs down the right edge
 }
 local TAB_DEFS = { { "orders", L["Orders"] }, { "bots", L["Bots"] }, { "form", L["Form"] }, { "marks", L["Marks"] }, { "finder", L["Group finder"] },
-                   { "place", L["Positions"] } }   -- no World bots tab (0.6.13, owner decision 2026-11-04: world bots are set in the launcher only)
+                   { "place", L["Positions"] },
+                   { "lang", L["Languages"] }, { "style", L["Style"] } }   -- 1.0.0 Remastered: Languages and Style tabs   -- no World bots tab (0.6.13, owner decision 2026-11-04: world bots are set in the launcher only)
 local frameTabs, framePanes = {}, {}
 local emptyFS, ordersGrid, footerFS
 local nativeFrame = false
@@ -1439,6 +1442,13 @@ local function WindowScale()
     local n = tonumber(ForeverBotsDB.scale)
     if not n then return SCALE_DEFAULT end
     return math.max(SCALE_MIN, math.min(SCALE_MAX, n))
+end
+
+function UI.ApplyScale(n)
+    n = tonumber(n)
+    if not n then return end
+    ForeverBotsDB.scale = math.max(SCALE_MIN, math.min(SCALE_MAX, n))
+    if frame and UI.Locked(frame) then UI.scaleAfterCombat = true elseif frame then frame:SetScale(WindowScale()) end
 end
 
 -- In combat the client refuses Show, Hide and moving for a protected frame, and the secure order buttons make the window and its
@@ -1559,6 +1569,7 @@ function UI.Section(pane, y, text)
     local d = pane:CreateTexture(nil, "ARTWORK")
     d:SetTexture("Interface\\Buttons\\WHITE8X8")
     d:SetVertexColor(0.55, 0.47, 0.25, 0.7)
+    d.fbLine = true   -- recoloured by the theme
     d:SetSize(LAYOUT.CONTENT, 1)
     d:SetPoint("TOPLEFT", pane, "TOPLEFT", 0, -(y + 17))
 end
@@ -1995,13 +2006,15 @@ function UI.BuildTabs()
         marks = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8",
         finder = "Interface\\Icons\\INV_Misc_Spyglass_03",
         place = "Interface\\Icons\\Ability_Warrior_DefensiveStance",
+        lang = "Interface\\Icons\\INV_Misc_Book_09",
+        style = "Interface\\Icons\\INV_Misc_Gear_01",
     }
     -- The tabs are secure click handlers: the client runs their pane switch as its own code, so they work in combat too (an add-on
     -- function may not show or hide the Orders pane in a fight, 0.5.15 in UBRS 2026-10-26: Follow and Stop could not be reached).
     -- Without the secure template (an older client) a tab is a plain button and a switch to or from Orders waits for the end of combat.
     local switchSnippet = [[
         local want = self:GetAttribute("fbtab")
-        for k = 1, 7 do
+        for k = 1, 12 do
             local p = self:GetFrameRef("fbpane" .. k)
             if p then
                 if k == want then p:Show() else p:Hide() end
@@ -2115,6 +2128,7 @@ local function BuildFrame()
         local okI, f = pcall(CreateFrame, "Frame", nil, frame, "InsetFrameTemplate")
         if okI then inset = f end
     end
+    frame.fbInset = inset
     if inset then
         inset:ClearAllPoints()
         inset:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -26)
@@ -2142,6 +2156,13 @@ local function BuildFrame()
     if Cmd.ns.BuildPlace then
         Cmd.ns.BuildPlace(placePane, { Btn = UI.Btn, Section = UI.Section, Tip = Tip })
     end
+    -- 1.0.0 Remastered (ForeverBots_Panels.lua): the Languages and Style tabs, tabs 7 and 8
+    local helpers = { Btn = UI.Btn, Section = UI.Section, Tip = Tip,
+                      GetScale = WindowScale, SetScale = function(n) UI.ApplyScale(n) end }
+    local langPane = UI.NewPane()
+    if Cmd.ns.BuildLanguages then Cmd.ns.BuildLanguages(langPane, helpers) end
+    local stylePane = UI.NewPane()
+    if Cmd.ns.BuildStyle then Cmd.ns.BuildStyle(stylePane, helpers) end
     UI.BuildFooter()
     UI.BuildTabs()
 
@@ -2166,6 +2187,8 @@ local function BuildFrame()
         UpdateEmpty()
     end)
     frame:SetScript("OnHide", function(self) ForeverBotsDB.open = false; UI.afterCombat[self] = nil end)
+    -- last: the theme draws its skin and hooks OnShow after the scripts above are set
+    if Cmd.ns.Theme then Cmd.ns.Theme.Register(frame, { main = true }) end
 end
 
 
@@ -2365,7 +2388,7 @@ local function ToggleMinimapMenu()
     if not mmMenu then
         local m = CreateFrame("Frame", "ForeverBotsMinimapMenu", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
         mmMenu = m
-        m:SetSize(170, 5 * 28 + 12)   -- five items below
+        m:SetSize(170, 10 * 28 + 12)   -- ten items below
         m:SetFrameStrata("DIALOG")
         m:EnableMouse(true)
         if m.SetBackdrop then
@@ -2380,6 +2403,8 @@ local function ToggleMinimapMenu()
             { L["Call saved bots"], function() ServerCommand(".bot summon saved") end },
             { L["Dismiss all bots"], function() ServerCommand(".bot dismiss all") end },
             { CombatPlates.Label(), CombatPlates.Toggle, "plates" },
+            { L["Style"], function() UI.SetWindowShown(true); if frame then ShowTab(8) end end },
+            { "Discord", function() if Cmd.ns.Discord then Cmd.ns.Discord.Show() end end },
             { L["Hide this button"], function()
                 ForeverBotsDB.minimap.hidden = true
                 mmButton:Hide()
@@ -2392,6 +2417,7 @@ local function ToggleMinimapMenu()
             b:SetScript("OnClick", function() m:Hide(); it[2]() end)
             if it[3] == "plates" then m.plates = b end
         end
+        if Cmd.ns.Theme then Cmd.ns.Theme.Popup(m) end
         m:SetScript("OnUpdate", function(self, elapsed)
             -- (the global MouseIsOver no longer exists on this client: "attempt to call a nil value" every frame)
             if self:IsMouseOver() or mmButton:IsMouseOver() then self.away = 0 else self.away = (self.away or 0) + elapsed end
@@ -2590,6 +2616,7 @@ local function BuildBotPanel()
             insets = { left = 4, right = 4, top = 4, bottom = 4 },
         })
     end
+    if Cmd.ns.Theme then Cmd.ns.Theme.Popup(p) end
     local pos = ForeverBotsDB.botPanelPos
     if pos then
         p:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
@@ -3190,11 +3217,41 @@ SlashCmdList.FOREVERBOTS = function(msg)
         Print(L["minimap button: %s"]:format((ForeverBotsDB.minimap and ForeverBotsDB.minimap.hidden) and L["hidden"] or L["shown"]) .. "  (/fb minimap on|off|reset)")
         return
     end
+    if verb == "style" or verb == "theme" then
+        local T = Cmd.ns.Theme
+        if T and T.Exists(class or "") then
+            if T.Set(class) then Print(L["Theme: %s"]:format(T.Name(class))) end
+        else
+            Print("/fb style warcraft|dark|light|horde|alliance|client")
+        end
+        return
+    end
+    if verb == "lang" or verb == "language" then
+        local want = class or ""
+        local ok = (want == "auto")
+        for _, lang in ipairs(ForeverBotsLanguages or {}) do
+            if strlower(lang.code) == want then want = lang.code; ok = true end
+        end
+        if ok then
+            if not Cmd.ns.SetLang(want) then return end
+            Print(L["Reloading the interface..."])
+            ReloadUI()
+        else
+            local codes = {}
+            for _, lang in ipairs(ForeverBotsLanguages or {}) do codes[#codes + 1] = lang.code end
+            Print("/fb lang auto|" .. table.concat(codes, "|"))
+        end
+        return
+    end
+    if verb == "discord" then
+        Print("Discord: " .. (Cmd.ns.DISCORD_URL or ""))
+        if Cmd.ns.Discord then Cmd.ns.Discord.Show() end
+        return
+    end
     if verb == "scale" then
         local n = tonumber(class)
         if n then
-            ForeverBotsDB.scale = math.max(SCALE_MIN, math.min(SCALE_MAX, n))
-            if frame and UI.Locked(frame) then UI.scaleAfterCombat = true elseif frame then frame:SetScale(WindowScale()) end
+            UI.ApplyScale(n)
         end
         Print(L["window size: %.2f  (/fb scale %s-%s, default %s)"]:format(WindowScale(), SCALE_MIN, SCALE_MAX, SCALE_DEFAULT))
         return
@@ -3445,7 +3502,7 @@ SlashCmdList.FOREVERBOTS = function(msg)
         Toggle()
     else
         Print(L["unknown /fb word \"%s\" (add-on %s)"]:format(tostring(verb), UI.version or "?"))
-        Print("/fb opens the window; /fb add <class> [tank|healer|dps]; /fb raidready; /fb call|dismiss|save|unsave|regear [name|all]; /fb delete <name>; /fb list; /fb fallback; /fb pullback; /fb rally; /fb formation circle|arrow|line|none; /fb spacing tight|close|spread; /fb distance <1-20>; /fb maintank [name]; /fb bot on|off; /fb tank <name> <marker>|clear; /fb assign <name> <marker> [role]|clear|list; /fb minimap on|off|reset; /fb scale <0.7-1.5>; /fb resume; /fb flee; /fb quick; /fb hire [on|off]; /fb dungeon [name|any|leave|cancel]; /fb debug on|off; /fb perf [reset]; /fb part [name on|off]")
+        Print("/fb opens the window; /fb add <class> [tank|healer|dps]; /fb raidready; /fb call|dismiss|save|unsave|regear [name|all]; /fb delete <name>; /fb list; /fb fallback; /fb pullback; /fb rally; /fb formation circle|arrow|line|none; /fb spacing tight|close|spread; /fb distance <1-20>; /fb maintank [name]; /fb bot on|off; /fb tank <name> <marker>|clear; /fb assign <name> <marker> [role]|clear|list; /fb minimap on|off|reset; /fb scale <0.7-1.5>; /fb style warcraft|dark|light|horde|alliance|client; /fb lang <code|auto>; /fb discord; /fb resume; /fb flee; /fb quick; /fb hire [on|off]; /fb dungeon [name|any|leave|cancel]; /fb debug on|off; /fb perf [reset]; /fb part [name on|off]")
     end
 end
 UI.slash = SlashCmdList.FOREVERBOTS

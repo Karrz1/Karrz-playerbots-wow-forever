@@ -68,4 +68,72 @@ std::vector<std::pair<uint32, uint32>> RollCustomizationChoices(std::vector<Cust
     return out;
 }
 
+// `.playerbot create Name,Surname,race,class,gender,v1,v2,...`: the appearance a GM asks for. `options` are in the order the
+// character creator shows them, each option's choices too; wanted[i] is the 1-based number of the choice for options[i]
+// (0 or no value = rolled). The rolled options still honour the dependencies of the chosen ones (a hair colour that exists
+// for one hair style only), so the roll is retried until every chosen value fits.
+enum class CustomizationPickError
+{
+    None,
+    TooManyValues,      // more values than the race/sex has options
+    ValueOutOfRange,    // wanted[option] is above the number of choices of that option
+    DependencyUnmet,    // wanted[option] needs a choice of another option that the other values rule out
+};
+
+struct CustomizationPickResult
+{
+    CustomizationPickError error = CustomizationPickError::None;
+    size_t option = 0;                                  // index into `options` the error is about
+    std::vector<std::pair<uint32, uint32>> choices;     // (option id, choice id), sorted by option id
+};
+
+template <typename Rng>
+CustomizationPickResult PickCustomizationChoices(std::vector<CustomizationRollOption> const& options,
+    std::vector<uint32> const& wanted, Rng& rng)
+{
+    CustomizationPickResult result;
+    if (wanted.size() > options.size())
+    {
+        result.error = CustomizationPickError::TooManyValues;
+        result.option = options.size();
+        return result;
+    }
+
+    std::vector<CustomizationRollOption> restricted = options;
+    std::vector<std::pair<uint32, uint32>> fixed;   // (option id, choice id) the GM chose
+    for (size_t i = 0; i < wanted.size(); ++i)
+    {
+        if (!wanted[i])
+            continue;
+        if (wanted[i] > options[i].choices.size())
+        {
+            result.error = CustomizationPickError::ValueOutOfRange;
+            result.option = i;
+            return result;
+        }
+        restricted[i].choices = { options[i].choices[wanted[i] - 1] };
+        fixed.emplace_back(options[i].id, restricted[i].choices.front().id);
+    }
+
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+        std::vector<std::pair<uint32, uint32>> rolled = RollCustomizationChoices(restricted, rng);
+        auto const missing = std::ranges::find_if(fixed, [&](auto const& f)
+        {
+            return std::ranges::find(rolled, f) == rolled.end();
+        });
+        if (missing == fixed.end())
+        {
+            result.choices = std::move(rolled);
+            return result;
+        }
+        if (attempt == 63)
+        {
+            result.error = CustomizationPickError::DependencyUnmet;
+            result.option = size_t(std::ranges::find_if(options, [&](auto const& o) { return o.id == missing->first; }) - options.begin());
+        }
+    }
+    return result;
+}
+
 } // namespace Playerbot::V2
