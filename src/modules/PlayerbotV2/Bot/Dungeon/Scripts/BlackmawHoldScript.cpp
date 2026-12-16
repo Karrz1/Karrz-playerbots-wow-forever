@@ -29,8 +29,8 @@ public:
             258668,   // Legashi Ritualist (Bonesnout's shield)
             247996,   // Clawbert (Restore on the Behemoth)
             277474,   // Blackmaw Devotee (Healing Wave; they join Bloodmane)
-            258508,   // Blackmaw Shaman (Healing Wave)
-            258516,   // Blackmaw Druid (Healing Wave)
+            258508,   // Blackmaw Shaman (Regrowth, Chain Lightning)
+            258516,   // Blackmaw Druid (Regrowth)
         };
         a.cc_priority_entries = {
             258508,   // Blackmaw Shaman
@@ -39,7 +39,9 @@ public:
         };
         a.mandatory_interrupt_spells = {
             1244951,   // Restore (Clawbert: heals the Behemoth to full)
-            1283422,   // Healing Wave (Shamans, Druids, Devotees)
+            1283422,   // Healing Wave (Devotees)
+            22373,     // Regrowth (Shamans, Druids: their heal since dq13-1212's creature spell lists)
+            15659,     // Chain Lightning (Shamans)
         };
         // Elder Bramblesnap is friendly: he runs the ritual that frees the Unbound Spirit.
         a.ignore_entries = {

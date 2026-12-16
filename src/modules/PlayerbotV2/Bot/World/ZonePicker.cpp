@@ -561,6 +561,11 @@ std::vector<GrindSpot> const& GrindSpotsFor(bool alliance)
                 continue;
             if ((t->flags_extra & CREATURE_FLAG_EXTRA_CIVILIAN) || uint64(data.npcflag.value_or(t->npcflag)) != 0)
                 continue;
+            // Town guards are nobody's grinding ground: an Alliance bot sent to "mobs of its level" at Freewind Post, Camp Taurajo or a
+            // Stonetalon Horde camp fought the guards and died there over and over (deathmap-1213: ~1,700 deaths an hour to Freewind
+            // Brave, Horde Guard, Stonetalon Grunt, Kelm Hargunth...).
+            if (t->flags_extra & CREATURE_FLAG_EXTRA_GUARD)
+                continue;
             // The level the creature spawns at, read as Creature::ApplyLevelScaling does: the Classic range (the spawn's own, then the
             // entry's) first, ContentTuning only for a creature without one. The client's ContentTuning store has about a hundred rows
             // and most Classic creatures have none in it: the index kept 347 of some 55,000 spawns and every leveling zone sat at the
@@ -584,8 +589,11 @@ std::vector<GrindSpot> const& GrindSpotsFor(bool alliance)
                 continue;
             ++mobs;
             GrindSample smp{ data.mapId, data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ(), level };
+            // A member of the other side (its faction friendly to the other side's players: grunts, braves, soldiers of the camps and
+            // towns) is the other side's town, not a grinding spot; players of one side do not level by raiding the other's camps.
             for (int side = 0; side < 2; ++side)
-                if (ft_side[side] && (ft->IsHostileTo(ft_side[side]) || ft_side[side]->IsHostileTo(ft)))
+                if (ft_side[side] && (ft->IsHostileTo(ft_side[side]) || ft_side[side]->IsHostileTo(ft))
+                    && !(ft_side[1 - side] && ft->IsFriendlyTo(ft_side[1 - side])))
                     samples[side].push_back(smp);
         }
         std::array<std::vector<GrindSpot>, 2> out{ BuildGrindSpots(samples[0]), BuildGrindSpots(samples[1]) };
@@ -598,7 +606,8 @@ std::vector<GrindSpot> const& GrindSpotsFor(bool alliance)
 
 } // anonymous
 
-bool FindGrindSpotNear(bool alliance, uint32 map, float x, float y, uint32 level, uint64 seed, float max_yards, float& ox, float& oy, float& oz)
+bool FindGrindSpotNear(bool alliance, uint32 map, float x, float y, uint32 level, uint64 seed, float max_yards, float& ox, float& oy, float& oz,
+                       float min_yards)
 {
     std::vector<GrindSpot> const& gs = GrindSpotsFor(alliance);
     int best = -1;
@@ -609,7 +618,8 @@ bool FindGrindSpotNear(bool alliance, uint32 map, float x, float y, uint32 level
         if (g.map != map) continue;
         uint32 const gap = g.level > level ? g.level - level : level - g.level;
         if (gap > kGrindLevelSpread) continue;
-        if (std::hypot(g.x - x, g.y - y) > max_yards) continue;
+        float const d = std::hypot(g.x - x, g.y - y);
+        if (d > max_yards || d < min_yards) continue;
         uint64 key = (seed + 1u) * 0x9E3779B97F4A7C15ull ^ (uint64(i) + 1u) * 0xC2B2AE3D27D4EB4Full;
         key ^= key >> 29;
         if (best < 0 || key < best_key) { best = int(i); best_key = key; }

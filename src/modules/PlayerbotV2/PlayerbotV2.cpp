@@ -6,6 +6,7 @@
 // instead of event pushes â€” see per-handler comments for the rationale.
 
 #include "Util/SlowCall.h"
+#include "Fleet/SpiralDeaths.h"
 #include "PlayerbotV2.h"
 #include "LfgBotFill.h"
 #include "Services.h"
@@ -35,6 +36,8 @@
 #include "Fleet/CraftOrderBoard.h"
 #include "Fleet/PlayerCraftOrders.h"
 #include "Fleet/GuildOrders.h"
+#include "Session/RemoteCamp.h"
+#include "Session/RemoteSupply.h"
 #include "Fleet/BotQueueFiller.h"
 #include "Fleet/PickupGroups.h"     // the bots' own pickup groups break up at the end of their life
 #include "Fleet/JunkQuestResolver.h"
@@ -209,6 +212,8 @@ inline uint64 PackPlayerCellKey(uint32 mapId, int32 cx, int32 cy)
 }
 inline int32 PlayerCellCoord(float v) { return int32(std::floor(v / kRealPlayerCellSize)); }
 
+} // namespace
+
 // Drives any pending teleport ack on a headless bot. Real clients send
 // CMSG_MOVE_TELEPORT_ACK / CMSG_MOVE_WORLDPORT_ACK to finalize teleports;
 // without those acks the player sits in WaitingForTeleportAck forever and
@@ -281,6 +286,8 @@ void DriveTeleportAck(Player* p)
         sess->HandleMoveTeleportAck(ackPacket);
     }
 }
+
+namespace {
 
 // Recover Z when the bot has fallen below the world. Conservative on
 // purpose: we only act when the bot is more than kBelowGroundCutoff
@@ -928,7 +935,7 @@ void Module::Init()
     // The newest migration this build's queries need. run_all applies the files it finds in sql/playerbot_v2/ under the
     // SourceDirectory; a deploy whose folder lacks a newer file would start with an old schema, and every bot login would fail on
     // the missing column. Say so once, here, and stay off.
-    constexpr uint32 kRequiredCharactersMigration = 60;   // 0060_companion_owner_orders.sql: playerbot_v2_character.owner_orders
+    constexpr uint32 kRequiredCharactersMigration = 83;   // 0083_companion_formation_spacing.sql: playerbot_v2_character.formation_spacing
     if (!migrations.applied_versions(MigrationTarget::Characters).contains(kRequiredCharactersMigration))
     {
         TC_LOG_ERROR("server.loading", "[PlayerbotV2] Bot migration {} is not applied: sql/playerbot_v2/ under SourceDirectory is older "
@@ -3029,6 +3036,8 @@ void Module::OnWorldUpdate(std::chrono::milliseconds diff)
             ::Playerbot::V2::PlayerCraftOrders::Tick(GameTime::GetGameTimeMS());
             ::Playerbot::V2::GuildOrders::Tick(GameTime::GetGameTimeMS());   // "order <item> x20" from a guild member
             BotCommandParser::TickVendorRuns(GameTime::GetGameTimeMS());   // "sell junk": sells on arrival
+            ::Playerbot::V2::RemoteCamp::Tick(GameTime::GetGameTimeMS());   // the panel's "Place X Here" jobs
+            ::Playerbot::V2::RemoteSupply::Tick(GameTime::GetGameTimeMS()); // the camp supply vendor runs
         }
     }
 
@@ -3746,7 +3755,7 @@ void Module::OnPlayerLogin(Player* p)
         // archetype). Previously each ran its own SELECT of the same row -
         // three sync round trips per bot, ~120 when 40 companions log in
         // together. Stays synchronous: formation state has no not-loaded gate.
-        // Columns: [0..4] squad state (OwnerRegistry::kSquadStateColumns order, kSquadStateFieldCount),
+        // Columns: [0..6] squad state (OwnerRegistry::kSquadStateColumns order, kSquadStateFieldCount),
         // then 5 leveling target columns, then archetype_id. No row -> the same defaults
         // each consumer used when its own read came back empty.
         SLOW_CALL("bot login row read (database)");
@@ -3763,6 +3772,9 @@ void Module::OnPlayerLogin(Player* p)
         ai->set_formation_type(static_cast<FormationType>(s.formation_type));
         ai->set_formation_slot(s.formation_slot);
         ai->set_follow_distance(s.follow_distance);
+        ai->set_formation_spacing(static_cast<FormationSpacing>(s.formation_spacing));
+        if (s.spacing_yards > 0.f)
+            ai->set_spacing_yards(s.spacing_yards);
         ai->set_verbose_logging(s.owner_verbose);
         // The standing orders are an owner's: a bot with none (a world bot that once was a companion) logs in without them.
         uint8 const orders = Services::Owners().GetOwner(id).account_id != 0 ? s.owner_orders : uint8(0);
@@ -4038,6 +4050,8 @@ void Module::OnDeath(Unit* victim, Unit* killer)
         {
             const uint32 now = GameTime::GetGameTimeMS();
             vai->set_died_at_ms(now ? now : 1u);
+            if (vp->GetMap() && !vp->GetMap()->Instanceable())
+                Playerbot::V2::SpiralDeaths::Note(vp->GetGUID().GetCounter(), vp->GetMapId(), vp->GetPositionX(), vp->GetPositionY(), now);
         }
         // Open-world deaths by a creature feed the hotspot map (quest pursuit avoids places that keep killing peers).
         if (vai && killer && killer != vp && killer->GetTypeId() == TYPEID_UNIT && vp->GetMap() && !vp->GetMap()->IsDungeon()
@@ -4328,6 +4342,37 @@ void Module::OnItemLooted(Player* p, uint32 item_id)
     BotChatter::OnItemLooted(p, item_id);
 }
 
+void Module::OnGroupDisband(Group* group)
+{
+    if (!initialized_ || !group || group->isBGGroup() || group->isBFGroup() || group->isLFGGroup())
+        return;
+
+    std::unordered_set<uint32> human_accounts;
+    std::vector<BotId> bots;
+    for (GroupReference const& ref : group->GetMembers())
+    {
+        Player const* member = ref.GetSource();
+        WorldSession const* session = member ? member->GetSession() : nullptr;
+        if (!session || session->PlayerLogout())
+            continue;
+        if (!session->IsBot())
+            human_accounts.insert(session->GetAccountId());
+        else if (BotId const id = member->GetGUID().GetCounter(); Services::Registry().has(id) && !Pool::IsScenarioBot(id))
+            bots.push_back(id);
+    }
+    if (human_accounts.empty())
+        return;
+
+    // Disband still owns its member list here. Let the population tick release bots after the core unlinks them.
+    for (BotId const id : bots)
+    {
+        uint32 const account = Services::Owners().GetOwner(id).account_id;
+        if (account == 0)
+            Services::Population().QueueLedWorldBotRelease(id);
+        else if (human_accounts.contains(account))
+            Services::Population().QueueCompanionRelease(id);
+    }
+}
 void Module::OnGroupMemberRemoved(Group* group, ObjectGuid member, uint8 method, ObjectGuid kicker)
 {
     // An owned companion the owner removes from the group (or that leaves it) keeps following its owner for as long as the owner binding

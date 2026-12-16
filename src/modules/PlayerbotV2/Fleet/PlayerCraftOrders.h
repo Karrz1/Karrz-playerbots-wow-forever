@@ -7,8 +7,11 @@
 
 #pragma once
 
+#include "../Bot/PlayerCraftOrder.h"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class Player;
 
@@ -21,7 +24,18 @@ bool Order(Player* requester, Player* bot, std::string const& text);
 // Runs the queued crafts one at a time per bot and mails the result. Cheap: call about once a second.
 void Tick(std::uint32_t now_ms);
 
+// Every item the bot can make with a recipe it knows (the list "craft" matches against), for the panel's profession manager.
+std::vector<PlayerCraft::Option> KnownOptions(Player const* bot);
+
+// Casts of `spell` the bot's bags allow right now (1000 for a recipe without reagents).
+std::uint32_t CastsNow(Player const* bot, std::uint32_t spell);
+
+// The largest order Order() takes.
+std::uint32_t MaxItems();
+
 // Orders in flight (for tests and /diag).
 std::uint32_t Pending();
+// Orders of one bot in flight (the panel's camp status: running crafting orders).
+std::uint32_t PendingFor(std::uint64_t bot_low);
 
 } // namespace Playerbot::V2::PlayerCraftOrders

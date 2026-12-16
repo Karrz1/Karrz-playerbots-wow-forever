@@ -1033,14 +1033,22 @@ void WorldSession::SendAccountDataTimes(ObjectGuid playerGuid, uint32 mask)
     accountDataTimes.PlayerGuid = playerGuid;
     accountDataTimes.ServerTime = now;
 
-    // Clients 71139 and later load their local character bindings when the times match and then put the Classic or Enhanced movement
-    // preset back over them, so saved keys came back unbound after a relog. A fresh time makes the client download the saved bindings
-    // instead, and it keeps them (Karrz1/ForeverCore#513, tested there on 71139). Only the time in memory changes; the stored row does not.
-    if (GetClientBuild() >= 71139 && playerGuid.IsPlayer() && (mask & (1 << PER_CHARACTER_BINDINGS_CACHE)))
+    // Clients 71139 and later load their local bindings when the times match and then put the Classic or Enhanced movement preset back
+    // over them, so saved keys came back unbound after a relog. A fresh time makes the client download the saved bindings instead, and
+    // it keeps them (Karrz1/ForeverCore#513, tested there on 71139 with character-specific bindings). Account-wide bindings, the
+    // client's default set, are reset the same way, so both get the fresh time in the login send. Only the time in memory changes; the
+    // stored rows do not.
+    if (GetClientBuild() >= 71139 && playerGuid.IsPlayer())
     {
-        AccountData& bindings = _accountData[PER_CHARACTER_BINDINGS_CACHE];
-        if (!bindings.Data.empty())
-            bindings.Time = std::max(bindings.Time, SystemTimePoint::clock::to_time_t(now));
+        for (AccountDataType type : { GLOBAL_BINDINGS_CACHE, PER_CHARACTER_BINDINGS_CACHE })
+        {
+            if (!(mask & (1 << type)))
+                continue;
+
+            AccountData& bindings = _accountData[type];
+            if (!bindings.Data.empty())
+                bindings.Time = std::max(bindings.Time, SystemTimePoint::clock::to_time_t(now));
+        }
     }
 
     for (uint32 i = 0; i < NUM_ACCOUNT_DATA_TYPES; ++i)

@@ -66,6 +66,7 @@ class FollowMovementGenerator : public MovementGenerator, public AbstractFollowe
         uint32 _petRestMs = 0;
         bool _settleFacingDone = false;
         bool _stopCorrectionDone = false;
+        bool _heelBlocked = false;
         float _aimVelX = 0.0f;
         float _aimVelY = 0.0f;
         float _aimVelZ = 0.0f;

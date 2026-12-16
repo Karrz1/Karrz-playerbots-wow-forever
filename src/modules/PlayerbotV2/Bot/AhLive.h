@@ -32,6 +32,8 @@ struct Config
     std::uint32_t share_pct = 25;       // .AhSharePct: the city's bots the auction house keeps (live: 25-28% of the players around)
     std::uint32_t max_listings = 8;     // .AhMaxListings: own listings a bot keeps up at once
     std::uint32_t buy_max_pct = 150;    // .AhBuyMaxPct: never pay more per unit than this % of the live market price
+    float         reach_yards = 600.f;  // .AhReachYards: how far across a capital a bot goes to its auction house (live players come
+                                        // from every corner of the city; the other errands keep Playerbot.World.Town.ErrandRadius)
 };
 
 inline Config const& Cfg()
@@ -45,6 +47,7 @@ inline Config const& Cfg()
         k.share_pct    = std::uint32_t(std::clamp<int>(sConfigMgr->GetIntDefault("Playerbot.World.AhSharePct", 25, true), 0, 100));
         k.max_listings = std::uint32_t(std::clamp<int>(sConfigMgr->GetIntDefault("Playerbot.World.AhMaxListings", 8, true), 1, 100));
         k.buy_max_pct  = std::uint32_t(std::clamp<int>(sConfigMgr->GetIntDefault("Playerbot.World.AhBuyMaxPct", 150, true), 100, 1000));
+        k.reach_yards  = float(std::clamp<int>(sConfigMgr->GetIntDefault("Playerbot.World.AhReachYards", 600, true), 100, 1000));
         return k;
     }();
     return c;
@@ -59,13 +62,23 @@ inline std::uint32_t CellTarget(std::uint32_t city_bots, std::uint32_t cells, st
     return std::min(std::max(per, fixture), cap);
 }
 
-// Where a bot stands at an auctioneer: rows of 8 on the customer side, 2.0 y from the counter and 0.9 y further each row, so even
-// a crowd of 30 stays within reach (5 y) and never fans round behind the counter. `slot` 0..; out: the ring and the angle slot
-// for TownErrand::StandPoint.
-inline void StandSlot(std::uint32_t slot, float& ring, std::uint32_t& angle_slot)
+// Where a bot stands at an auctioneer, drawn from where live players stand (still for 5 s or more, 58k samples in 29 captures):
+// 1.4 to 4.4 y from the auctioneer (deciles 1.36 1.67 1.97 2.27 2.61 2.97 3.39 4.03 4.39), in a cone in front of it (the
+// angle off its facing: deciles 5 10 15 19 25 31 38 47 59 degrees, either side), packed tight (the next player median 0.4 y
+// away, often overlapping). `u_dist`, `u_angle`, `u_side` in [0, 1); out: the distance and the angle off the facing (radians).
+inline void LiveStandSpot(float u_dist, float u_angle, float u_side, float& dist, float& angle)
 {
-    ring = 2.0f + float(std::min<std::uint32_t>(slot / 8u, 3u)) * 0.9f;
-    angle_slot = slot % 8u;
+    static constexpr std::array<float, 11> kDist = { 1.2f, 1.36f, 1.67f, 1.97f, 2.27f, 2.61f, 2.97f, 3.39f, 4.03f, 4.39f, 5.0f };
+    static constexpr std::array<float, 11> kDeg = { 0.0f, 5.2f, 10.3f, 14.8f, 18.9f, 24.5f, 30.6f, 38.1f, 46.8f, 59.1f, 80.0f };
+    auto lerp = [](std::array<float, 11> const& t, float u)
+    {
+        u = std::clamp(u, 0.0f, 0.9999f);
+        float const f = u * 10.0f;
+        std::size_t const i = std::size_t(f);
+        return t[i] + (t[i + 1] - t[i]) * (f - float(i));
+    };
+    dist = lerp(kDist, u_dist);
+    angle = lerp(kDeg, u_angle) * 0.017453293f * (u_side < 0.5f ? -1.0f : 1.0f);
 }
 
 // World bots per capital zone, counted every 10 minutes by the world spawner (WorldBotSpawner::QuestReport).

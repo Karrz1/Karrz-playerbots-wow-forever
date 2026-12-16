@@ -1921,6 +1921,57 @@ static bool SightPullTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView
     return true;
 }
 
+// A ranged bot whose victim is a runner that has got out of its spells' reach or out of its sight follows it to kHelpRunnerStandYd, as
+// a player steps after a runner to keep shooting, up to kHelpRunnerFollowYd away. The snare alone did not stop the runs: in the dungeon
+// sweep of 12 Dec a Scarlet Gallant (SM Library) and a Ragefire Shaman (Ragefire Chasm) were slowed by the mage and the hunter, got out
+// past 30 y, and came back with their friends; the Library tank died 73 s into a 2-mob pull. Never a step into a ground hazard or into
+// an idle pack's reach (the runner's own friends included): then the runner is let go, and the line says so.
+constexpr float kHelpRunnerFollowYd = 45.0f;
+constexpr float kHelpRunnerStandYd = 24.0f;
+
+static bool FollowRunnerVictim(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& emit, uint32 now)
+{
+    NearbyUnit const* v = s.victim_info();
+    if (!v || s.victim().IsEmpty() || v->guid != s.victim() || !v->seeks_help || v->hp <= 0 || !v->unit_in_combat || v->untargetable)
+        return false;
+    if (s.is_casting() || s.is_rooted())
+        return false;
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    float const dx = v->x - bx, dy = v->y - by;
+    float const dist = std::sqrt(dx * dx + dy * dy);
+    if (dist < 1.0f || dist > kHelpRunnerFollowYd || (v->in_los && dist <= kHelpRunnerRangedYd))
+        return false;
+    // In sight: to the stand distance on the line to it. Out of sight (a corner, a doorway): halfway in, where it was last seen going.
+    float const want = v->in_los ? kHelpRunnerStandYd : std::min(kHelpRunnerStandYd, dist * 0.5f);
+    float const tx = v->x - dx / dist * want, ty = v->y - dy / dist * want, tz = v->z;
+    bool const hazard = RaidStandPointBlocked(s, tx, ty, tz);
+    if (hazard || RaidPointInUnpulledReach(s, tx, ty, tz, /*exempt_victim_pack*/ false))
+    {
+        if (RaidLogDue(RaidLogKey(s, RaidLogKind::ThreatHold) ^ 0x72756e66u, now, 4000u))
+            TC_LOG_INFO("playerbot.v2", "[help_runner] {} lets entry {} ({}) go at {:.0f} y: the step after it is {}", s.name(), v->entry,
+                v->guid.GetCounter(), dist, hazard ? "in a hazard or avoid circle" : "in an idle pack's reach");
+        return false;
+    }
+    bool already = false;
+    if (s.has_path_destination())
+    {
+        float px, py, pz;
+        s.path_destination(px, py, pz);
+        float const qx = tx - px, qy = ty - py;
+        already = qx * qx + qy * qy < 3.0f * 3.0f;
+    }
+    if (!already)
+    {
+        emit.move_to(tx, ty, tz, /*run*/ true);
+        if (RaidLogDue(RaidLogKey(s, RaidLogKind::ThreatHold) ^ 0x72756e66u, now, 2000u))
+            TC_LOG_INFO("playerbot.v2", "[help_runner] {} follows entry {} ({}) running for help, {:.0f} y away{}", s.name(), v->entry,
+                v->guid.GetCounter(), dist, v->in_los ? "" : ", out of sight");
+    }
+    ai.set_last_rule_fired("combat:help_runner_follow");
+    return true;
+}
+
 static bool HelpRunnerTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit)
 {
     if (!s.is_in_instance() || s.in_battleground() || !g.exists() || !s.is_alive())
@@ -1965,9 +2016,9 @@ static bool HelpRunnerTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
             continue;
         if (!runner || d2 < best_d2) { runner = &u; best_d2 = d2; }
     }
-    if (!runner)
-        return false;
     uint32 const now = s.published_at_ms();
+    if (!runner)
+        return !melee && FollowRunnerVictim(ai, s, emit, now);
     if (s.victim() != runner->guid)
     {
         if (!emit.start_attack(runner->guid))
@@ -2332,7 +2383,9 @@ static bool CompanionChaseLeashed(BotAI const& ai, BotSnapshotView const& s, Gro
                 float const mx = vx - lead->x, my = vy - lead->y;
                 float const ox = v.x - vx, oy = v.y - vy;
                 // ...and fighting him there: an unreachable add far off with the member on its threat list is no fight of the group's.
-                in.on_member_near_leader = CompanionLeash::OnMemberNearLeader(std::sqrt(mx * mx + my * my), std::sqrt(ox * ox + oy * oy));
+                // The tank he sent to pull stands for him (GroupControl::SentPullActive).
+                in.on_member_near_leader = CompanionLeash::OnMemberNearLeader((on_member && m.sent_to_pull) ? 0.f : std::sqrt(mx * mx + my * my),
+                                                                              std::sqrt(ox * ox + oy * oy));
                 break;
             }
     }
@@ -2433,8 +2486,9 @@ static GroupMemberSummary const* GroupFightLeader(BotAI const& ai, BotSnapshotVi
 // target, the leader's target, then the nearest mob on a member; a tank first takes a mob off a non-tank. Only mobs of the group's own
 // fight (GroupControl::LeaderFightMayJoin), never a mob in combat with someone across the map. A damage dealer keeps a live victim of the
 // fight unless the leader names another; a tank switches at most every 2 s. Returns true when it started an attack.
-// The bot's victim is a live mob running for help (HelpRunnerTick switched to it) still within the reach that rule takes runners at:
-// the target picks below keep it. One that got further away is let go (nobody runs after it into the next pack).
+// The bot's victim is a live mob running for help (HelpRunnerTick switched to it) still within the reach that rule keeps runners at
+// (a ranged bot follows it to kHelpRunnerFollowYd): the target picks below keep it. One that got further away is let go (nobody runs
+// after it into the next pack).
 static bool VictimRunsForHelp(BotSnapshotView const& s)
 {
     NearbyUnit const* v = s.victim_info();
@@ -2443,21 +2497,35 @@ static bool VictimRunsForHelp(BotSnapshotView const& s)
     float bx, by, bz;
     s.position(bx, by, bz);
     float const dx = v->x - bx, dy = v->y - by, dz = v->z - bz;
-    return dx * dx + dy * dy + dz * dz <= kHelpRunnerRangedYd * kHelpRunnerRangedYd;
+    float const keep = IsMeleeSpec(s.cls(), s.spec()) ? kHelpRunnerRangedYd : kHelpRunnerFollowYd;   // ranged follow it (FollowRunnerVictim)
+    return dx * dx + dy * dy + dz * dz <= keep * keep;
 }
+
+// Why the last GroupFightPick on this worker thread took no new target, for the [tank_no_target] line (TankNoTargetProbe below).
+static thread_local char const* t_gfp_why = "not reached";
 
 static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit)
 {
+    t_gfp_why = "picked";
     Role const role = ai.effective_role(s);
     if (role == Role::Healer || !s.is_alive())
+    {
+        t_gfp_why = "healer or dead";
         return false;
+    }
     // On the trash of a raid map the raid plan keeps assigning its tanks (x5 threat, the roster); the damage dealers pick here.
     if (role == Role::Tank && s.raid_rules())
+    {
+        t_gfp_why = "tank under the raid rules";
         return false;
+    }
     GroupMemberSummary const* lead = GroupFightLeader(ai, s, g);
     auto const* members = g.members();
     if (!lead || !members)
+    {
+        t_gfp_why = "no fight leader";
         return false;
+    }
     uint32 const now = s.published_at_ms();
     GroupMemberSummary const* tank = g.tank();
     ObjectGuid const tank_victim = tank && tank->is_alive && tank->guid != s.guid() ? tank->victim : ObjectGuid::Empty;
@@ -2496,7 +2564,7 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
             if (!on_m && !on_pet) continue;
             if (on_m) victim_member = &m;
             float const vx = on_m ? m.x : m.pet_x, vy = on_m ? m.y : m.pet_y;
-            member_to_leader = std::hypot(vx - lead->x, vy - lead->y);
+            member_to_leader = (on_m && m.sent_to_pull) ? 0.f : std::hypot(vx - lead->x, vy - lead->y);
             mob_to_member = std::hypot(u.x - vx, u.y - vy);
             break;
         }
@@ -2515,9 +2583,11 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
         if (u.is_cc_locked && !u.cc_caster.IsEmpty() && !c.mob.held_by_group)
             for (auto const& m : *members)
                 if (m.guid == u.cc_caster || (m.pet_alive && m.pet_guid == u.cc_caster)) { c.mob.held_by_group = true; break; }
-        c.mob.forbidden = std::find(forbidden.begin(), forbidden.end(), u.guid) != forbidden.end() || ai.engage_shielded(u.guid, now)
-            || ai.chase_unreachable(u.guid, now);   // the chase found no path to it twice in a row: the next mob, not a stand beside the fight
         c.mob.dist = std::sqrt((u.x - bx) * (u.x - bx) + (u.y - by) * (u.y - by) + (u.z - bz) * (u.z - bz));
+        // The chase found no path to it twice in a row: the next mob, not a stand beside the fight. One in melee reach is fought (the
+        // start_attack gate in BotIntentEmitter keeps the same rule, so no other rule takes the bot back to it).
+        c.mob.forbidden = std::find(forbidden.begin(), forbidden.end(), u.guid) != forbidden.end() || ai.engage_shielded(u.guid, now)
+            || (ai.chase_unreachable(u.guid, now) && c.mob.dist > 5.0f + u.combat_reach);
         // A mob that stands off out of reach inside an idle pack's aggro reach is not walked to by a bot that fights in melee: the
         // walk pulls that pack as well. It stays the ranged bots' target and the line-of-sight pull's to bring in; the player's own
         // order still sends the bot. st_full 10 Dec: an Atal'ai High Priest cast at the tank from 32 y beside three idle Atal'ai
@@ -2539,7 +2609,10 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
     for (NearbyUnit const& u : s.raw().combat.attackers) consider(u);
     for (NearbyUnit const& u : s.raw().combat.nearby_enemies) consider(u);
     if (cands.empty())
+    {
+        t_gfp_why = "no mob of the group's fight in its scan";
         return false;
+    }
 
     ObjectGuid const cur = s.victim();
     // A damage dealer on a mob that runs for help (combat:help_runner put it there) stays on it until it is dead or stops running: a
@@ -2559,14 +2632,20 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
     {
         pick = GroupFight::PickTankTarget(cands);
         if (pick == GroupFight::kNone)
+        {
+            t_gfp_why = "every candidate is crowd-controlled, forbidden or dead";
             return false;
+        }
         why = cands[pick].on_non_tank ? "loose on a member" : cands[pick].mob.leader_ordered ? "leader's order"
             : cands[pick].mob.leader_target ? "leader's target" : "on a member";
         // Keep a mob it already holds unless one is loose on a member, or the leader's own target is loose and the held one is not
         // it; switch at most every 2 s.
         bool const to_leader_target = cur_ok && cands[pick].on_non_tank && cands[pick].mob.leader_target && !cands[cur_idx].mob.leader_target;
         if (cur_ok && !to_leader_target && (!cands[pick].on_non_tank || cands[cur_idx].on_non_tank))
+        {
+            t_gfp_why = "keeps the mob it holds";
             return false;
+        }
     }
     else
     {
@@ -2587,16 +2666,25 @@ static bool GroupFightPick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotVie
             return false;
     }
     if (units[pick]->guid == cur)
+    {
+        t_gfp_why = "already on its pick";
         return false;
+    }
     // The pull delay (Bot/PullDelay.h): no start on the tank's mob before it is over, or the victim hold below stops the attack
     // on the next tick and the pick starts it again. Melee walk up meanwhile (ThreatHoldWait).
     if (role != Role::Tank && PartyPullDelayHolds(ai, s, units[pick]->guid))
         return ThreatHoldWait(ai, s, emit, units[pick]->guid, ThreatHold::TankOpening, IsMeleeSpec(s.cls(), s.spec()));
     uint32& last = ai.group_fight_pick_ms();
     if (last != 0 && now - last < 2000u && cur_ok)
+    {
+        t_gfp_why = "switched less than 2 s ago";
         return false;
+    }
     if (!emit.start_attack(units[pick]->guid))
+    {
+        t_gfp_why = "start_attack refused (see [companion_leash], [chase_nopath], [damage_immune] lines)";
         return false;
+    }
     last = now ? now : 1u;
     TC_LOG_INFO("playerbot.v2", "[group_fight] {} attacks entry {} ({}): {} ({:.0f}y)", s.name(), units[pick]->entry,
         units[pick]->guid.GetCounter(), why, cands[pick].mob.dist);
@@ -2675,9 +2763,80 @@ struct GroupIdleProbe
         NearbyUnit const* u = v.IsEmpty() ? nullptr : s.hostile_unit(v);
         char const* rule = ai.rule_fire_seq() != rules_before ? ai.last_rule_fired() : "no rule acted";
         char const* derived = v.IsEmpty() ? "no target" : !u ? "target not in snapshot" : !u->in_los ? "out of LoS" : "in reach";
-        TC_LOG_INFO("playerbot.v2", "[group_idle] {} idle {:.1f}s while the group fights: {} / {} target={}",
+        // With no target: the fighting mobs this bot sees, nearest first, and what kept each off its pick. Rookery r2 (11 Dec): the tank
+        // stood 13 s "no rule acted / no target" while a whelp hit the leader 4 y away, and nothing in the log said why it was no candidate.
+        std::string seen;
+        if (v.IsEmpty())
+        {
+            float bx, by, bz;
+            s.position(bx, by, bz);
+            std::vector<std::pair<float, NearbyUnit const*>> fighting;
+            for (NearbyUnit const& e : s.raw().combat.nearby_enemies)
+                if (e.hp > 0 && !e.is_player && e.unit_in_combat)
+                    fighting.emplace_back(std::hypot(e.x - bx, e.y - by), &e);
+            std::sort(fighting.begin(), fighting.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+            auto const& forbidden = s.raw().raid_order.forbidden_targets;
+            for (size_t i = 0; i < fighting.size() && i < 3; ++i)
+            {
+                NearbyUnit const& e = *fighting[i].second;
+                bool const forbid = std::find(forbidden.begin(), forbidden.end(), e.guid) != forbidden.end();
+                seen += fmt::format(" | {}/{} {:.0f}y victim_kind {}{}{}{}{}{}", e.entry, e.guid.GetCounter(), fighting[i].first, e.victim_kind,
+                    e.in_los ? "" : " no_los", e.is_cc_locked ? " cc" : "", ai.engage_shielded(e.guid, now) ? " engage_shield" : "",
+                    ai.chase_unreachable(e.guid, now) ? " unreachable" : "", forbid ? " forbidden" : "");
+            }
+            if (fighting.empty())
+                seen = " | no fighting mob in its scan";
+            if (ai.effective_role(s) == Role::Tank && s.raid_rules())
+                seen += " | raid rules: the raid plan picks the tank's mob";
+        }
+        TC_LOG_INFO("playerbot.v2", "[group_idle] {} idle {:.1f}s while the group fights: {} / {} target={}{}",
             s.name(), (now - since) / 1000.f, rule, derived,
-            v.IsEmpty() ? std::string("none") : (u ? std::to_string(u->entry) + "/" : std::string()) + std::to_string(v.GetCounter()));
+            v.IsEmpty() ? std::string("none") : (u ? std::to_string(u->entry) + "/" : std::string()) + std::to_string(v.GetCounter()), seen);
+    }
+};
+
+// [tank_no_target]: a tank in the group's fight with no victim while a mob fights a group member near it. [group_idle] stays silent
+// for a tank that only walks, and [tank_loose] needs the tank in combat itself: rookery r5 (13 Dec) had the tank stand 25 s with
+// three whelps on the player leader 3-5 y away and not one line of either. Names the rule that held the tick and why the group
+// fight pick took nothing. Once per 3 s per bot.
+struct TankNoTargetProbe
+{
+    BotAI&                  ai;
+    BotSnapshotView const&  s;
+    uint32                  rules_before;
+
+    TankNoTargetProbe(BotAI& a, BotSnapshotView const& sv) : ai(a), s(sv), rules_before(a.rule_fire_seq()) { t_gfp_why = "not reached"; }
+
+    ~TankNoTargetProbe()
+    {
+        if (!ai.group_fight() || !s.is_alive() || !s.victim().IsEmpty() || ai.effective_role(s) != Role::Tank)
+            return;
+        float bx, by, bz;
+        s.position(bx, by, bz);
+        NearbyUnit const* near = nullptr;
+        float near_d = 30.0f;
+        auto look = [&](NearbyUnit const& u)
+        {
+            if (u.hp <= 0 || !u.unit_in_combat)
+                return;
+            ThreatVictim const k = ThreatVictim(u.victim_kind);
+            if (k != ThreatVictim::Me && k != ThreatVictim::Tank && k != ThreatVictim::Member && k != ThreatVictim::MemberPet)
+                return;
+            float const d = std::sqrt((u.x - bx) * (u.x - bx) + (u.y - by) * (u.y - by) + (u.z - bz) * (u.z - bz));
+            if (d < near_d) { near = &u; near_d = d; }
+        };
+        for (NearbyUnit const& u : s.raw().combat.attackers) look(u);
+        for (NearbyUnit const& u : s.raw().combat.nearby_enemies) look(u);
+        if (!near)
+            return;
+        uint32 const now = s.published_at_ms();
+        if (!RaidLogDue(s.guid().GetCounter() ^ 0x546e6f5467740000ull, now, 3000u))
+            return;
+        char const* rule = ai.rule_fire_seq() != rules_before && ai.last_rule_fired() ? ai.last_rule_fired() : "no rule acted";
+        TC_LOG_INFO("playerbot.v2", "[tank_no_target] {} has no target while the group fights: entry {} ({}) {:.0f} y, victim_kind {}, los {}, "
+            "cc {}, no_xp {}, pacified {}, immune {}; tank in combat {}, moving {}; rule {}; group pick: {}",
+            s.name(), near->entry, near->guid.GetCounter(), near_d, int(near->victim_kind), int(near->in_los), int(near->is_cc_locked),
+            int(near->no_xp_kill), int(near->is_pacified), int(near->damage_immune), int(s.in_combat()), int(s.is_moving()), rule, t_gfp_why);
     }
 };
 
@@ -2754,6 +2913,7 @@ void DispatchInCombat(BotAI& ai,
     // Reports a damage bot that ends this tick with nothing to do ([dps_idle_reason]).
     CombatIdleProbe const idle_probe{ ai, snapshot, emit, emit.combat_action_count(), ai.rule_fire_seq() };
     GroupIdleProbe const group_idle_probe{ ai, snapshot, emit, emit.combat_action_count(), emit.emitted_count(), ai.rule_fire_seq() };
+    TankNoTargetProbe const tank_no_target_probe{ ai, snapshot };
     if (IdleWatchdog(ai, snapshot, emit))
         return;
     ReFaceVictim(snapshot, emit);
@@ -3852,6 +4012,8 @@ void DispatchInCombat(BotAI& ai,
         auto const& cc_po = snapshot.raw().pve_order;
         if (cc_po.active && !cc_po.cc_target.IsEmpty() && snapshot.is_alive() &&
             ai.effective_role(snapshot) != Role::Tank &&
+            // A runner first: the mage left a slowed Scarlet Gallant to sheep another (SM Library, 12 Dec) and it came back with four.
+            !VictimRunsForHelp(snapshot) &&
             MarkGate::MayEngage(snapshot, ai, &group, cc_po.cc_target) &&   // MarksNeedOrder: no CC (= pull) on an idle mob
             MarkCc::TryCast(snapshot, emit, cc_po.cc_target))
         {

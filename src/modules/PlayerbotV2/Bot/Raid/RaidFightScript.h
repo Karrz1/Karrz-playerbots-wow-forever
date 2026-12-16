@@ -26,7 +26,7 @@ struct Fight
     uint32_t killOrder[kKillOrderMax];   // creature entries, first dies first, 0 ends the list
     uint32_t startWaitMs;          // DPS wait this long from the first engaged enemy, then attack
     char const* name;              // log only
-    bool skullOnly = false;        // the owner's skull is the only enemy the DPS hit; no skull, no damage (the kill order is not used)
+    bool skullOnly = false;        // the owner's skull, while he has one on the fight, is the only enemy the DPS hit; no skull: the kill order
     uint8_t sameRank = 0;          // the first <sameRank> entries of the kill order share the first rank (adds of one wave, any colour)
     bool heldFirst = false;        // inside a rank, an enemy a tank holds comes before a loose one
     uint32_t preferEntry = 0;      // inside a rank (after heldFirst), this entry comes before the others
@@ -48,7 +48,10 @@ struct Fight
 // Lucifron (MC 409): the two Flamewaker Protectors first, then Lucifron. The start wait is the raid's one boss opening wait (Playerbot::kRaidBossOpenWaitMs, 8 s: the main tank takes a while to run in); there is no threat cap after
 // that (a bot that pulls a Protector is taunted back by the loose-mob rule).
 // Majordomo Executus (MC 409): the owner's skull is the only thing the DPS hit (skullOnly). The owner sheeps with his icons, so nothing else is
-// attacked, marked or not; with no skull the DPS stand. He is never the focus (he cannot be killed, he yields when the eight are dead).
+// attacked, marked or not. With no skull on the fight the DPS take the kill order (the Healers, then the Elites, the most hurt first), and
+// never an add held in crowd control: the DPS used to stand for the whole fight then (Discord, row 502: "the tanks and healers carry it,
+// the DPS bots stand and wait to see who wins"; a raid that pulled with a bot tank and no marks). He is never the focus (he cannot be
+// killed, he yields when the eight are dead).
 // Golemagg (MC 409): Golemagg only. The Core Ragers are not on the list: they stay off every DPS bot's target (Priority -1) and the off tank keeps them.
 // Sulfuron Harbinger (MC 409): the four Flamewaker Priests one at a time, then Sulfuron. The priests are immune to every crowd control, so the script
 // dropping CC on its own enemies changes nothing here.
@@ -198,12 +201,12 @@ struct Enemy
 // Lowest rank first; inside a rank (Fight::heldFirst) one a tank holds, then (Fight::preferEntry) that entry, then the most hurt one (finish what was started), then the lowest guid.
 inline uint64_t PickFocus(Fight const& f, Enemy const* enemies, size_t n, uint64_t ownerMark, uint64_t previous)
 {
-    if (f.skullOnly)
+    if (f.skullOnly && ownerMark)
     {
         for (size_t i = 0; i < n; ++i)
-            if (ownerMark && enemies[i].eligible && enemies[i].guid == ownerMark)
+            if (enemies[i].eligible && enemies[i].guid == ownerMark)
                 return ownerMark;
-        return 0;
+        return 0;   // a skull this bot cannot hit now (a shield, a sheep) is not replaced by another
     }
     if (ownerMark)
         for (size_t i = 0; i < n; ++i)

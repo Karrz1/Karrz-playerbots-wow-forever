@@ -46,7 +46,9 @@ constexpr int kLedHealerOomDoneManaPct = 80;
 // healer who has not sat down to drink: the tank waits for an "oom" player healer as well, not for one at 31-59 %.
 constexpr int kLedTrashHealerManaPct = 30;
 constexpr unsigned kLedResitMs = 20000;
-constexpr unsigned kLedAnchorStillMs = 3000;   // the player stood this long: the group has stopped
+// The player stood this long: the group has stopped. 3 s on top of the 5 s combat-flicker gate kept a player's bots standing for most of
+// the pause after a fight (TheOlz, Discord 2026-12-15: "they often wait a few seconds after dropping combat to decide to drink").
+constexpr unsigned kLedAnchorStillMs = 1500;
 
 struct LedRestInputs
 {
@@ -104,6 +106,34 @@ inline bool LedMaySitDown(LedRestInputs const& in)
     if (in.since_stood_ms < kLedResitMs)
         return false;
     return in.since_anchor_moved_ms >= kLedAnchorStillMs;
+}
+
+// The rest leash: a player's bot that already sits with food or a drink is not stood up by the follow the moment he walks on. It stays
+// down while he is within kLedRestLeashYd and for at most kLedRestLeashMs after he set off, then gets up and catches up (TheOlz, Discord
+// 2026-12-15: "they break it almost as soon as I move ... with AzerothCore bots I can run away a bit and they continue drinking").
+// The follow, the slot move and the recall stand down for it (State_InGroup's movement_owned_elsewhere); a mob on the group still
+// stands the bot up first (ingroup:stand_to_defend).
+constexpr float kLedRestLeashYd = 28.0f;
+constexpr unsigned kLedRestLeashMs = 10000;
+
+struct LedRestLeashInputs
+{
+    bool resting = false;              // eating or drinking now
+    float anchor_dist_yd = 0.f;        // how far the player / anchor the bot follows is
+    unsigned since_walk_off_ms = 0;    // since he first moved during this rest (0: he has not moved since the bot sat)
+    int mana_pct = -1;                 // -1: no mana
+    int hp_pct = 100;
+};
+
+// Does the bot keep its seat this tick (the follow leaves it alone)?
+inline bool LedRestKeepsSeat(LedRestLeashInputs const& in)
+{
+    if (!in.resting)
+        return false;
+    if (in.since_walk_off_ms == 0)   // he has not moved since the bot sat: the rest rule's own hold decides
+        return true;
+    // Drinking or eating runs to full (PickRecovery's 95 %), so no early stand-up mark here: the leash alone ends it.
+    return in.anchor_dist_yd <= kLedRestLeashYd && in.since_walk_off_ms < kLedRestLeashMs;
 }
 
 // "Tank leads" in a five-man: the mana wait before a pull. GitHub #23 took the trash wait out, because the 90 % party mark stopped the group

@@ -14,6 +14,7 @@
 #include "GameTime.h"
 #include "Timer.h"
 #include "Util.h"
+#include "World.h"
 #include "WorldSession.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotArchetype.h"
@@ -292,6 +293,36 @@ namespace
         part(gap.dps, "damage");
         return out;
     }
+
+    // How many players the leader's instance lets in (InstanceMap::CannotEnter: the difficulty row's MaxPlayers, else the
+    // Map entry's, raised by Instance.MaxPlayers.Dungeon/Raid), a raid at least the size its Map entry names; 0 outside an
+    // instance or in a battleground.
+    uint32 InstanceSeats(Map const* map)
+    {
+        InstanceMap const* im = map ? map->ToInstanceMap() : nullptr;
+        if (!im)
+            return 0;
+        uint32 seats = im->GetPlayerCapacity();
+        if (map->IsRaid() && map->GetEntry() && map->GetEntry()->MaxPlayers > 0)
+            seats = std::max<uint32>(seats, uint32(map->GetEntry()->MaxPlayers));
+        return seats;
+    }
+
+    // The raid map that has the same name as `map` (map 2921 "Naxxramas", a one-player copy in the client data, and the
+    // 40-player Naxxramas raid, map 533), or null.
+    MapEntry const* RaidOfSameName(Map const* map)
+    {
+        char const* name = map ? map->GetMapName() : nullptr;
+        if (!name || !*name)
+            return nullptr;
+        LocaleConstant const locale = sWorld->GetDefaultDbcLocale();
+        MapEntry const* best = nullptr;
+        for (MapEntry const* entry : sMapStore)
+            if (entry->ID != map->GetId() && entry->IsRaid() && !strcmp(entry->MapName[locale], name) &&
+                (!best || entry->MaxPlayers > best->MaxPlayers))
+                best = entry;
+        return best;
+    }
 }
 
 void LfgListingChanged(Player* leader, uint32 categoryId, std::vector<uint32> const& activities, bool listed)
@@ -442,7 +473,7 @@ void LfgTick(uint32 nowMs)
     }
 }
 
-bool LfgFillNow(Player* leader, Playerbot::Role ownRole, std::string& msg)
+bool LfgFillNow(Player* leader, Playerbot::Role ownRole, std::string& msg, uint32 wantSize)
 {
     if (!leader)
         return false;
@@ -454,6 +485,34 @@ bool LfgFillNow(Player* leader, Playerbot::Role ownRole, std::string& msg)
         size = itr->second;
     if (Group const* group = leader->GetGroup(); group && group->isRaidGroup())
         size = std::max<uint32>(size, 10);
+    // Inside a raid the raid's own size (Naxxramas 40): a 40-man raid with no listing of its own got 10 (GitHub #53, 0.1.42).
+    if (Map const* map = leader->GetMap(); map && map->IsRaid())
+        size = std::max(size, LfgActivityPartySize(0, true, map->GetEntry() ? uint32(map->GetEntry()->MaxPlayers) : 0));
+    // The size the player asked for wins (`.bot lfg 40` outside the raid, before going in).
+    if (wantSize)
+        size = std::clamp(wantSize, kLfgMinPartySize, kLfgMaxPartySize);
+    // Inside an instance the instance's own seats are the ceiling: a listing size left from the open world (40 from a
+    // Stormwind `.bot lfg 40`) must not turn a dungeon party into a raid. A one-player instance takes no bots at all, so
+    // the fill says why and where the group fits instead of "full: 1/1" for every bot (map 2921, GitHub #53 retest).
+    if (Map const* map = leader->GetMap(); map && map->IsDungeon())
+    {
+        if (uint32 const seats = InstanceSeats(map))
+        {
+            if (seats < 2)
+            {
+                msg = std::string(map->GetMapName()) + " here (map " + std::to_string(map->GetId()) + ") holds only one player, so no bot can join you.";
+                if (MapEntry const* raid = RaidOfSameName(map))
+                {
+                    std::string const raidSize = std::to_string(raid->MaxPlayers ? uint32(raid->MaxPlayers) : uint32(MAX_RAID_SIZE));
+                    msg += " The " + raidSize + "-player " + map->GetMapName() + " raid is map " + std::to_string(raid->ID) +
+                        ": go in through its entrance and use `.bot lfg` there, or `.bot lfg " + raidSize + "` before you go in.";
+                }
+                TC_LOG_INFO("playerbot.v2", "[lfg] {}: .bot lfg in one-player instance {} (map {}): no fill", leader->GetName(), map->GetMapName(), map->GetId());
+                return false;
+            }
+            size = std::min(size, std::max(seats, kLfgMinPartySize));
+        }
+    }
     LfgRoleGap gap;
     std::string report;
     uint32 const started = LfgFillToSize(leader, ownRole, size, gap, report);

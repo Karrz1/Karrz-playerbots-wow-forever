@@ -19,7 +19,8 @@ namespace Playerbot::V2
 void LfgListingChanged(Player* leader, uint32 categoryId, std::vector<uint32> const& activities, bool listed);
 void LfgTick(uint32 nowMs);
 // `.bot lfg [tank|healer|dps]`: fill now. `ownRole` is the caller's role when they said it (Unknown = from their group role/class).
-bool LfgFillNow(Player* leader, Playerbot::Role ownRole, std::string& msg);
+// wantSize: the party size the player asked for (`.bot lfg 40`), 0 = from the last listing / the raid instance / the group.
+bool LfgFillNow(Player* leader, Playerbot::Role ownRole, std::string& msg, uint32 wantSize = 0);
 // Bot-made groups in the Group Finder list (Playerbot.Lfg.BotGroups.*): every second from the world tick.
 void LfgBotGroupsTick(uint32 nowMs);
 // A player searched the list: list a bot group for their faction now when there is none (a failed try is not repeated within 5 s).

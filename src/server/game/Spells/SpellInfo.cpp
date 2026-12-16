@@ -2559,9 +2559,18 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
     // creature/player specific target checks
     if (unitTarget)
     {
-        // spells cannot be cast if target has a pet in combat either
-        if (HasAttribute(SPELL_ATTR1_ONLY_PEACEFUL_TARGETS) && (unitTarget->IsInCombat() || unitTarget->HasUnitFlag(UNIT_FLAG_PET_IN_COMBAT)))
-            return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+        // spells cannot be cast if target has a pet in combat either. Ask the pets themselves: UNIT_FLAG_PET_IN_COMBAT is set at
+        // every combat start and only cleared through a master (CombatManager::UpdateOwnerCombatState), so a creature with no
+        // master keeps it after its first fight, and Sap then failed on a mob back at rest (after a Vanish, say).
+        if (HasAttribute(SPELL_ATTR1_ONLY_PEACEFUL_TARGETS))
+        {
+            if (unitTarget->IsInCombat())
+                return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+
+            for (Unit const* controlled : unitTarget->m_Controlled)
+                if (controlled->IsInCombat())
+                    return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+        }
 
         // only spells with SPELL_ATTR3_ONLY_TARGET_GHOSTS can target ghosts
         if (HasAttribute(SPELL_ATTR3_ONLY_ON_GHOSTS) != unitTarget->HasAuraType(SPELL_AURA_GHOST))

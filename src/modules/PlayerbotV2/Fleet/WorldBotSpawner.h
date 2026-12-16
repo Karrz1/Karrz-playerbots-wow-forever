@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <map>
 #include <string>
 
 #include "AreaCap.h"
@@ -123,8 +124,11 @@ private:
         bool   idle_swap        = true;    // a bot the idle watch keeps finding standing, out of every player's sight, is placed again and walks in
         LiveLevelMixCfg live_levels;       // Playerbot.World.LiveLevelMix*: residents' levels drawn like live players (Fleet/LiveLevelMix.h)
         uint32 fly_in_pct       = 0;       // Playerbot.World.FlyInPct: share of residents placed near a flight master that fly in from the next town
+        uint32 passers_per_hour = 0;       // Playerbot.World.PassersPerHour: residents sent riding past an open-world player (DrivePassers)
         bool   ride_like_live   = false;   // Playerbot.World.RideLikeLive: arrive / leave walks of bots with a mount ride as often as live players (RideChancePct)
         uint32 fly_out_pct      = 0;       // Playerbot.World.FlyOutPct: share of leaving residents near a flight master that fly out (Fleet/WorldFlights.h)
+        bool   fresh_arrival    = true;    // Playerbot.World.FreshArrivals: a placed resident comes repaired and without Resurrection Sickness
+        uint32 spiral_logout    = 3;       // Playerbot.World.SpiralLogout: deaths on one spot after which an unseen world bot logs off (0 = off)
         bool   quest_tidy       = true;    // Playerbot.World.QuestTidy: with World.Questing on, a placed resident drops grey and other-continent quests (Fleet/WorldQuestTidy.h)
         bool   hide_arrivals    = true;    // "seen" = any real player within the map's visibility range with a line of sight (0 = only the anchor's LOS, fixed 100 y)
         uint32 idle_swap_strikes = 2;      // idle-watch strikes before the swap
@@ -407,12 +411,38 @@ private:
     uint64 gather_seq_ = 0;
     std::unordered_map<uint64, uint32> leaving_;   // bot guid low -> module ms when it was sent walking away
     struct FlyHop { uint32 from = 0; uint32 to = 0; uint32 since_ms = 0; bool airborne = false; };
+    struct Passer { uint32 start_ms = 0; float tx = 0, ty = 0; bool seen = false; };
+    std::unordered_map<uint64, Passer> passers_;          // residents on their way past a player, logged out once out of his sight again
+    std::unordered_map<uint64, uint32> next_pass_ms_;     // per anchor guid counter: when the next passer is sent
+    uint64 n_pass_sent_ = 0, n_pass_done_ = 0, n_pass_unseen_ = 0, n_pass_timeout_ = 0;
+    void DrivePassers(uint32 now_ms, std::vector<Anchor> const& anchors);
     std::unordered_map<uint64, FlyHop> fly_in_;     // set down at the next town's flight master, waiting to take off toward the player
     std::unordered_map<uint64, FlyHop> fly_out_;    // walking to the flight master to fly out (then leaving_ logs it out)
     uint64 n_ride_arrive_ = 0, n_ride_leave_ = 0;   // walk orders given with ride (Playerbot.World.RideLikeLive)
+    uint64 n_fresh_repaired_ = 0, n_fresh_cured_ = 0;   // placed residents repaired / cured on arrival (Playerbot.World.FreshArrivals)
     bool RollRide(Player const* bot) const;
+    void FreshenArrival(Player* bot);              // Playerbot.World.FreshArrivals: queue a repair + Resurrection Sickness removal
+    void DriveFresh(uint32 now_ms);                // does it once the bot is in the world and not being teleported
+    void FreshenNow(Player* bot);
+    std::unordered_map<uint64, uint32> fresh_due_; // guid low -> queued at (ms)
+    void DriveSpiralLogout(uint32 now_ms);
+    uint32 last_spiral_scan_ms_ = 0;
+    uint64 n_spiral_logout_ = 0;
+    uint64 n_spiral_left_group_ = 0;
+    static constexpr uint32 kSpiralCoolMs = 60u * 60u * 1000u;
+    std::unordered_map<uint64, uint32> spiral_cool_;   // SpiralLogout: guid -> getMSTime of the logoff; not logged in again for kSpiralCoolMs
+    std::map<std::string, uint64> spiral_held_;   // DriveSpiralLogout: bots over the limit kept online, per reason (scans)
+    std::string spiral_held_top_;                 // the one that died most since the last [world_deaths] line
+    uint32 spiral_held_top_deaths_ = 0;
+    uint64 n_pass_from_sight_ = 0;   // passers that were residents in sight riding on (DrivePassers fallback)
+    std::unordered_set<uint64> anchor_row_warned_;   // real players warned about once for a leftover playerbot_v2_character row
+    static constexpr uint32 kResurrectionSickness = 15007;
     uint64 n_fly_in_started_ = 0, n_fly_in_ok_ = 0, n_fly_in_failed_ = 0, n_fly_out_walk_ = 0, n_fly_out_ok_ = 0, n_fly_out_failed_ = 0;
     uint64 n_arrived_walking_ = 0;
+    // AhLikeLive: open-world bots that left with goods to sell (bot guid low -> module ms). A capital's next placements take them first,
+    // and their first town errand is the auction house (AmbientRules.cpp, the sell trip): out in the world, a ride, the city, the AH.
+    std::unordered_map<uint64, uint32> ah_sellers_;
+    uint64 n_ah_seller_out_ = 0, n_ah_seller_in_ = 0;
     uint64 n_placed_in_view_ = 0;   // placed where a player could see it appear (no hidden spot and no walk-in start found)
     uint64 n_wake_in_view_ = 0;     // sleepers left asleep because a player could see them wake
     uint64 n_stepoff_in_view_ = 0;  // woken bots not moved off a crowd because the new spot is in a player's sight

@@ -381,6 +381,37 @@ void StoreEnchantJob(Player const* bot, ObjectGuid partner, ObjectGuid item, uin
     g_enchant_jobs[bot->GetGUID().GetCounter()] = EnchantJob{ partner, item, serial, GameTime::GetGameTimeMS() };
 }
 
+EnchantStart BeginEnchant(Player* bot, Player* owner, Item* piece)
+{
+    if (!bot || !owner || !piece || piece->GetOwnerGUID() != bot->GetGUID() ||
+        !(Player::IsEquipmentPos(piece->GetPos()) || Player::IsInventoryPos(piece->GetPos())))
+        return EnchantStart::BadPiece;
+    // As "trade me" (BotBridge RunTrade): a window already open between the two of them is used, the trade handler makes the rest of
+    // the checks (faction, logging out, already trading).
+    TradeData* const open = bot->GetTradeData();
+    bool const same_window = open && open->GetTrader() == owner;
+    if (open && !same_window)
+        return EnchantStart::BotTrading;
+    if (!same_window && owner->GetTradeData())
+        return EnchantStart::OwnerTrading;
+    if (owner->GetMap() != bot->GetMap() || !bot->IsWithinDistInMap(owner, TRADE_DISTANCE - 1.0f))
+        return EnchantStart::TooFar;
+    if (!same_window)
+    {
+        WorldPacket packet(CMSG_INITIATE_TRADE);
+        WorldPackets::Trade::InitiateTrade init(std::move(packet));
+        init.Guid = owner->GetGUID();
+        bot->GetSession()->HandleInitiateTradeOpcode(init);
+    }
+    TradeData* const window = bot->GetTradeData();
+    if (!window || window->GetTrader() != owner)
+        return EnchantStart::NotOpened;
+    StoreEnchantJob(bot, owner->GetGUID(), piece->GetGUID(), window->GetSerial());
+    TC_LOG_INFO("playerbot.v2", "[trade] bot {}: {} ({}) set up for {}'s enchant, window {}", bot->GetName(), NameOf(piece->GetTemplate()),
+        piece->IsEquipped() ? "worn" : "bags", owner->GetName(), window->GetSerial());
+    return EnchantStart::Ok;
+}
+
 namespace {
 
 // One step of a window opened for an enchant order: the piece goes in the "will not be traded" slot (the server lets a bound or worn

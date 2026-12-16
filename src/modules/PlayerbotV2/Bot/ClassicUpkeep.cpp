@@ -3323,7 +3323,7 @@ void ResolveAlwaysAura(AlwaysAura const& row, std::vector<uint32>& out)
         {
             if (row.kind == AlwaysKind::Stone)
             {
-                if (e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY))
+                if (e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) || e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2))
                     out.push_back(uint32(e.MiscValue));
             }
             else if (e.TriggerSpell)

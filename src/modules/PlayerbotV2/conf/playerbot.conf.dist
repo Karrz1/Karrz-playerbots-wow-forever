@@ -509,8 +509,18 @@ Playerbot.World.FlyOutPct = 0
 Playerbot.World.RideLikeLive = 0
 
 # Free world bots mount (or before their mount take Ghost Wolf / Travel Form) for any walk of over 100 y and get down where they
-# arrive or after 8 s standing, as live players do (45-67% of 40+ players in the open world are mounted when first seen).
+# arrive or after 45 s standing, as live players do (45-67% of 40+ players in the open world are mounted when first seen). Not inside
+# a capital (live capitals see about 5 mount summons an hour in all) and at most once in 5 minutes per bot.
 Playerbot.World.MountLongWalks = 0
+
+# A grinding world bot (Playerbot.World.Questing = 0) that finds its spot cleared looks round this many seconds and then walks (or,
+# with MountLongWalks, rides) on to another spot of its level 60-700 y away, as live players move from pack to pack; before, a bot kept
+# one spot for good and wandered there until the mobs came back. The [world_grind] line shows idle:grind_move_on. 0 = off.
+Playerbot.World.GrindMoveOnSec = 0
+
+# Least time in seconds between two mount summons of a free world bot in the open world (MountLongWalks; capitals: none). Live
+# open-world 40+ players are mounted at first sight 45-67% of the time. Below 300 the per-zone 5 minute retry is dropped too.
+Playerbot.World.OpenRideGapSec = 300
 
 # AhLikeLive: bots use the auction house as live players do. At an auctioneer (town errand) a bot stays 5 s to 4 minutes like a
 # live player who stops there (median 50 s), and the crowd packs the counter: the errand steering keeps AhSharePct % of the city's
@@ -522,7 +532,11 @@ Playerbot.World.MountLongWalks = 0
 # auctions at once; a town bot with goods to sell (unbound greens and better, trade-good stacks, level 25+) goes to the auction
 # house first, at most once in 15 minutes. No bot buy (reagents, upgrades) pays more per unit than AhBuyMaxPct % of the market price. A [world_ah] line
 # every 10 minutes counts bots at the auctioneers, posts and buys. 0 = the old auction house visit and prices (default).
+# The auction house is an errand from anywhere within AhReachYards of it, on any terrace of the city (the other errands keep
+# Playerbot.World.Town.ErrandRadius and their own level); open-world bots that leave with goods to sell are the next ones a capital
+# takes in, and their first errand there is the auction house.
 Playerbot.World.AhLikeLive = 0
+Playerbot.World.AhReachYards = 600
 Playerbot.World.AhSharePct = 25
 Playerbot.World.AhSpotCap = 30
 Playerbot.World.AhFixture = 8
@@ -544,6 +558,41 @@ Playerbot.World.LiveIdle.SitAfterSec = 20
 # loop): the bot casts the recipe or just stands, as players do. The sit roll is its own rule (idle:live_sit, priority 145) and logs
 # one [live_idle] line per sit.
 Playerbot.World.LiveIdle.NpcGesturePct = 12
+# Capital crafting (live mode): a world bot standing still CraftAfterSec in a capital crafts a run of CraftBatchMin-CraftBatchMax casts of
+# one recipe (bandages by its First Aid skill; a tailor's cloth bolts or an engineer's blasting powder about half the time), about
+# CraftBatchesPerHour times an hour, as live players do at the bank and auction house (live capitals: bolts ~9, bandages ~7 casts an hour).
+# An enchanter with green weapons or armour in its bags that it can't wear disenchants those instead (live capitals: 2.7 an hour).
+# Missing reagents are put in its bags once per run. Live mode also stops the cooking casts at town cookfires (live: 0.3 an hour).
+# A [live_craft] line per run. CraftBatchesPerHour 0 = no runs.
+Playerbot.World.LiveIdle.CraftBatchesPerHour = 0.5
+Playerbot.World.LiveIdle.CraftBatchMin = 5
+Playerbot.World.LiveIdle.CraftBatchMax = 20
+Playerbot.World.LiveIdle.CraftAfterSec = 8
+# Capital fishing (live mode): a world bot that likes fishing (Playerbot.World.FishingShare) goes fishing from a capital street about
+# CapitalFishPerHour times an hour, to water within 250 y where live players' bobbers landed (Stormwind canals, Ironforge, Undercity,
+# Darnassus, Orgrimmar). Live capitals: 1.5 fishing casts per player-hour; ours 0 (the walk to the water sat under the town errands).
+# A [live_fish] line per trip. 0 = no capital fishing trips.
+Playerbot.World.LiveIdle.CapitalFishPerHour = 0.25
+# Passers-by: per real player in the open world and hour, this many residents just out of his sight are sent past him (15-40 y to one
+# side, mounted where they can) to the far side, and log out once out of his sight again; the spawner fills their place. On live most
+# players you see in the open world are going somewhere (a sighting lasts 13 s at the median). [world_passers] line every 10 min.
+# 0 = off.
+Playerbot.World.PassersPerHour = 30
+
+# Gold of free world bots by level instead of the flat 200 g upkeep floor: at least level^2/12 gold (8 g at 10, 75 g at 30, 300 g at
+# 60) and at most five times that (gold over it is taken back at the upkeep), so a level 15 bot buys at the auction house like a
+# level 15 player. Companions and a player's own characters keep the 200 g floor. 0 = the flat floor for every bot.
+Playerbot.World.LiveGold = 1
+
+# Fresh arrivals: a world bot set down for a player (placed round them or settled as a world-wide filler) comes repaired and without Resurrection Sickness, as a player logging in from town
+# would. Without it, broken gear from deaths of earlier sessions sends placed bots walking to a repair vendor instead of fighting.
+# [world_fresh] line every 10 min. 0 = placed bots keep the durability they logged out with.
+Playerbot.World.FreshArrivals = 1
+
+# A world bot that dies this many times on one spot (within 60 y, each death within 10 minutes of the last) logs off while no real player
+# sees it, as a player does after the third corpse run into the same camp; the spawner fills its place. [world_deaths] line every
+# 10 min. 0 = off. Default 3.
+Playerbot.World.SpiralLogout = 3
 
 # Group Finder bot groups (Playerbot.Lfg.BotGroups.*): when a faction's list cannot be filled from the bots online (the world bots
 # round the players are held where they stand), log in offline pool bots of one dungeon's level range, a tank and a healer class
@@ -953,6 +1002,36 @@ Playerbot.Behavior.RaidGear = 1
 #                     stays in the bags. Anyone else's trade is still declined. Off: every trade is declined, "trade me" too.
 Playerbot.Behavior.AcceptOwnerTrade = 1
 
+#   Playerbot.Remote.Enable   ForeverBots Remote management: the panel may show a bot's bags, worn gear and bank (live while the
+#                             bot is logged in, the stored state while it is not) and act on them with the game's own inventory
+#                             rules: move, split and stack, equip and unequip, hand an item over by trade (to you, or to another
+#                             of your bots in your group). Bank places need a banker in reach of the bot. Nothing changes hands
+#                             without a trade window; soulbound items cannot be traded. 0 = off.
+#   Playerbot.Remote.Scope    which bots it covers: 1 = companions (bots made for you), 2 = your own characters of the same
+#                             account logged in as bots (alts), 3 = both.
+Playerbot.Remote.Enable = 1
+Playerbot.Remote.Scope = 3
+
+#   Playerbot.Remote.Supply.Reserve      camp supply: how many times the need the bots carry (1, 2 or 3; the panel can send its
+#                                        own). Default 3.
+#   Playerbot.Remote.Supply.MaxCopper    the most a supply plan spends at vendors, in copper (0 = no limit). Default 0.
+#   Playerbot.Remote.Supply.MaxStacks    the most stacks a supply plan buys (0 = no limit). Default 0.
+#   Playerbot.Remote.Supply.VendorYards  how far from the bot a vendor may be (same map only; the bot walks there and back with
+#                                        a time limit). Default 1000.
+Playerbot.Remote.Supply.Reserve = 3
+Playerbot.Remote.Supply.MaxCopper = 0
+Playerbot.Remote.Supply.MaxStacks = 0
+Playerbot.Remote.Supply.VendorYards = 1000
+
+#   Playerbot.Remote.Prep.MinDurability  Prepare for Adventure: a bot whose worst worn item is below this durability % (or
+#                                        broken) is sent to repair (1-100). Default 50.
+#   Playerbot.Remote.Prep.MinFreeSlots   the free bag slots a bot should have before an adventure (0-100). Default 4.
+#                                        Food, water, potions and bandages are checked against the amounts of the panel's
+#                                        Buy Food / Buy Pots / Buy Bandages (food and water 20, potions 5, bandages 10; bought
+#                                        when a bot has less than half). Vendor range: Playerbot.Remote.Supply.VendorYards.
+Playerbot.Remote.Prep.MinDurability = 50
+Playerbot.Remote.Prep.MinFreeSlots = 4
+
 #   Playerbot.Gear.MaxTier       the best raid tier RaidGear may pick, as an effective item level ceiling (approximate
 #                                Classic boundaries): 0 = pre-raid / dungeon gear only (item level 63: Dire Maul, BRS,
 #                                Scholomance, Stratholme, UBRS), 1 = Molten Core / Onyxia (76), 2 = Blackwing Lair (83),
@@ -962,7 +1041,7 @@ Playerbot.Behavior.AcceptOwnerTrade = 1
 Playerbot.Gear.MaxTier = 2
 Playerbot.Gear.RaidIlvlCap = 0
 #   Playerbot.Gear.MaxQuality    the best item quality any bot is given or buys: 2 = green, 3 = blue, 4 = epic. Covers world,
-#                                companion and hired bots, every gear mode (best, bis, t1-t3 fall back to the best piece under
+#                                companion and hired bots (level-cap companions and hired bots: Gear.Owned.CapMaxQuality), every gear mode (best, bis, t1-t3 fall back to the best piece under
 #                                the cap), the world bots' scrub of worn pieces and the auction house upgrade buys. Gear a
 #                                player gives a bot and loot it wins are not touched. Default 3 (green and blue, like levelling
 #                                players; Karrz 12-10).
@@ -1002,14 +1081,21 @@ Playerbot.World.Gear.MatchedLooks = 0
 #                                they enter an instance, and a worn piece is replaced only by a clear (10%) upgrade. Default 1.
 #   Playerbot.Gear.Owned.IlvlBand    default 12.
 #   Playerbot.Gear.Owned.MatchOwner  a companion at the level cap never wears gear above its owner's: the item level ceiling is the
-#                                owner's average equipped item level + Owned.OwnerSlack, at least pre-raid gear (63), at most the
+#                                owner's average equipped item level + Owned.OwnerSlack, at least Owned.CapFloor, at most the
 #                                Playerbot.Gear.MaxTier ceiling. Owner offline or unknown: the MaxTier ceiling. Default 1.
 #   Playerbot.Gear.Owned.OwnerSlack  default 6.
+#   Playerbot.Gear.Owned.CapFloor   the lowest item level ceiling a level-cap companion or hired bot gets, whatever its owner wears:
+#                                63 = pre-raid blues, 76 = Molten Core / Onyxia level. The raids are tuned to live, and bots in
+#                                pre-raid blues run out of healing on a Barrow Deeps boss. Default 76.
+#   Playerbot.Gear.Owned.CapMaxQuality  the best item quality a level-cap companion or hired bot is given (2 green, 3 blue, 4 epic);
+#                                Playerbot.Gear.MaxQuality still covers world bots and every bot below the cap. Default 4.
 #                                World, ambient and battleground bots are not affected: they keep Playerbot.World.Gear.*.
 Playerbot.Gear.Owned.Enable = 1
 Playerbot.Gear.Owned.IlvlBand = 12
 Playerbot.Gear.Owned.MatchOwner = 1
 Playerbot.Gear.Owned.OwnerSlack = 6
+Playerbot.Gear.Owned.CapFloor = 76
+Playerbot.Gear.Owned.CapMaxQuality = 4
 #   Playerbot.OwnedGear.AllowedModes  the gear modes players may choose for the companions they own (whisper / group word "gear t3",
 #                                `.bot gear t3`): a comma separated list of match, best, bis, t1, t2, t3. Empty = all. Set "match" here: bots wear normal green and blue gear.
 #                                match  the default: best green / blue for the bot's level; at 60 up to the owner's own gear level.
@@ -1993,8 +2079,12 @@ Playerbot.ChatModel.ExtraPrompt     = ""
 #                    talking (the built-in chat model is not loaded next to it). Gathering.ChatModelPerMinute still caps them, and
 #                    the program skips them while players' chat waits. 0 = the built-in chat model or the written talks, as before.
 #                    Also world bots' posts in General and Trade (WTS / WTB / LFM / a question, when Playerbot.Chatter.Suggest.* lets
-#                    a bot post; at most MomentsPerMinute a minute), and now and then another bot answering one there (at most 2 a
-#                    minute). An item or quest named in a post keeps its link. Without a program, the fixed lines as before.
+#                    a bot post; at most MomentsPerMinute a minute), and now and then another bot answering one there (at most
+#                    AnswersPerMinute a minute). An item or quest named in a post keeps its link. Without a program, the fixed lines
+#                    as before. Barrens chat in The Barrens (suggest_barrens: Chuck Norris facts, Mankrik's wife) is posted as
+#                    written, never by the program, and another bot answers three in five of those lines, playing along.
+#   AnswersPerMinute at most this many bot answers to General and Trade posts a minute for the whole server (default 2). Raise it
+#                    for a busy Barrens General. 0 = no answers.
 # chat_in also carries "weather" (the zone's weather) and "time_of_day" (morning, afternoon, evening, night) for small talk.
 Playerbot.Bridge.Enable             = 0
 Playerbot.Bridge.Folder             = "BotBridge"
@@ -2017,6 +2107,7 @@ Playerbot.Bridge.Swearing           = 0
 Playerbot.Bridge.Moments            = 1
 Playerbot.Bridge.MomentsPerMinute   = 6
 Playerbot.Bridge.Talk               = 1
+Playerbot.Bridge.AnswersPerMinute   = 2
 
 # Bot bridge actions (off by default; needs Playerbot.Bridge.Enable = 1): a reply line may also carry ONE action, which the bot
 # does after the server has checked it. Only these words exist, each something a player can already order a bot to do:

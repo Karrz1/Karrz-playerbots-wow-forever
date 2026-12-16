@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+class Item;
 class Player;
 struct ItemTemplate;
 namespace Playerbot { struct BotSnapshot; }
@@ -82,6 +83,9 @@ bool OwnedMatchOwnerActive();
 // Playerbot.OwnedGear.AllowedModes: the gear modes the server lets owners choose (Owned::ParseAllowedModes; default every mode).
 uint32 OwnedAllowedModes();
 int32 OwnedOwnerSlack();
+// The item level a level-cap companion's ceiling never drops below for a poorly geared owner (Playerbot.Gear.Owned.CapFloor,
+// default Owned::kRaidReadyFloor 76 = Molten Core / Onyxia).
+int32 OwnedCapFloor();
 // The configured ceiling a level-cap companion would have without the owner's gear (Playerbot.Gear.MaxTier / RaidIlvlCap).
 int32 OwnedConfiguredCap();
 // Role score of an item for a below-cap companion, quality adjusted (Owned::QualityAdjusted); -100000 when unwearable for the role.
@@ -122,8 +126,15 @@ int32 LiveRaidIlvlCap();
 int32 LiveWorldIlvlCap();
 // False for a piece above Playerbot.Gear.MaxQuality (default 3, blue): no bot path hands a bot one (the auction house scan too).
 bool GearQualityAllowed(ItemTemplate const* tpl);
+// The same for a generated piece, by wearer: an owned or hired bot at the level cap may also take up to
+// Playerbot.Gear.Owned.CapMaxQuality (default 4, epic: raid-level gear, Karrz 12-15); world bots and bots below the cap keep MaxQuality.
+bool GearQualityAllowed(ItemTemplate const* tpl, GearGenerationContext const& ctx);
 // Playerbot.Gear.LivePool (default 1): the per-slot picks come from what live players wear.
 bool LiveGearPoolOn();
+// A ring or trinket pick that the piece worn in the other ring / trinket slot keeps out: the same unique-equipped item, or one that
+// shares a one-equipped limit category with it (Rune of Duty 21566 / Rune of Perfection 21568). Player::CanEquipItem refuses it with
+// error 68 / 90 on every pass while the twin stays worn, so the regear and gear heal leave the slot as it is.
+bool BlockedByTwinSlot(Player const* p, uint8 slot, ItemTemplate const* tpl);
 // A world bot's piece that is above its limits: effective item level over the world cap, or an epic in a slot this bot's share
 // of epics (Playerbot.World.Gear.EpicPercent, by bot id and slot) does not cover. Such a piece is replaced by the regear pass.
 bool WorldGearOver(ItemTemplate const* tpl, uint8 level, uint64 bot_id, uint8 slot);
@@ -194,6 +205,13 @@ void Initialize();
 // bot can fill given its class. Empty vector if generator not initialized
 // or no candidates exist.
 std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx);
+
+// The random suffix a bot's new copy of `entry` is made with (::Playerbot::Gear::RoleSuffixFor for the bot's class and spec), 0 for
+// an item without one. Live players wear the random-suffix greens with a suffix; made without it the piece has no stats at all.
+uint32 BotSuffixFor(Player const* bot, uint32 entry);
+
+// Player::EquipNewItem, the piece made with BotSuffixFor's suffix before it is worn.
+Item* EquipNewBotItem(Player* bot, uint16 pos, uint32 entry);
 
 // Warrior and rogue (vanilla's only melee classes with a ranged attack; a paladin has no ranged item) wear a thrown
 // weapon in the ranged slot (Playerbot.Behavior.TankRangedWeapon): thrown is its own ammo, a bow or gun needs ammo

@@ -437,7 +437,16 @@ public:
                 else if (s.mana_pct >= 80.f || s.in_combat)
                     healer_oom_stop_ = false;
             }
-            if (limits_.no_mana_hold && s.mana_hold && !hold_explained && !b.mana_hold_reported && !healer_oom_stop_)
+            // The tank's "waiting for mana" stays said until its next gate pass, so in the second the last drinker stands up at 95 % the
+            // hold reads unexplained (dfull-1211 sweep: exc_full_tanklead and sfk_full_tanklead failed on such a second, the priest drinking
+            // at 79-87 % the line before). Only a hold that stays unexplained for kManaHoldGraceMs is the wait a player's group does not make.
+            constexpr std::uint32_t kManaHoldGraceMs = 5000;
+            if (!s.mana_hold || hold_explained)
+                b.mana_hold_unexplained_since_ms = 0;
+            else if (b.mana_hold_unexplained_since_ms == 0)
+                b.mana_hold_unexplained_since_ms = now_ms ? now_ms : 1u;
+            bool const hold_lasting = b.mana_hold_unexplained_since_ms != 0 && now_ms - b.mana_hold_unexplained_since_ms >= kManaHoldGraceMs;
+            if (limits_.no_mana_hold && hold_lasting && !b.mana_hold_reported)
             {
                 b.mana_hold_reported = true;
                 Fail(ScenarioFailKind::ManaHold, s.name, "the leading tank holds the pull for mana (\"waiting for mana\")", now_ms);
@@ -656,6 +665,7 @@ private:
         bool rest_active = false;
         bool rest_reported = false;
         bool mana_hold_reported = false;
+        std::uint32_t mana_hold_unexplained_since_ms = 0;   // the tank's mana hold with nobody low or drinking, since (0: not now)
         bool oob_reported = false;
         bool wrong_map_reported = false;
         bool died = false;   // dead at some point of this run: where it stands afterwards (a graveyard, a spirit healer) is its death's doing

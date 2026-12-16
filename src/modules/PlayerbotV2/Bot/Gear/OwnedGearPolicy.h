@@ -4,8 +4,8 @@
 // Below the level cap an owned bot wears the best quest and dungeon gear for its level: green and blue pieces whose effective
 // item level is at most `level + band`, ranked by the role stat weights (Playerbot::Gear::ScoreItemRaid) with a small bonus
 // for blue. At the cap it gets the raid-prep picks of RaidGear, but never above the owner: the item level ceiling follows the
-// owner's average equipped item level (a fresh 60 owner in blues gets pre-raid blues, an owner in tier 3 gets Molten Core
-// level pieces), bounded by Playerbot.Gear.MaxTier / RaidIlvlCap. World, ambient and battleground bots are not affected: they
+// owner's average equipped item level, but never below Playerbot.Gear.Owned.CapFloor (default 76: a fresh 60 owner's bots
+// get Molten Core / Onyxia level pieces, epics allowed by Playerbot.Gear.Owned.CapMaxQuality), bounded by Playerbot.Gear.MaxTier / RaidIlvlCap. World, ambient and battleground bots are not affected: they
 // keep Playerbot.World.Gear.*.
 
 #pragma once
@@ -21,6 +21,14 @@ namespace Playerbot::V2::Gear::Owned {
 constexpr int32_t kDefaultIlvlBand   = 12;   // a level-L bot may wear pieces up to effective item level L + this
 constexpr int32_t kDefaultOwnerSlack = 6;    // a level-cap bot may wear pieces this far above the owner's average
 constexpr int32_t kPreRaidFloor      = 63;   // ...but never be held below pre-raid (dungeon) gear by a poorly geared owner
+// The floor the server uses by default (Playerbot.Gear.Owned.CapFloor): Molten Core / Onyxia level. Karrz 12-15 ("yes can up the
+// gear"): hired and owned bots at the level cap wear raid-level gear, since the raids are tuned to live and pre-raid blues could not
+// sustain a Barrow Deeps boss (raidbots run9: Chillhowl at 7% when three healers in blues ran dry).
+constexpr int32_t kRaidReadyFloor    = 76;
+constexpr int32_t kQualityEpic       = 4;
+// The quality ceiling (Playerbot.Gear.Owned.CapMaxQuality) an owned or hired bot AT THE LEVEL CAP may be given, epic by default
+// so raid-level gear exists; world bots and every bot below the cap keep Playerbot.Gear.MaxQuality.
+constexpr int32_t kDefaultOwnedCapQuality = kQualityEpic;
 constexpr int32_t kRareBonusPct      = 12;   // a blue outscores an equally good green by this much
 constexpr int32_t kCommonPenaltyPct  = 30;   // a white is only worn when nothing green or blue fits
 constexpr int32_t kUpgradePct        = 110;  // a worn piece is replaced only by one that scores this percent of it or more
@@ -77,6 +85,14 @@ constexpr int32_t OwnerBasedCap(int32_t owner_avg, int32_t slack, int32_t floor,
         return configured_cap;
     int32_t const follow = std::max(owner_avg + slack, floor);
     return std::min(configured_cap, follow);
+}
+
+// The best item quality a generated piece may have for this wearer: a world (unowned) bot, or any bot below the level cap, keeps
+// Playerbot.Gear.MaxQuality (`max_quality`, Karrz 12-10 green and blue); an owned or hired bot at the cap gets
+// Playerbot.Gear.Owned.CapMaxQuality (`owned_cap_quality`).
+constexpr int32_t QualityCeiling(bool world_bot, bool at_cap, int32_t max_quality, int32_t owned_cap_quality)
+{
+    return (!world_bot && at_cap) ? owned_cap_quality : max_quality;
 }
 
 // What an owner asks of the gear of the companions it owns (per owner account, kept across restarts).

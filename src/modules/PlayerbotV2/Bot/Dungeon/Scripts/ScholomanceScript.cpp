@@ -25,6 +25,15 @@ public:
         };
     }
 
+    // The iron gates and doors a player opens with a click: door objects with no lock that no instance script opens or shuts (world DB
+    // 12-15, map 289: Door 175610, Iron Gates 175611-175618 and 175620, Doors 175619 / 177370; most stand shut). The tank-lead route
+    // ran into the shut ones (Discord RU 112). Not listed: the Viewing Room Door 175167 (key), the gate to Kirtonos 175570, the six
+    // boss room gates 177371-177377 and the Ossuary door 179724, which the instance script works.
+    std::vector<uint32_t> hand_doors() const override
+    {
+        return { 175610, 175611, 175612, 175613, 175614, 175615, 175616, 175617, 175618, 175619, 175620, 177370 };
+    }
+
     DungeonAdvice get_advice(BotSnapshotView const& /*s*/) const override
     {
         DungeonAdvice a;

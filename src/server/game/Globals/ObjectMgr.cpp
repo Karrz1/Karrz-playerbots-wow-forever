@@ -184,6 +184,34 @@ bool normalizePlayerName(std::string& name)
     return true;
 }
 
+// Classic 1.60: surnames follow the same casing as names: first letter upper case, every other letter lower case,
+// whatever the client sent ("mCdONALD" -> "Mcdonald"). Surrounding blanks are trimmed; a surname that is not valid
+// UTF-8 or is only blanks becomes empty (no surname)
+void normalizeSurname(std::string& surname)
+{
+    std::wstring tmp;
+    if (surname.empty() || !Utf8toWStr(surname, tmp))
+    {
+        surname.clear();
+        return;
+    }
+
+    static wchar_t const* const blanks = L" \t\u00A0\u200B\u200C\u200D\u200E\u200F\uFEFF";
+    std::wstring::size_type first = tmp.find_first_not_of(blanks);
+    if (first == std::wstring::npos)
+    {
+        surname.clear();
+        return;
+    }
+    tmp = tmp.substr(first, tmp.find_last_not_of(blanks) - first + 1);
+
+    wstrToLower(tmp);
+    tmp[0] = wcharToUpper(tmp[0]);
+
+    if (!WStrToUtf8(tmp, surname))
+        surname.clear();
+}
+
 // Extracts player and realm names delimited by -
 ExtendedPlayerName ExtractExtendedPlayerName(std::string const& name)
 {

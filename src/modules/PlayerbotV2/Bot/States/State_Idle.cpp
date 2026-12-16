@@ -1,4 +1,5 @@
-﻿#include "Fleet/BotPool.h"
+﻿#include "Bot/WorldMountPace.h"
+#include "Fleet/BotPool.h"
 #include "../WanderRule.h"
 #include "StateBase.h"
 #include "Bot/BotAI.h"
@@ -1661,6 +1662,9 @@ static bool IsKnownBossUnit(uint32 map_id, NearbyUnit const& u)
 // within a radius, as on VMaNGOS). Sunken Temple: Jammal'an's pull brings every living Mummified Atal'ai, Atal'ai Deathwalker and
 // Atal'ai High Priest within 150 y; st_full 1211d, the tank pulled him with only Ogom beside him and seven of them came in, the priest
 // was dry in 36 s and the tank died (healer_oom + death, 9 of 13 bosses in every run so far).
+// Also a boss whose room is full of trash the fight walks into, cleared first as a player group does: Interrogator Vishas stands in the
+// Graveyard's torture room with Scarlet Torturers, Scryers and a Sentry up to 38 y off (their spawns); dfull-1211 smgraveyard_full_tanklead
+// pulled him from beside them, five Torturers joined in and the tank died in 43 s.
 struct BossRoomTrash
 {
     uint32 map;
@@ -1670,6 +1674,7 @@ struct BossRoomTrash
 };
 constexpr BossRoomTrash kBossRoomTrash[] = {
     { 109, 5710, 150.0f, { 5263, 5271, 5273, 0 } },   // Jammal'an the Prophet: classic_instance_sunken_temple.cpp, CLASSIC_ST_TYPE_JAMMALAN
+    { 189, 3983,  40.0f, { 4306, 4293, 4283, 0 } },   // Interrogator Vishas: Scarlet Torturer, Scarlet Scryer, Scarlet Sentry of his room
 };
 
 constexpr float kBossRoomTrashPullYd = 60.0f;
@@ -10847,6 +10852,45 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     s.name(), gate_blocker,
                     detail.empty() ? "" : " ", detail,
                     now_ms - ai.last_kill_ms(), uint32(ai.dungeon_run_mode()));
+            }
+
+            // ── A tank that waits does so out of the next pack's reach ──
+            // Where a fight ends is where the group gathers: the members regroup on the tank, and the healer sits down there to drink.
+            // Ragefire Chasm (dungeon sweep, 12 Dec, 05:44): the last mob of a pull took the tank 16 y from an idle pack, the tank held
+            // there for the healer's mana, the priest came to him and sat down to drink, and the pack's Ragefire Shaman and Trogg came
+            // for her; the tank died in the fight that followed. While the group is not ready, a tank standing in an idle pack's reach
+            // (+ the margin) steps straight away from that pack to just past it, never into another pack's reach or a hazard.
+            if (std::string_view(gate_blocker ? gate_blocker : "") == "group_not_ready" && s.victim().IsEmpty() && !s.is_rooted())
+            {
+                float tbx, tby, tbz;
+                s.position(tbx, tby, tbz);
+                float pd = 0.f, pr = 0.f;
+                if (NearbyUnit const* pack = UnpulledPackReaching(s, nullptr, tbx, tby, tbz, 0.0f, /*need_los=*/false, &ai, now_ms, &pd, &pr))
+                {
+                    float const ax = tbx - pack->x, ay = tby - pack->y;
+                    float const ad = std::sqrt(ax * ax + ay * ay);
+                    float const out = pr + kPackAggroMargin + 2.0f;
+                    if (ad > 0.5f && out > ad)
+                    {
+                        float const step_x = pack->x + ax / ad * out, step_y = pack->y + ay / ad * out;
+                        bool const clear = !RaidStandPointBlocked(s, step_x, step_y, tbz) &&
+                                           !UnpulledPackReaching(s, nullptr, step_x, step_y, tbz, 0.0f, false, &ai, now_ms);
+                        if (clear && !RaidMoveInFlightTo(s, step_x, step_y) && emit.move_to(step_x, step_y, tbz, /*run*/ false))
+                        {
+                            if (ai.tank_diag_due(now_ms))
+                                TC_LOG_INFO("playerbot.v2",
+                                    "[tank_wait] {} waits out of the next pack's reach: {:.0f} y from idle entry {} ({}), reach {:.0f} y; "
+                                    "steps {:.0f} y back",
+                                    s.name(), pd, pack->entry, pack->guid.GetCounter(), pr, out - ad);
+                            ai.set_last_rule_fired("idle:dungeon_tank_wait_clear");
+                            return true;
+                        }
+                        if (!clear && ai.tank_diag_due(now_ms))
+                            TC_LOG_INFO("playerbot.v2",
+                                "[tank_wait] {} waits {:.0f} y from idle entry {} ({}), inside its reach: the step back is blocked",
+                                s.name(), pd, pack->entry, pack->guid.GetCounter());
+                    }
+                }
             }
         }
 
@@ -20849,8 +20893,8 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
 
         // ---- Quest AreaTrigger rule ----
         // For QUEST_OBJECTIVE_AREATRIGGER (10) and AREA_TRIGGER_ENTER (19),
-        // server credit fires the moment the bot is *inside* the trigger
-        // volume — there's nothing to "do" except be there. Walk to the
+        // the bot only has to stand *inside* the trigger volume
+        // (idle:area_trigger_enter then says so to the server). Walk to the
         // centre when outside; once inside, the next snapshot will reflect
         // progress and the bot moves on. The arrival radius is `radius - 2`
         // so we always step a yard or two inside the boundary instead of
@@ -20865,9 +20909,9 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
             const auto& at = s.current_objective_areatrigger();
             const float dx = at.x - bx, dy = at.y - by;
             const float dsq = dx*dx + dy*dy;
-            // Inside? — server fires credit on its own per-tick world update;
-            // we just need to wait one snapshot cycle. Mark fired with an
-            // ":in" suffix so /history shows the bot is on-trigger.
+            // Inside: idle:area_trigger_enter sends the CMSG_AREA_TRIGGER a client
+            // sends on walking in, and the credit shows in a later snapshot. Mark
+            // fired with an ":in" suffix so /history shows the bot is on-trigger.
             const float arrived = at.radius > 2.f ? (at.radius - 2.f) : at.radius;
             if (dsq <= arrived * arrived)
             {
@@ -21985,7 +22029,11 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         // failures are absorbed by the optimistic emit-cooldown so the
         // rule doesn't spam re-emits when the server says "not here."
         uint32 const travel_form = s.best_mount_spell() == 0 && !::Playerbot::V2::TravelForm::Active(s) ? ::Playerbot::V2::TravelForm::Known(s) : 0;
-        if (!s.in_combat() && !s.is_casting() && !s.raw().movement.is_mounted && !s.is_swimming() &&
+        // A free world bot keeps to the long-walk mount's pace (VendorRules.cpp ChunkedWalkToward): no mounting inside a capital (an 80 y
+        // walk to a quest giver in Orgrimmar summoned a mount; live capitals see about 7 summons per player-hour, ours 17.7 after
+        // mountcalm, Orgrimmar r4 12-13) and at most one mount for travel in 5 minutes.
+        bool const world_mount_pace_ok = ::Playerbot::V2::WorldMountPace::Ok(s, ai, s.published_at_ms());
+        if (!s.in_combat() && !s.is_casting() && !s.raw().movement.is_mounted && !s.is_swimming() && world_mount_pace_ok &&
             (s.best_mount_spell() != 0 || travel_form != 0))
         {
             float far_target_x = 0.f, far_target_y = 0.f;
@@ -22063,6 +22111,7 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
                     }
                     ai.note_action_retry(BotAI::ActionKind::BgPort,
                                          mt_key, mt_now_ms);
+                    ::Playerbot::V2::WorldMountPace::Note(s, ai, s.published_at_ms(), ::Playerbot::V2::WorldMountPace::Travel);
                     ai.set_last_rule_fired("idle:mount_for_travel");
                     return true;
                 }
@@ -23216,9 +23265,10 @@ void DispatchIdle(BotAI& ai,
     bool const invite_waiting = s.has_group_invite() || s.has_guild_invite() || s.has_lfg_proposal();
 
     // Playerbot.World.MountLongWalks: a world bot that mounted for a walk and then stopped short of it (the rule that walked it yielded)
-    // gets down after 8 s standing, as it does on arriving; a mounted bot is outside the idle watch and would stand mounted for good.
+    // gets down after 45 s standing; a mounted bot is outside the idle watch and would stand mounted for good. (8 s made bots get
+    // down at every short stop and summon again on the next walk: live players stand mounted a while, 22-36% of capital players are.)
     if (Services::Config().world_mount_long_walks() && s.is_free_world_bot() && !s.is_moving() && !s.in_combat()
-        && s.published_at_ms() - ai.last_moving_ms() > 8000u && ai.last_moving_ms() != 0)
+        && s.published_at_ms() - ai.last_moving_ms() > 45000u && ai.last_moving_ms() != 0)
     {
         if (s.is_mounted())
         {

@@ -109,8 +109,22 @@ std::string Lower(std::string s)
     return s;
 }
 
-// Keeps what the game font can draw: ASCII (minus control characters and '|') and 2-byte UTF-8 (accented letters). Typographic
-// quotes, dashes and the ellipsis become their ASCII forms; other symbols from U+2000 up and every 4-byte sequence (emoji) go.
+// Blocks the zhCN and zhTW game fonts draw: CJK/Kana/Hangul scripts, their punctuation and the fullwidth forms.
+bool IsCjkCodePoint(std::uint32_t cp)
+{
+    return (cp >= 0x2E80 && cp <= 0x33FF)     // CJK radicals, symbols and punctuation
+        || (cp >= 0x3400 && cp <= 0x4DBF)     // CJK ideographs extension A
+        || (cp >= 0x4E00 && cp <= 0x9FFF)     // CJK unified ideographs
+        || (cp >= 0x3040 && cp <= 0x30FF)     // Hiragana and Katakana
+        || (cp >= 0xAC00 && cp <= 0xD7AF)     // Hangul syllables
+        || (cp >= 0xF900 && cp <= 0xFAFF)     // CJK compatibility ideographs
+        || (cp >= 0xFE30 && cp <= 0xFE4F)     // CJK compatibility forms
+        || (cp >= 0xFF00 && cp <= 0xFFEF);    // halfwidth and fullwidth forms
+}
+
+// Keeps what the game font can draw: ASCII (minus control characters and '|'), 2-byte UTF-8 (accented letters) and the CJK
+// blocks. Typographic quotes, dashes and the ellipsis become their ASCII forms; other symbols from U+2000 up and every 4-byte
+// sequence (emoji) go.
 std::string FilterChars(std::string const& in)
 {
     std::string out;
@@ -154,7 +168,7 @@ std::string FilterChars(std::string const& in)
                 out += '-';
             else if (cp == 0x2026)
                 out += "...";
-            else if (cp < 0x2000)
+            else if (cp < 0x2000 || IsCjkCodePoint(cp))
                 out.append(in, i, 3);
         }
         i += len;

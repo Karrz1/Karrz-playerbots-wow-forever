@@ -15,9 +15,14 @@
 
 #include "Bot/BotTypes.h"
 
+#include <atomic>
 #include <string>
 
 namespace Playerbot::V2::World {
+
+// GrindMoveOn (idle:grind_roam): spots left for the next one, and walks to a spot begun mounted, since start ([world_grind] line).
+inline std::atomic<uint64> g_grind_move_ons{0};
+inline std::atomic<uint64> g_grind_mount_holds{0};
 
 struct DestinationPick
 {
@@ -73,7 +78,9 @@ DestinationPick SpreadWithinZone(DestinationPick d, uint8 level, bool alliance, 
 // A place on `map` within `max_yards` of (x, y) where the hostile ordinary mobs average within two levels of `level` (GrindSpot.h). The spot is
 // the bot's own: chosen by a hash of `seed` over the suitable spots in reach, so it does not change as the bot moves and a crowd spreads
 // over the spots. False when none is in reach.
-bool FindGrindSpotNear(bool alliance, uint32 map, float x, float y, uint32 level, uint64 seed, float max_yards, float& ox, float& oy, float& oz);
+// `min_yards`: spots closer than this are skipped (GrindMoveOn: the next spot, not the one the bot stands at).
+bool FindGrindSpotNear(bool alliance, uint32 map, float x, float y, uint32 level, uint64 seed, float max_yards, float& ox, float& oy, float& oz,
+                       float min_yards = 0.0f);
 
 // The ordinary hostile mobs of `level`'s camps on `map` within `radius` of (x, y), for a bot of that side (GrindSpot.h MobSupplyNear).
 uint32 GrindMobsNear(bool alliance, uint32 map, float x, float y, uint32 level, float radius);

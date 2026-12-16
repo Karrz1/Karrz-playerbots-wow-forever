@@ -718,12 +718,12 @@ static Item* FindBagCopy(Player* p, uint32 entry)
 {
     if (!p || !entry) return nullptr;
     for (uint8 i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; ++i)
-        if (Item* it = p->GetItemByPos(INVENTORY_SLOT_BAG_0, i); it && it->GetEntry() == entry)
+        if (Item* it = p->GetItemByPos(INVENTORY_SLOT_BAG_0, i); it && it->GetEntry() == entry && !::Playerbot::Gear::LacksRolledSuffix(it))
             return it;
     for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
         if (Bag* bag = p->GetBagByPos(b))
             for (uint32 s = 0; s < bag->GetBagSize(); ++s)
-                if (Item* it = p->GetItemByPos(b, uint8(s)); it && it->GetEntry() == entry)
+                if (Item* it = p->GetItemByPos(b, uint8(s)); it && it->GetEntry() == entry && !::Playerbot::Gear::LacksRolledSuffix(it))
                     return it;
     return nullptr;
 }
@@ -736,6 +736,10 @@ static BagCopy WearBagCopy(Player* p, uint8 slot, uint32 entry)
     Item* owned = FindBagCopy(p, entry);
     if (!owned)
         return BagCopy::NoCopy;
+    // A dead bot changes no gear (Player::CanEquipItem: PLAYER_DEAD, error 39), and a ring or trinket the twin slot's worn piece keeps out
+    // (error 68 / 90) is left for a pass where the twin changes: either is a refusal now, without a try or a log line.
+    if (!p->IsAlive() || Gear::BlockedByTwinSlot(p, slot, owned->GetTemplate()))
+        return BagCopy::Refused;
     bool const swap = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot) != nullptr;
     uint16 eq_dest = 0;
     InventoryResult res = p->CanEquipItem(slot, eq_dest, owned, swap);
@@ -803,14 +807,14 @@ static bool EnsureShieldTankWeapon(Player* p)
     {
         if (!entry) return false;
         Item* cur = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (cur && cur->GetEntry() == entry) return false;
+        if (cur && cur->GetEntry() == entry && !::Playerbot::Gear::LacksRolledSuffix(cur)) return false;
         // A copy in the bags (an earlier fix whose piece the bot took off, or one it could not wear) goes on, never a new one.
         if (BagCopy const bc = WearBagCopy(p, slot, entry); bc != BagCopy::NoCopy)
             return bc == BagCopy::Worn;
         ItemPosCountVec dest;
         if (p->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, 1) != EQUIP_ERR_OK)
             return false;
-        Item* it = p->StoreNewItem(dest, entry, true);
+        Item* it = p->StoreNewItem(dest, entry, true, Gear::BotSuffixFor(p, entry));
         if (!it) return false;
         uint16 eq_dest = 0;
         if (p->CanEquipItem(slot, eq_dest, it, /*swap*/ true) != EQUIP_ERR_OK)
@@ -1102,7 +1106,7 @@ bool BotPopulationManager::HealUnrenderableGear(Player* p)
                     // SAFE path: stage in bags, then SwapItem - the displaced
                     // piece is re-stored, where the snapshot's renderability
                     // clamp keeps auto-equip from putting it back on.
-                    if (Item* staged = p->StoreNewItem(dest, entry, true))
+                    if (Item* staged = p->StoreNewItem(dest, entry, true, Gear::BotSuffixFor(p, entry)))
                     {
                         uint16 const src = (uint16(staged->GetBagSlot()) << 8) | staged->GetSlot();
                         uint16 const dst = (uint16(INVENTORY_SLOT_BAG_0) << 8) | slot;
@@ -1116,7 +1120,7 @@ bool BotPopulationManager::HealUnrenderableGear(Player* p)
                     // Bags full: replace in place, as the backfill's
                     // direct-equip fallback does.
                     p->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
-                    if (p->EquipNewItem(eq_dest, entry, ItemContext::NONE, true))
+                    if (Gear::EquipNewBotItem(p, eq_dest, entry))
                         outcome = "replaced in place (bags full, old piece destroyed)";
                     else
                         outcome = "destroyed (bags full, replacement refused)";
@@ -1533,7 +1537,8 @@ void BotPopulationManager::DrainLedWorldBotReleases()
     for (uint64 const id : ids)
     {
         Player* bot = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
-        if (!bot || !bot->IsInWorld() || bot->InBattleground() || bot->InArena())
+        if (!bot || !bot->IsInWorld() || bot->InBattleground() || bot->InArena() ||
+            Services::Owners().GetOwner(id).account_id != 0 || Pool::IsScenarioBot(id))
             continue;
         if (Group* g = bot->GetGroup())
         {
@@ -1545,6 +1550,17 @@ void BotPopulationManager::DrainLedWorldBotReleases()
                 continue;       // a player has it again (invited in the same moment), or it is not an ordinary group: leave it
             g->RemoveMember(bot->GetGUID());
         }
+        // A follow generator can keep tracking the former leader after the group reference is gone.
+        if (BotAI* ai = Services::Registry().ai(id))
+        {
+            ai->exit_manual();
+            ai->set_owner_follow_order(false);
+        }
+        ::Playerbot::API api(bot);
+        MotionMaster* motion = bot->GetMotionMaster();
+        if (motion->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
+            api.stop_movement();
+        motion->Remove(FOLLOW_MOTION_TYPE);
         // Quests of the time with the player: a finished one is handed in at the giver beside the bot, once; anything else is dropped, so
         // no quest rule has a reason to send the bot walking after it.
         std::vector<uint32> done, open;
@@ -1553,7 +1569,6 @@ void BotPopulationManager::DrainLedWorldBotReleases()
             if (qs.Status == QUEST_STATUS_COMPLETE) done.push_back(qid);
             else if (qs.Status == QUEST_STATUS_INCOMPLETE || qs.Status == QUEST_STATUS_FAILED) open.push_back(qid);
         }
-        ::Playerbot::API api(bot);
         uint32 handed = 0, dropped = 0;
         if (!done.empty())
         {
@@ -1588,8 +1603,10 @@ void BotPopulationManager::DrainCompanionReleases()
 {
     if (pending_releases_.empty())
         return;
-    std::vector<uint64> const ids = std::move(pending_releases_);
+    std::vector<uint64> ids = std::move(pending_releases_);
     pending_releases_.clear();
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     for (uint64 const id : ids)
     {
         ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(id);
@@ -2432,7 +2449,7 @@ static int32 OwnerGearCap(Player const* bot)
             levels.push_back(it->GetItemLevel(owner));
     }
     return Gear::Owned::OwnerBasedCap(Gear::Owned::AverageItemLevel(levels), Gear::OwnedOwnerSlack(),
-                                      Gear::Owned::kPreRaidFloor, Gear::OwnedConfiguredCap());
+                                      Gear::OwnedCapFloor(), Gear::OwnedConfiguredCap());
 }
 
 // Raid-ready regear (Playerbot.Behavior.RaidGear) for a bot at the level cap: the generator's role-weighted picks go on
@@ -2541,7 +2558,7 @@ static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = 
             if (!gtpl)
                 continue;
             Item* cur = p->GetItemByPos(INVENTORY_SLOT_BAG_0, g.slot);
-            if (cur && cur->GetEntry() == g.item_entry)
+            if (cur && cur->GetEntry() == g.item_entry && !::Playerbot::Gear::LacksRolledSuffix(cur))
                 continue;
             if (cur && keeper && keeper->worn_is_kept(g.slot, cur->GetEntry()))
                 continue;
@@ -2620,6 +2637,10 @@ static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = 
                     refused_any = true;
                 continue;
             }
+            // The worn twin ring / trinket keeps this pick out (same unique item, or a shared one-equipped limit category): the core
+            // would refuse it with error 68 / 90 on every pass. The slot keeps its piece until the twin changes.
+            if (Gear::BlockedByTwinSlot(p, g.slot, gtpl))
+                continue;
             InventoryResult eq_result = p->CanEquipNewItem(g.slot, eq_dest, g.item_entry, /*swap*/ cur != nullptr);
             // A player cannot change gear while a cast or channel runs (Player::CanEquipItem returns CLIENT_LOCKED_OUT, error 40). A caster that
             // re-cast between the leg's CombatStop and this regear refused every pick (damage_parity 175 warlock: T3 leg with 0 tier pieces, 282 dps
@@ -2689,11 +2710,11 @@ static uint32 RaidRegearPass(Player* p, bool& refused_any, bool only_over_cap = 
                 // would), checked equippable first so a refusal never leaves the slot naked.
                 if (cur)
                     p->DestroyItem(INVENTORY_SLOT_BAG_0, g.slot, true);
-                if (p->EquipNewItem(eq_dest, g.item_entry, ItemContext::NONE, true))
+                if (Gear::EquipNewBotItem(p, eq_dest, g.item_entry))
                     ++changed;
                 continue;
             }
-            Item* item = p->StoreNewItem(dest, g.item_entry, true);
+            Item* item = p->StoreNewItem(dest, g.item_entry, true, Gear::BotSuffixFor(p, g.item_entry));
             if (!item)
                 continue;
             uint16 const src = (uint16(item->GetBagSlot()) << 8) | item->GetSlot();
@@ -2836,7 +2857,7 @@ uint32 BotPopulationManager::SwapResistGear(Player* p, uint8 school)
         if (p->CanEquipNewItem(g.slot, eq_dest, g.item_entry, /*swap*/ true) != EQUIP_ERR_OK ||
             p->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, g.item_entry, 1) != EQUIP_ERR_OK)
             continue;
-        Item* copy = p->StoreNewItem(dest, g.item_entry, true);
+        Item* copy = p->StoreNewItem(dest, g.item_entry, true, Gear::BotSuffixFor(p, g.item_entry));
         if (!copy)
             continue;
         ObjectGuid const own = cur->GetGUID();
@@ -3094,7 +3115,7 @@ BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Pla
             if (!gtpl)
                 continue;
             Item const* cur = p->GetItemByPos(INVENTORY_SLOT_BAG_0, g.slot);
-            if (cur && (cur->GetEntry() == g.item_entry || worn_is_better(cur, gtpl)))
+            if (cur && ((cur->GetEntry() == g.item_entry && !::Playerbot::Gear::LacksRolledSuffix(cur)) || worn_is_better(cur, gtpl)))
                 continue;
             // A two-hander needs the offhand free (the generator gives no offhand with one). Taken off only once the
             // two-hander is known to be wearable, and only into the bags.
@@ -3130,11 +3151,11 @@ BotPopulationManager::RerollResult BotPopulationManager::RerollCompanionGear(Pla
             {
                 // Bags full: an empty slot can still be filled directly. A worn piece is never destroyed for a
                 // re-roll; it stays until there is room for it in the bags.
-                if (!cur && p->EquipNewItem(eq_dest, g.item_entry, ItemContext::NONE, true))
+                if (!cur && Gear::EquipNewBotItem(p, eq_dest, g.item_entry))
                     ++changed_slots;
                 continue;
             }
-            Item* item = p->StoreNewItem(dest, g.item_entry, true);
+            Item* item = p->StoreNewItem(dest, g.item_entry, true, Gear::BotSuffixFor(p, g.item_entry));
             if (!item)
                 continue;
             // SwapItem: the worn piece goes to the bag slot the new one was staged in.
@@ -3609,7 +3630,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
         // Entry-equality guard: never re-store the item already worn
         // (the generator is deterministic — without this the pass would
         // re-buy the same piece forever -> unbounded bag growth).
-        if (cur && cur->GetEntry() == g.item_entry)
+        if (cur && cur->GetEntry() == g.item_entry && !::Playerbot::Gear::LacksRolledSuffix(cur))
         {
             // The generator re-picked what is already worn. For an outlier
             // slot that means the pool genuinely holds nothing better.
@@ -3732,7 +3753,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
             {
                 if (cur)
                     p->DestroyItem(INVENTORY_SLOT_BAG_0, g.slot, true);
-                if (p->EquipNewItem(eq_dest_direct, g.item_entry, ItemContext::NONE, true))
+                if (Gear::EquipNewBotItem(p, eq_dest_direct, g.item_entry))
                 {
                     p->AutoUnequipOffhandIfNeed();
                     ++swapped;
@@ -3749,7 +3770,7 @@ void BotPopulationManager::BackfillOne(BotId id, Player* p, uint32 now_ms, uint3
             }
             continue;   // bags full and direct-equip not possible — skip slot
         }
-        Item* it = p->StoreNewItem(dest, g.item_entry, true);
+        Item* it = p->StoreNewItem(dest, g.item_entry, true, Gear::BotSuffixFor(p, g.item_entry));
         if (!it) continue;
         uint16 eq_dest;
         equip_err = int32(p->CanEquipItem(g.slot, eq_dest, it, /*swap*/ true));

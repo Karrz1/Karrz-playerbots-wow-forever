@@ -66,7 +66,7 @@ ClassicAQ20EncounterId const ClassicAQ20EncounterIds[] =
     { CLASSIC_AQ20_TYPE_OSSIRIAN,  723 }
 };
 
-bool ClassicAQ20IsBossType(uint32 type)
+[[maybe_unused]] bool ClassicAQ20IsBossType(uint32 type)
 {
     return type < CLASSIC_AQ20_MAX_ENCOUNTER && type != CLASSIC_AQ20_TYPE_GENERAL_ANDOROV;
 }
@@ -1371,8 +1371,8 @@ public:
                 helpersAlive++;
 
             // Rep gain was buffed in patch 1.10.
-            int32 const repForKill = 50;
-            int32 const repPerHelper = 45;
+            int32 repForKill = 50;
+            int32 repPerHelper = 45;
 
             auto GiveRep = [factionEntry, helpersAlive, repForKill, repPerHelper](Player* pPlayer)
             {

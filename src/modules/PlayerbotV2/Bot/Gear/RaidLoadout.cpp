@@ -10,6 +10,9 @@ namespace {
 // (Mighty Intellect before it is known) for casters. Casters also wear Arcanum of Focus on head and legs and a Zandalar Signet / Power of the
 // Scourge on the shoulders (the 182 warlock wore only chest, bracer, glove, cloak and weapon enchants). Gloves and bracers follow the role's
 // main stat; a tank takes stamina and threat.
+// Neck and held off-hand items take the repack's vendor enchants (Commerce Authority formulas); a name the client data lacks is skipped; "@entry" takes the
+// enchant the formula item teaches.
+// Casters and healers: Subtlety (less threat), else resistance; never the Agility cloak, which a caster has no use for (GitHub #55, 12-16).
 constexpr EnchantWish kMelee[] = {
     { SLOT_HEAD,      "#24161|Arcanum of Rapidity" },
     { SLOT_LEGS,      "#24161|Arcanum of Rapidity" },
@@ -21,6 +24,7 @@ constexpr EnchantWish kMelee[] = {
     { SLOT_BACK,     "Enchant Cloak - Lesser Agility|Enchant Cloak - Agility" },
     { SLOT_MAINHAND, "Enchant Weapon - Crusader" },
     { SLOT_OFFHAND,  "Enchant Weapon - Crusader" },
+    { SLOT_NECK,     "Enchant Necklace - Strength" },
 };
 constexpr EnchantWish kMeleeAgility[] = {
     { SLOT_HEAD,      "#24161|Arcanum of Rapidity" },
@@ -33,6 +37,7 @@ constexpr EnchantWish kMeleeAgility[] = {
     { SLOT_BACK,     "Enchant Cloak - Lesser Agility|Enchant Cloak - Agility" },
     { SLOT_MAINHAND, "Enchant Weapon - Crusader" },
     { SLOT_OFFHAND,  "Enchant Weapon - Crusader" },
+    { SLOT_NECK,     "Enchant Necklace - Agility" },
 };
 constexpr EnchantWish kHunter[] = {
     { SLOT_HEAD,      "#24162|Falcon's Call|Arcanum of Rapidity" },
@@ -44,6 +49,7 @@ constexpr EnchantWish kHunter[] = {
     { SLOT_FEET,     "Enchant Boots - Greater Agility|Enchant Boots - Agility" },
     { SLOT_BACK,     "Enchant Cloak - Lesser Agility|Enchant Cloak - Agility" },
     { SLOT_MAINHAND, "Enchant 2H Weapon - Agility|Enchant Weapon - Agility|Enchant Weapon - Crusader" },
+    { SLOT_NECK,     "Enchant Necklace - Agility" },
 };
 constexpr EnchantWish kTank[] = {
     { SLOT_HEAD,      "#24149|Presence of Might|Arcanum of Protection" },
@@ -56,6 +62,7 @@ constexpr EnchantWish kTank[] = {
     { SLOT_BACK,     "Enchant Cloak - Greater Defense|Enchant Cloak - Defense" },
     { SLOT_MAINHAND, "Enchant Weapon - Crusader" },
     { SLOT_OFFHAND,  "Enchant Shield - Superior Stamina|Enchant Shield - Greater Stamina|Enchant Shield - Stamina" },
+    { SLOT_NECK,     "Enchant Necklace - Deflection" },
 };
 constexpr EnchantWish kHealer[] = {
     { SLOT_HEAD,      "#24168|#24167|Arcanum of Focus" },
@@ -65,8 +72,11 @@ constexpr EnchantWish kHealer[] = {
     { SLOT_CHEST,    "Enchant Chest - Greater Stats|Enchant Chest - Major Stats|Enchant Chest - Stats" },
     { SLOT_WRISTS,   "Enchant Bracer - Mana Regeneration|Enchant Bracer - Healing Power|Enchant Bracer - Superior Spirit" },
     { SLOT_HANDS,    "Enchant Gloves - Healing Power" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Healing Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Healing Power" },
+    // A held item (druid, priest) or a shield (holy paladin, resto shaman).
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393|Enchant Shield - Superior Spirit|Enchant Shield - Greater Stamina|Enchant Shield - Stamina" },
 };
 constexpr EnchantWish kCasterFire[] = {
     { SLOT_HEAD,      "Arcanum of Focus" },
@@ -76,8 +86,10 @@ constexpr EnchantWish kCasterFire[] = {
     { SLOT_WRISTS,   "Enchant Bracer - Superior Intellect|Enchant Bracer - Greater Intellect|Enchant Bracer - Intellect" },
     { SLOT_HANDS,    "Enchant Gloves - Fire Power" },
     { SLOT_FEET,     "Enchant Boots - Greater Stamina|Enchant Boots - Stamina" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Spell Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Spell Power" },
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393" },
 };
 constexpr EnchantWish kCasterFrost[] = {
     { SLOT_HEAD,      "Arcanum of Focus" },
@@ -87,8 +99,10 @@ constexpr EnchantWish kCasterFrost[] = {
     { SLOT_WRISTS,   "Enchant Bracer - Superior Intellect|Enchant Bracer - Greater Intellect|Enchant Bracer - Intellect" },
     { SLOT_HANDS,    "Enchant Gloves - Frost Power" },
     { SLOT_FEET,     "Enchant Boots - Greater Stamina|Enchant Boots - Stamina" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Spell Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Spell Power" },
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393" },
 };
 constexpr EnchantWish kCasterShadow[] = {
     { SLOT_HEAD,      "Arcanum of Focus" },
@@ -98,8 +112,10 @@ constexpr EnchantWish kCasterShadow[] = {
     { SLOT_WRISTS,   "Enchant Bracer - Superior Intellect|Enchant Bracer - Greater Intellect|Enchant Bracer - Intellect" },
     { SLOT_HANDS,    "Enchant Gloves - Shadow Power" },
     { SLOT_FEET,     "Enchant Boots - Greater Stamina|Enchant Boots - Stamina" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Spell Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Spell Power" },
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393" },
 };
 constexpr EnchantWish kCasterNature[] = {
     { SLOT_HEAD,      "Arcanum of Focus" },
@@ -109,8 +125,10 @@ constexpr EnchantWish kCasterNature[] = {
     { SLOT_WRISTS,   "Enchant Bracer - Superior Intellect|Enchant Bracer - Greater Intellect|Enchant Bracer - Intellect" },
     { SLOT_HANDS,    "Enchant Gloves - Natural Power|Enchant Gloves - Fire Power|Enchant Gloves - Healing Power" },
     { SLOT_FEET,     "Enchant Boots - Greater Stamina|Enchant Boots - Stamina" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Spell Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Spell Power" },
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393" },
 };
 constexpr EnchantWish kCasterPlain[] = {
     { SLOT_HEAD,      "Arcanum of Focus" },
@@ -119,8 +137,10 @@ constexpr EnchantWish kCasterPlain[] = {
     { SLOT_CHEST,    "Enchant Chest - Greater Stats|Enchant Chest - Major Stats|Enchant Chest - Stats" },
     { SLOT_WRISTS,   "Enchant Bracer - Superior Intellect|Enchant Bracer - Greater Intellect|Enchant Bracer - Intellect" },
     { SLOT_FEET,     "Enchant Boots - Greater Stamina|Enchant Boots - Stamina" },
-    { SLOT_BACK,     "Enchant Cloak - Lesser Agility" },
+    { SLOT_BACK,     "Enchant Cloak - Subtlety|Enchant Cloak - Greater Resistance|Enchant Cloak - Resistance" },
     { SLOT_MAINHAND, "Enchant Weapon - Spell Power|Enchant Weapon - Mighty Intellect" },
+    { SLOT_NECK,     "Enchant Necklace - Spell Power" },
+    { SLOT_OFFHAND,  "Enchant Off Hand - Wisdom|@274393" },
 };
 
 // The cheap trade enchants a levelling or freshly 60 player could afford.

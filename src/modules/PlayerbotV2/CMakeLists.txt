@@ -225,6 +225,12 @@ playerbot_v2_configure_sublib(playerbot-v2-core)
 if(PLAYERBOT_V2_HIRE)
   target_compile_definitions(playerbot-v2-core PRIVATE PLAYERBOT_V2_HIRE=1)
 endif()
+# `.playerbot lazy` runs the LazyKey module's rotation (src/modules/LazyKey); that module is built by default with this one.
+if(NOT TARGET lazy-key)
+  message(FATAL_ERROR "Playerbot V2 needs the LazyKey module for .playerbot lazy: configure with -DBUILD_LAZY_KEY=1")
+endif()
+target_link_libraries(playerbot-v2-core PRIVATE lazy-key)
+target_include_directories(playerbot-v2-core PRIVATE ${CMAKE_SOURCE_DIR}/src/modules/LazyKey)
 
 # ---------------------------------------------------------------------------
 # Umbrella INTERFACE library. The single name dependents reference; CMake

@@ -83,6 +83,24 @@ TEST_CASE("A level-cap companion follows its owner's gear within the configured 
     CHECK(OwnerBasedCap(48, kDefaultOwnerSlack, kPreRaidFloor, 50) == 50);
 }
 
+TEST_CASE("Level-cap companions and hired bots get raid-level gear by default (Karrz 12-15)", "[ClassicOwnedGearPolicy]")
+{
+    int32_t const tier2 = 83;   // Playerbot.Gear.MaxTier = 2 (default)
+    // A fresh 60 owner in starter or quest gear (Barrow raid runs: the test lead) no longer holds its bots to pre-raid blues.
+    CHECK(OwnerBasedCap(48, kDefaultOwnerSlack, kRaidReadyFloor, tier2) == kRaidReadyFloor);
+    CHECK(OwnerBasedCap(62, kDefaultOwnerSlack, kRaidReadyFloor, tier2) == kRaidReadyFloor);
+    // An owner in better gear still lifts the ceiling, up to the configured tier.
+    CHECK(OwnerBasedCap(74, kDefaultOwnerSlack, kRaidReadyFloor, tier2) == 80);
+    CHECK(OwnerBasedCap(90, kDefaultOwnerSlack, kRaidReadyFloor, tier2) == tier2);
+    // Epics: only an owned or hired bot at the cap; world bots and anyone below the cap keep MaxQuality (3, blue).
+    CHECK(QualityCeiling(false, true, 3, kDefaultOwnedCapQuality) == kQualityEpic);
+    CHECK(QualityCeiling(true, true, 3, kDefaultOwnedCapQuality) == 3);
+    CHECK(QualityCeiling(false, false, 3, kDefaultOwnedCapQuality) == 3);
+    CHECK(QualityCeiling(true, false, 3, kDefaultOwnedCapQuality) == 3);
+    // An operator who sets Owned.CapMaxQuality = 3 keeps level-cap companions in blues.
+    CHECK(QualityCeiling(false, true, 3, 3) == 3);
+}
+
 TEST_CASE("The gear refresh key changes on level-up and on entering or leaving an instance", "[ClassicOwnedGearPolicy]")
 {
     uint64_t const open_world = RefreshKey(21, 0);

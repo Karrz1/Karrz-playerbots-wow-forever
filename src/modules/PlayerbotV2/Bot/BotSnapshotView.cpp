@@ -982,7 +982,10 @@ static NearbyUnit const* UnclaimedLooseAttacker(BotSnapshot const& s, float rang
     // healer leash above still keeps the pickup where the healers see it.
     if (ctl_leash > 0.f)
         ctl_leash = std::max(ctl_leash, GroupControl::kFightJoinYd);
-    if ((leash || controller_leash) && ctl_leash > 0.f && !controller.IsEmpty())
+    // Under "tank leads" in a five-man the player follows the tank and the bots keep to the tank: a mob on a member is the group's
+    // fight wherever it is, and the healer leash (pickups) still keeps the tank where the healer sees it. dfull-1211 rol_full_tanklead:
+    // Skeletons beat the mage 45 y behind the tank and the player, "[tank_leash] ... 52 y from its owner", and the mage died.
+    if ((leash || controller_leash) && ctl_leash > 0.f && !controller.IsEmpty() && !s.tank_leads)
         for (auto const& f : s.combat.nearby_friends)
             if (f.guid == controller) { owner_unit = &f; break; }
     for (auto const& e : s.combat.nearby_enemies)
@@ -1144,8 +1147,12 @@ bool BotSnapshotView::weapon_enchant_from(WeaponUpkeep const& w, uint32 spell_id
     {
         SpellInfo const* si = sSpellMgr->GetSpellInfo(rank, DIFFICULTY_NONE);
         if (!si) continue;
+        // Classic 1.60 shaman imbues and poisons enchant through SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2 (360), oils and stones through 54. Matching
+        // 54 alone never found Windfury / Flametongue Weapon on the weapon, so an idle shaman cast it again every 30 s (Orgrimmar meter 12-12:
+        // ~65 imbue casts an hour, live players 0.03).
         for (SpellEffectInfo const& eff : si->GetEffects())
-            if (eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) && uint32(eff.MiscValue) == w.temp_enchant)
+            if ((eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) || eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2))
+                && uint32(eff.MiscValue) == w.temp_enchant)
                 return true;
     }
     return false;

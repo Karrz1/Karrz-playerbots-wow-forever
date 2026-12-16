@@ -13,6 +13,7 @@
 #include "TaxiPathGraph.h"
 #include "Bot/States/Rules/AhUpgradeCount.h"
 #include "Bot/AhLive.h"
+#include "Item.h"
 #include "Bot/TownLife.h"
 #include "GateDuels.h"
 #include "Gathering.h"
@@ -22,6 +23,9 @@
 #include "Spell.h"
 #include "StrangerBoard.h"
 #include "SpellAuras.h"
+#include "SpiralDeaths.h"
+#include "Bot/WorldMountPace.h"
+#include "Item.h"
 #include "../Bot/SpellFamily.h"
 #include "PlayerWorkAreas.h"
 #include "BotParties.h"
@@ -342,8 +346,11 @@ void WorldBotSpawner::LoadConfig()
     c.day_rhythm       = sConfigMgr->GetBoolDefault("Playerbot.World.DayRhythm", true, true);
     c.idle_swap        = sConfigMgr->GetBoolDefault("Playerbot.World.IdleSwap", true, true);
     c.hide_arrivals    = sConfigMgr->GetBoolDefault("Playerbot.World.HideArrivals", true, true);
+    c.fresh_arrival    = sConfigMgr->GetBoolDefault("Playerbot.World.FreshArrivals", true, true);
+    c.spiral_logout    = uint32(std::clamp<int32>(sConfigMgr->GetIntDefault("Playerbot.World.SpiralLogout", 3, true), 0, 20));
     c.quest_tidy       = sConfigMgr->GetBoolDefault("Playerbot.World.QuestTidy", true, true);
     c.fly_in_pct       = uint32(std::clamp<int32>(sConfigMgr->GetIntDefault("Playerbot.World.FlyInPct", 0, true), 0, 100));
+    c.passers_per_hour = uint32(std::clamp<int32>(sConfigMgr->GetIntDefault("Playerbot.World.PassersPerHour", 30, true), 0, 600));
     c.ride_like_live   = sConfigMgr->GetBoolDefault("Playerbot.World.RideLikeLive", false, true);
     c.fly_out_pct      = uint32(std::clamp<int32>(sConfigMgr->GetIntDefault("Playerbot.World.FlyOutPct", 0, true), 0, 100));
     c.live_levels.enable = sConfigMgr->GetBoolDefault("Playerbot.World.LiveLevelMix", false, true);
@@ -878,7 +885,16 @@ void WorldBotSpawner::CollectAnchors(std::vector<Anchor>& out)
         if (!session) continue;
         Player* p = session->GetPlayer();
         if (!p || !p->IsInWorld() || p->IsBeingTeleported()) continue;
-        if (lifecycle.is_bot(p->GetGUID().GetCounter())) continue;   // a bot, not a real person
+        // The list above holds network sessions only (bots play in headless ones, below), so this is a person at a client. Only a
+        // character the bot logic drives right now (.playerbot self) is left out. A character listed in playerbot_v2_character is not
+        // enough: after a restart the core hands out the highest deleted character guids again, so a new character can inherit the
+        // row of a deleted bot, and TestPlayer's anchor stood in the open world for an hour with anchors=0 on every [world] line
+        // (deathfix2-1213 run 1, Tpanchorsix).
+        uint64 const pid = p->GetGUID().GetCounter();
+        if (Services::Registry().has(BotId(pid))) continue;   // driven by the bot logic, not by the person
+        if (lifecycle.is_bot(pid) && anchor_row_warned_.insert(pid).second)
+            TC_LOG_WARN("playerbot.v2", "[world] {} ({}) plays from a client but has a playerbot_v2_character row (a reused character guid?): "
+                        "counted as a real player", p->GetName(), pid);
         add(p);
         if (Services::Config().share_mobs_enable() && p->IsAlive() && p->GetMap() && !p->GetMap()->Instanceable())
             work.push_back(WorkAreaOf(p));
@@ -1072,6 +1088,24 @@ std::unordered_map<uint32, uint32> WorldBotSpawner::AwakeByZone(Anchor const& a)
 
 // A liquid that hurts under (x, y, z) (BotMovement::LiquidHurts): ground a resident must never stand on, whatever the navmesh says
 // about the surface below it.
+// AhLikeLive: does this bot carry what a live player takes to the auction house (the goods idle:ah_post_surplus lists and the town sell
+// trip looks for): level 25+, at least three unbound pieces among trade-good stacks and green/blue/purple items in its bags?
+static bool CarriesAhGoods(Player const* bot)
+{
+    if (!bot || bot->GetLevel() < 25) return false;
+    uint32 n = 0;
+    bot->ForEachItem(ItemSearchLocation::Inventory, [&n](Item* it)
+    {
+        ItemTemplate const* proto = it->GetTemplate();
+        if (!proto || it->IsEquipped() || it->IsSoulBound() || proto->GetBonding() == BIND_ON_ACQUIRE || proto->GetClass() == ITEM_CLASS_QUEST)
+            return ItemSearchCallbackResult::Continue;
+        if ((proto->GetClass() == ITEM_CLASS_TRADE_GOODS && it->GetCount() > 1) || (proto->GetQuality() >= 2 && proto->GetQuality() <= 4))
+            ++n;
+        return n >= 3 ? ItemSearchCallbackResult::Stop : ItemSearchCallbackResult::Continue;
+    });
+    return n >= 3;
+}
+
 static bool InMagma(Map* map, PhaseShift const& phase, float x, float y, float z)
 {
     LiquidData ld;
@@ -1277,6 +1311,141 @@ bool WorldBotSpawner::SeenAtSavedSpot(uint32 map_id, float x, float y, float z) 
 {
     Map const* map = sMapMgr->FindMap(map_id, 0);   // continents only: a map nobody stands on is not loaded, and nobody sees it
     return map && SeenByPlayer(map, x, y, z, nullptr, kWakeSightMargin);
+}
+
+// A world bot set down for a player (placed round a player, or a world-wide filler settled in its levelling town) comes as a player logging in
+// from town would: gear repaired and no Resurrection Sickness. The grindcheck-1212 log had ~10% of world bots' ticks on idle:critical_repair
+// and 2% on idle:res_sick_wait: broken gear from deaths of earlier sessions sent fresh bots walking to a repair vendor instead of fighting.
+// A bot that breaks its gear while playing still repairs as before (Playerbot.World.FreshArrivals).
+// Placement only queues the bot: a teleport (above all to another map) takes it out of the world until it lands, and repairing then
+// crashed (b3, 12-13 00:13: Item::GetItemLevel with no owner in CalculateDurabilityRepairCost). DriveFresh does the work once the bot
+// is in the world again and not being teleported.
+void WorldBotSpawner::FreshenArrival(Player* bot)
+{
+    if (!cfg_.fresh_arrival)
+        return;
+    fresh_due_[bot->GetGUID().GetCounter()] = getMSTime();
+}
+
+void WorldBotSpawner::DriveFresh(uint32 /*now_ms*/)
+{
+    constexpr uint32 kFreshWaitMs = 60000u;   // a teleport that has not landed in a minute is not waited for
+    for (auto it = fresh_due_.begin(); it != fresh_due_.end();)
+    {
+        Player* bot = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(it->first));
+        // getMSTime, the clock FreshenArrival stamped with: the tick's now_ms counts from the module's start, is behind it, and the
+        // difference wrapped to ~4e9, so every queued bot was dropped unfreshened ([world_fresh] repaired=0 cured=0 on every run).
+        if (!bot || getMSTimeDiff(it->second, getMSTime()) >= kFreshWaitMs)
+        {
+            it = fresh_due_.erase(it);
+            continue;
+        }
+        if (!bot->IsInWorld() || bot->IsBeingTeleported() || !bot->GetSession() || bot->GetSession()->PlayerLoading())
+        {
+            ++it;
+            continue;
+        }
+        if (cfg_.fresh_arrival && bot->IsAlive())
+            FreshenNow(bot);
+        it = fresh_due_.erase(it);
+    }
+}
+
+// A world bot that keeps dying on one spot logs off, as a player does after the third corpse run into the same camp; the spawner fills
+// its place by the usual rules (a fresh placement, gear repaired by FreshArrivals). deathmap-1213 (b3): 16,890 bot deaths in an hour for
+// ~560 world bots, 7,208 of them right after a spirit resurrection at a graveyard among the mobs that had just killed the bot (the
+// Mount Hyjal camps). Only when no real player sees the bot (a ghost or corpse vanishing in front of a player is a pop-out); once a
+// minute at most per bot. Playerbot.World.SpiralLogout = deaths on one spot (Fleet/SpiralDeaths.h, counted at each death: within
+// 60 y, each death within 10 minutes of the last; or BotAI's own count); 0 = off.
+void WorldBotSpawner::DriveSpiralLogout(uint32 now_ms)
+{
+    if (!cfg_.spiral_logout || (last_spiral_scan_ms_ && getMSTimeDiff(last_spiral_scan_ms_, now_ms) < 10000u))
+        return;
+    last_spiral_scan_ms_ = now_ms;
+    std::vector<ObjectGuid> out;
+    // Why a bot over the limit stays (deathfix2 r2, 12-13: Janon 616, Escape 379, Eleonore 269, Dainek 219 deaths in an hour and none of
+    // them logged off): counted per reason, with the bot that died most, in the [world_deaths] line.
+    Services::Registry().for_each([&](BotId id, BotRegistryEntry const& entry)
+    {
+        if (!entry.ai)
+            return;
+        uint32 const deaths = std::max(entry.ai->consecutive_same_spot_deaths(), ::Playerbot::V2::SpiralDeaths::Count(id, GameTime::GetGameTimeMS()));
+        if (deaths < cfg_.spiral_logout)
+            return;
+        ObjectGuid const g = ObjectGuid::Create<HighGuid::Player>(id);
+        Player* bot = ObjectAccessor::FindConnectedPlayer(g);
+        char const* held = nullptr;
+        if (!bot || !bot->IsInWorld())                                   held = "not_in_world";
+        else if (bot->IsBeingTeleported())                               held = "teleporting";
+        else if (!owner_.IsAmbientBot(id, bot))                          held = "not_ambient";
+        else if (Group const* grp = bot->GetGroup())
+        {
+            // A group of world bots only (quest party, bot-led finder group) does not keep a looping member online: it leaves the
+            // group first (deathfix3, 12-14: "held grouped=311", Alatere and others looping in bot-only groups). A group with a real
+            // player in it keeps its member: that is the player's group.
+            for (Group::MemberSlot const& slot : grp->GetMemberSlots())
+                if (slot.guid != g && !::Playerbot::Services::Lifecycle().is_bot(slot.guid.GetCounter()))
+                {
+                    held = "grouped_with_player";   // online or offline, a player's slot makes it his group
+                    break;
+                }
+        }
+        if (!held && bot)
+        {
+            if (bot->InBattleground() || bot->InBattlegroundQueue())     held = "battleground";
+            else if (bot->GetMap()->Instanceable())                      held = "instance";
+            else if (SeenByPlayer(bot->GetMap(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ()))
+                held = "seen";
+        }
+        if (!held)
+        {
+            out.push_back(g);
+            return;
+        }
+        ++spiral_held_[held];
+        if (deaths > spiral_held_top_deaths_)
+        {
+            spiral_held_top_deaths_ = deaths;
+            spiral_held_top_ = Trinity::StringFormat("{} ({}) {} deaths, {}{}", bot ? bot->GetName() : std::string("?"), uint64(id), deaths, held,
+                bot ? Trinity::StringFormat(" at map {} {:.0f},{:.0f}{}", bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(),
+                                            bot->isDead() ? " dead" : "") : std::string());
+        }
+    });
+    for (ObjectGuid const& g : out)
+    {
+        if (Player* bot = ObjectAccessor::FindConnectedPlayer(g))
+            if (Group* grp = bot->GetGroup())
+            {
+                grp->RemoveMember(g, GROUP_REMOVEMETHOD_LEAVE);   // may disband a group of two: grp is not used after this
+                ++n_spiral_left_group_;
+            }
+        if (!Services::SessionMgr().LogoutBot(g))
+            continue;
+        ++n_despawned_;
+        ++n_spiral_logout_;
+        placed_.erase(g.GetCounter());
+        fresh_due_.erase(g.GetCounter());
+        spiral_cool_[g.GetCounter()] = getMSTime();
+        ::Playerbot::V2::SpiralDeaths::Forget(g.GetCounter());
+    }
+}
+
+void WorldBotSpawner::FreshenNow(Player* bot)
+{
+    bool broken = false;
+    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END && !broken; ++slot)
+        if (Item* it = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            broken = *it->m_itemData->MaxDurability && *it->m_itemData->Durability < *it->m_itemData->MaxDurability;
+    if (broken)
+    {
+        bot->DurabilityRepairAll(/*takeCost*/ false, 0.0f, /*guildBank*/ false);
+        ++n_fresh_repaired_;
+    }
+    if (bot->HasAura(kResurrectionSickness))
+    {
+        bot->RemoveAurasDueToSpell(kResurrectionSickness);
+        ++n_fresh_cured_;
+    }
 }
 
 bool WorldBotSpawner::PlaceNear(Player* bot, Player* anchor)
@@ -1609,6 +1778,8 @@ bool WorldBotSpawner::PlaceNear(Player* bot, Player* anchor)
         bool const moved = bot->GetMapId() == anchor->GetMapId()
             ? ::Playerbot::BotMovement::SafeNearTeleport(bot, px, py, pz, o)
             : ::Playerbot::BotMovement::SafeTeleport(bot, anchor->GetMapId(), px, py, pz, o, /*options*/ 0);
+        if (moved)
+            FreshenArrival(bot);
         last_place_x_ = px; last_place_y_ = py; last_place_z_ = pz;
         last_place_dist_ = Dist2D(px, py, anchor->GetPositionX(), anchor->GetPositionY());
         return moved;
@@ -1633,6 +1804,8 @@ bool WorldBotSpawner::PlaceNear(Player* bot, Player* anchor)
                          bot->GetName(), uint32(bot->GetLevel()), anchor->GetMapId(), t.grey, t.other_map);
         }
     }
+    if (moved)
+        FreshenArrival(bot);
     if (moved && riding)
         ++n_moving_placed_;
     if (moved && arrive_on_foot)
@@ -1710,7 +1883,12 @@ void WorldBotSpawner::DrivePending(uint32 now_ms, std::vector<Anchor> const&)
             }
             if (drop || (bot && owner_.SetupDone(guid_low) && (!pd.wake || pd.unstacked)))
             {
-                if (!drop) ++n_global_settled_;
+                if (!drop)
+                {
+                    ++n_global_settled_;
+                    if (bot->IsInWorld() && bot->IsAlive())
+                        FreshenArrival(bot);
+                }
                 it = pending_.erase(it);
             }
             else
@@ -1751,6 +1929,12 @@ void WorldBotSpawner::DrivePending(uint32 now_ms, std::vector<Anchor> const&)
                             getMSTimeDiff(pd.queued_ms, now_ms), bot->GetZoneId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetMapId());
                 placed_[guid_low] = Placed{ now_ms };
                 ++n_placed_;
+                if (auto sit = ah_sellers_.find(guid_low); sit != ah_sellers_.end())
+                {
+                    if (::Playerbot::V2::World::IsVanillaCapitalZone(anchor->GetZoneId()))
+                        ++n_ah_seller_in_;
+                    ah_sellers_.erase(sit);
+                }
                 // A town (capital: no zone level range): most bots stay there and do town things, so it looks busy.
                 if (::Playerbot::V2::World::IsVanillaCapitalZone(anchor->GetZoneId()) && urand(0, 99) < cfg_.town_pct)
                     if (BotAI* ai = Services::Registry().ai(guid_low))
@@ -1876,6 +2060,7 @@ void WorldBotSpawner::DriveDespawn(uint32 now_ms, std::vector<Anchor> const& anc
         if (Map* m = p->GetMap(); m && (m->IsDungeon() || m->IsBattlegroundOrArena())) return;
         if (p->InBattlegroundQueue() || p->InBattleground()) return;
         if (owner_.IsKickProtected(id, now_ms)) return;
+        if (passers_.contains(uint64(id))) return;   // riding past a player (DrivePassers): it goes when it is out of his sight again
         if (fly_in_.contains(uint64(id))) return;   // on its way in by flight (Fleet/WorldFlights.h): far from the player until it lands
         if (auto pit = placed_.find(uint64(id)); !emptied && pit != placed_.end()   // an emptied zone does not wait for the placing grace
             && getMSTimeDiff(pit->second.placed_ms, now_ms) < cfg_.placed_grace_ms)
@@ -1972,6 +2157,15 @@ bool WorldBotSpawner::RetireBot(Player* bot, uint32 now_ms, std::vector<Anchor> 
     ObjectGuid const g = bot->GetGUID();
     if (leaving_.contains(g.GetCounter()))
         return false;   // already on its way out
+    // AhLikeLive: an open-world bot leaving with goods to sell is the next one a capital takes in (FinishSpawn), as live players ride to
+    // town to sell what they found. Kept for an hour; the list holds at most 2000.
+    if (::Playerbot::V2::AhLive::Cfg().enabled && !::Playerbot::V2::World::IsVanillaCapitalZone(bot->GetZoneId()) && CarriesAhGoods(bot))
+    {
+        if (ah_sellers_.size() >= 2000u)
+            std::erase_if(ah_sellers_, [now_ms](auto const& e) { return getMSTimeDiff(e.second, now_ms) > 3600000u; });
+        if (ah_sellers_.size() < 2000u && ah_sellers_.emplace(g.GetCounter(), now_ms).second)
+            ++n_ah_seller_out_;
+    }
     auto seen_by = [&](Anchor const*& nearest_out)
     {
         bool seen = false;
@@ -4158,6 +4352,13 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
             Field* f = res->Fetch();
             uint64 const guid = f[0].GetUInt64();
             if (pending_.contains(guid)) { ++skipped_pending; continue; }
+            // Logged off by SpiralLogout less than an hour ago: it would log in where it was saved, at the camp that kept killing it,
+            // and loop again (grindmove2, 12-14: Beroham 49 deaths on one graveyard spot across re-logins).
+            if (auto const sc = spiral_cool_.find(guid); sc != spiral_cool_.end())
+            {
+                if (getMSTimeDiff(sc->second, getMSTime()) < kSpiralCoolMs) { ++skipped_pending; continue; }
+                spiral_cool_.erase(sc);
+            }
             // A player's companion (owner-bound, e.g. dismissed with `.bot dismiss`) is never an ambient pool bot: logging it
             // back in would bring it back following its owner.
             if (Services::Owners().GetOwner(guid).account_id != 0) { ++skipped_owned; continue; }
@@ -4197,6 +4398,14 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
 
     // Same clock as OnWorldTick (module uptime), NOT getMSTime(): mixing them made every pending bot look 120 s old.
     uint32 const now = now_ms_;
+    // AhLikeLive: a capital takes in first the bots that left the open world with goods to sell (RetireBot); the passes below keep
+    // their own order among the rest.
+    if (::Playerbot::V2::AhLive::Cfg().enabled && !ah_sellers_.empty() && ::Playerbot::V2::World::IsVanillaCapitalZone(a.zone))
+        std::stable_partition(rows.begin(), rows.end(), [&](Row const& r)
+        {
+            auto it = ah_sellers_.find(r.guid);
+            return it != ah_sellers_.end() && getMSTimeDiff(it->second, now) <= 3600000u;
+        });
     // LiveLevelMix: the window this anchor's slots were rolled against (a capital's window is everything below max level).
     bool const mix = !global && LiveMixFor(a);
     int mix_hi = 0;
@@ -4537,6 +4746,9 @@ void WorldBotSpawner::OnWorldTick(uint32 now_ms)
     DriveStuckLedger(now_ms);
     DriveLeaving(now_ms, anchors);
     DriveFlyIns(now_ms);
+    DrivePassers(now_ms, anchors);
+    DriveFresh(now_ms);
+    DriveSpiralLogout(now_ms);
     DriveCrowd(now_ms, anchors);
     DriveGateDuels(now_ms, anchors);
     DriveGatherings(now_ms, anchors);
@@ -4710,6 +4922,140 @@ bool WorldBotSpawner::RollRide(Player const* bot) const
     return urand(0, 99) < pct;
 }
 
+// Passers-by (Playerbot.World.PassersPerHour). On live most people you see in the open world are going somewhere: an open-world
+// sighting lasts 13 s at the median (34 s at the 75th percentile; LIVE-OPENWORLD-1211). Our residents stand and grind round the player
+// for minutes. So now and then a resident just out of a player's sight is sent across to the far side, past him at 15-40 y, mounted
+// where it can (walk order ride, MountLongWalks), and logs out once it is out of his sight again; the spawner fills its place.
+void WorldBotSpawner::DrivePassers(uint32 now_ms, std::vector<Anchor> const& anchors)
+{
+    for (auto it = passers_.begin(); it != passers_.end();)
+    {
+        ObjectGuid const g = ObjectGuid::Create<HighGuid::Player>(it->first);
+        Player* bot = ObjectAccessor::FindConnectedPlayer(g);
+        BotAI* ai = Services::Registry().ai(it->first);
+        if (!bot || !bot->IsInWorld() || !ai)
+        {
+            it = passers_.erase(it);
+            continue;
+        }
+        if (bot->IsInCombat() || bot->GetGroup() || !bot->IsAlive() || bot->InBattleground() || bot->InBattlegroundQueue())
+        {
+            ai->walk_order().Clear();   // stays as a resident; the despawn pass decides about it as about any other
+            it = passers_.erase(it);
+            continue;
+        }
+        bool const seen = SeenByPlayer(bot->GetMap(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
+        it->second.seen = it->second.seen || seen;
+        bool const arrived = Dist2D(bot->GetPositionX(), bot->GetPositionY(), it->second.tx, it->second.ty) <= 12.0f;
+        if ((it->second.seen && !seen) || (arrived && !seen))
+        {
+            ai->walk_order().Clear();
+            if (Services::SessionMgr().LogoutBot(g))
+            {
+                ++n_despawned_;
+                placed_.erase(it->first);
+            }
+            ++(it->second.seen ? n_pass_done_ : n_pass_unseen_);
+            it = passers_.erase(it);
+            continue;
+        }
+        if (getMSTimeDiff(it->second.start_ms, now_ms) >= 240000u)   // the far side is up to ~600 y away now
+        {
+            ai->walk_order().Clear();
+            ++n_pass_timeout_;
+            it = passers_.erase(it);
+            continue;
+        }
+        ++it;
+    }
+
+    if (!cfg_.passers_per_hour || anchors.empty())
+        return;
+    uint32 const mean_ms = 3600000u / cfg_.passers_per_hour;
+    for (Anchor const& a : anchors)
+    {
+        uint32& next = next_pass_ms_[a.guid.GetCounter()];
+        if (next == 0)
+            next = now_ms + urand(mean_ms / 2, mean_ms * 3 / 2);
+        if (int32(now_ms - next) < 0)
+            continue;
+        next = now_ms + urand(mean_ms / 2, mean_ms * 3 / 2);
+        if (::Playerbot::V2::World::IsVanillaCapitalZone(a.zone))
+            continue;   // a capital has its own crowd
+        // No passer found this time (none in the ring, or no way to the far side): look again in 30 s instead of a whole interval.
+        // passers-1212 on b3 sent 7 in an hour against ~60 asked for 2 players: the ring just outside sight was empty most of the time.
+        auto retry_soon = [&] { next = now_ms + 30000u; };
+        Player* ap = ObjectAccessor::FindConnectedPlayer(a.guid);
+        if (!ap || !ap->IsInWorld() || !ap->GetMap() || ap->GetMap()->Instanceable())
+            continue;
+        float const sight = SightYards(ap->GetMap());
+        Player* pick = nullptr;
+        float pick_d = 0.0f;
+        Player* near_pick = nullptr;   // fallback: a resident in sight that finishes up and rides on past the player
+        float near_d = 0.0f;
+        Services::Registry().for_each([&](BotId id, BotRegistryEntry const&)
+        {
+            if (pick && urand(0, 2)) return;   // not always the first one found
+            Player* p = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
+            if (!p || !p->IsInWorld() || p->GetMapId() != a.map || !owner_.IsAmbientBot(id, p)) return;
+            if (p->GetGroup() || p->IsInCombat() || !p->IsAlive() || p->IsInFlight() || p->IsInWater() || p->GetTransport()) return;
+            uint64 const k = uint64(id);
+            if (passers_.contains(k) || leaving_.contains(k) || pending_.contains(k) || seeding_.contains(k) || fly_in_.contains(k)) return;
+            if (!owner_.SetupDone(k)) return;
+            float const d = Dist2D(p->GetPositionX(), p->GetPositionY(), a.x, a.y);
+            if (d >= 40.0f && d < sight && (!near_pick || !urand(0, 2)))
+            {
+                near_pick = p;
+                near_d = d;
+            }
+            if (d < sight + 10.0f || d > sight + 300.0f) return;   // just out of sight up to a few hundred yards: a rider covers it in a minute
+            if (SeenByPlayer(p->GetMap(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ())) return;
+            pick = p;
+            pick_d = d;
+        });
+        // passers2 on b20: 12 sent in a player-hour of 30 asked; the spawner keeps a player's ~10 residents mostly inside his sight, so
+        // the ring outside it is often empty. Then a resident in sight (40 y or more away, out of a fight) finishes up and rides on: past
+        // the player to the far side, out of his sight, and logs out there, as the live player who was there a minute rides on.
+        bool from_sight = false;
+        if (!pick && near_pick)
+        {
+            pick = near_pick;
+            pick_d = std::max(near_d, sight + 40.0f);   // the far side lies out of sight whatever the start
+            from_sight = true;
+        }
+        if (!pick)
+        {
+            retry_soon();
+            continue;
+        }
+        BotAI* ai = Services::Registry().ai(pick->GetGUID().GetCounter());
+        if (!ai)
+        {
+            retry_soon();
+            continue;
+        }
+        // The far side: through the player's spot, offset 15-40 y to one side so it passes him and not through him.
+        float ux = a.x - pick->GetPositionX(), uy = a.y - pick->GetPositionY();
+        float const len = std::max(1.0f, std::sqrt(ux * ux + uy * uy));
+        ux /= len; uy /= len;
+        float const side = (urand(0, 1) ? 1.0f : -1.0f) * frand(15.0f, 40.0f);
+        float const wx = a.x + ux * pick_d - uy * side, wy = a.y + uy * pick_d + ux * side;
+        float const wz = pick->GetMap()->GetHeight(pick->GetPhaseShift(), wx, wy, a.z + 30.0f, true, 80.0f);
+        Position nav;
+        if (wz <= INVALID_HEIGHT || !::Playerbot::BotMovement::NearestNavPoint(pick, wx, wy, wz, 15.0f, 8.0f, nav)
+            || InMagma(pick->GetMap(), pick->GetPhaseShift(), nav.GetPositionX(), nav.GetPositionY(), nav.GetPositionZ() + 0.05f)
+            || SeenByPlayer(pick->GetMap(), nav.GetPositionX(), nav.GetPositionY(), nav.GetPositionZ()))
+        {
+            retry_soon();
+            continue;
+        }
+        ai->walk_order().Set(::Playerbot::V2::WalkOrder::Leave, nav.GetPositionX(), nav.GetPositionY(), nav.GetPositionZ(), true);
+        passers_[pick->GetGUID().GetCounter()] = Passer{ now_ms, nav.GetPositionX(), nav.GetPositionY(), from_sight };
+        ++n_pass_sent_;
+        n_pass_from_sight_ += from_sight ? 1 : 0;
+    }
+}
+
 // How many bots a player has in sight, the same count the live sniffs give (players the client holds at once, median of each minute:
 // Orgrimmar 285, Darnassus 68, an open-world zone 4-11). Sampled once a minute per real player, logged every 10 minutes.
 void WorldBotSpawner::SightReport(uint32 now_ms, std::vector<Anchor> const& anchors)
@@ -4762,12 +5108,24 @@ void WorldBotSpawner::QuestReport(uint32 now_ms)
     uint32 in_capital = 0, at_ah = 0;                // world bots in a capital, and those within 12 y of an auctioneer
     std::unordered_map<uint32, uint32> cap_bots, cap_at_ah;   // the same per capital zone
     std::unordered_map<uint64, QuestProg> seen;
-    Services::Registry().for_each([&](BotId id, BotRegistryEntry const&)
+    // [world_grind]: what the world bots in the open world (not a capital, not an instance) are doing at this reading, and how many
+    // of those seen at the last reading too gained XP. The bots logged in and out between readings are not in xp_in_level.
+    uint32 g_open = 0, g_fight = 0, g_dead = 0, g_compared = 0, g_gaining = 0;
+    std::unordered_map<std::string_view, uint32> g_rules;
+    Services::Registry().for_each([&](BotId id, BotRegistryEntry const& entry)
     {
         Player* o = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
         if (!o || !o->IsInWorld() || !owner_.IsAmbientBot(id, o))
             return;
         ++bots;
+        if (!o->GetMap()->Instanceable() && !::Playerbot::V2::World::IsVanillaCapitalZone(o->GetZoneId()))
+        {
+            ++g_open;
+            g_fight += o->IsInCombat() ? 1u : 0u;
+            g_dead += o->IsAlive() ? 0u : 1u;
+            char const* r = entry.ai ? entry.ai->last_rule_fired() : nullptr;
+            ++g_rules[r ? std::string_view(r) : std::string_view("-")];
+        }
         if (o->GetLevel() < 40 && ((o->GetClass() == CLASS_SHAMAN && o->GetLevel() >= 20) || (o->GetClass() == CLASS_DRUID && o->GetLevel() >= 30)))
         {
             uint32 const k = o->GetClass() == CLASS_SHAMAN ? 0u : 1u;
@@ -4809,6 +5167,8 @@ void WorldBotSpawner::QuestReport(uint32 now_ms)
             if (cur.rewarded > p.rewarded) handed += cur.rewarded - p.rewarded;
             if (cur.level > p.level) levels += cur.level - p.level;
             if (cur.level == p.level && cur.xp > p.xp) xp += cur.xp - p.xp;
+            ++g_compared;
+            g_gaining += (cur.level > p.level || cur.xp > p.xp) ? 1u : 0u;
         }
         seen.emplace(uint64(id), cur);
     });
@@ -4823,6 +5183,13 @@ void WorldBotSpawner::QuestReport(uint32 now_ms)
                 first ? "first reading" : "now", ride_on[0][0], ride_n[0][0], ride_on[0][1], ride_n[0][1], ride_on[0][2], ride_n[0][2],
                 ride_on[1][0], ride_n[1][0], ride_on[1][1], ride_n[1][1], ride_on[1][2], ride_n[1][2], n_ride_arrive_, n_ride_leave_, cfg_.ride_like_live ? 1 : 0,
                 form_on[0], form_n[0], form_on[1], form_n[1]);
+    {
+        namespace MP = ::Playerbot::V2::WorldMountPace;
+        TC_LOG_INFO("playerbot.v2", "[world_mounts] free world bot mount summons since start: long walk={} travel={} rpg trip={} rejoin={} "
+                    "| ride walks arrive={} leave={} (live capitals: about 7 summons per player-hour)",
+                    MP::g_mounts[MP::LongWalk].load(), MP::g_mounts[MP::Travel].load(), MP::g_mounts[MP::RpgTrip].load(),
+                    MP::g_mounts[MP::Rejoin].load(), n_ride_arrive_, n_ride_leave_);
+    }
     uint64 gmed[4] = {};
     for (int i = 0; i < 4; ++i)
         if (!gold_by[i].empty())
@@ -4843,11 +5210,36 @@ void WorldBotSpawner::QuestReport(uint32 now_ms)
                     per_city.empty() ? "-" : per_city);
         TC_LOG_INFO("playerbot.v2", "[world_ah] now: world bots in capitals={} at an auctioneer (12 y)={} ({}%, live about 28% of the players around) "
                     "| since start: sell trips to the auction house={} posts={} (priced off the live market={}) asking {}g, buys={} for {}g, skipped as dearer than the market={} "
-                    "| ah_like_live={} bot_auctions={}",
+                    "| open-world bots left with goods={} came to a capital={} (waiting {}) | ah_like_live={} bot_auctions={}",
                     in_capital, at_ah, in_capital ? at_ah * 100u / in_capital : 0u, ah.sell_trips, ah.posts, ah.posts_market, ah.post_copper / 10000u,
-                    ah.buys, ah.buy_copper / 10000u, ah.too_dear, ::Playerbot::V2::AhLive::Cfg().enabled ? 1 : 0,
+                    ah.buys, ah.buy_copper / 10000u, ah.too_dear, n_ah_seller_out_, n_ah_seller_in_, ah_sellers_.size(), ::Playerbot::V2::AhLive::Cfg().enabled ? 1 : 0,
                     Services::Config().economy_bot_auctions_enabled() ? 1 : 0);
+        std::vector<std::pair<std::string_view, uint32>> top(g_rules.begin(), g_rules.end());
+        std::sort(top.begin(), top.end(), [](auto const& l, auto const& r) { return l.second > r.second; });
+        std::string rules;
+        for (size_t i = 0; i < top.size() && i < 10; ++i)
+            rules += fmt::format("{}{}={}", i ? " " : "", top[i].first, top[i].second);
+        TC_LOG_INFO("playerbot.v2", "[world_grind] open world bots={} in_combat={} dead={} | seen last reading too={} gained xp={} | last rule now: {} | since start: moved on={} held for a mount summon={}",
+                    g_open, g_fight, g_dead, g_compared, g_gaining, rules,
+                    ::Playerbot::V2::World::g_grind_move_ons.load(std::memory_order_relaxed),
+                    ::Playerbot::V2::World::g_grind_mount_holds.load(std::memory_order_relaxed));
     }
+    if (cfg_.fresh_arrival)
+        TC_LOG_INFO("playerbot.v2", "[world_fresh] since start: world bots set down repaired={} cured of Resurrection Sickness={}", n_fresh_repaired_, n_fresh_cured_);
+    if (cfg_.spiral_logout)
+    {
+        std::string held;
+        for (auto const& [why, n] : spiral_held_)
+            held += Trinity::StringFormat(" {}={}", why, n);
+        TC_LOG_INFO("playerbot.v2", "[world_deaths] since start: logged off after {} deaths on one spot={} (left a bot-only group first={}) | held over the limit (scans):{} | most: {}",
+                    cfg_.spiral_logout, n_spiral_logout_, n_spiral_left_group_, held.empty() ? std::string(" none") : held,
+                    spiral_held_top_.empty() ? std::string("-") : spiral_held_top_);
+        spiral_held_top_.clear();
+        spiral_held_top_deaths_ = 0;
+    }
+    if (cfg_.passers_per_hour)
+        TC_LOG_INFO("playerbot.v2", "[world_passers] since start: sent={} (of them residents in sight riding on={}) passed and gone={} gone unseen={} timed out={} | per player hour={} (live: open-world sighting 13 s median)",
+                    n_pass_sent_, n_pass_from_sight_, n_pass_done_, n_pass_unseen_, n_pass_timeout_, cfg_.passers_per_hour);
     if (cfg_.fly_in_pct || cfg_.fly_out_pct)
         TC_LOG_INFO("playerbot.v2", "[world_flights] since start: fly in set down={} took off={} failed={} | fly out walked to the flight master={} took off={} failed={} | in={}% out={}%",
                     n_fly_in_started_, n_fly_in_ok_, n_fly_in_failed_, n_fly_out_walk_, n_fly_out_ok_, n_fly_out_failed_, cfg_.fly_in_pct, cfg_.fly_out_pct);

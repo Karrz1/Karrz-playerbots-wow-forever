@@ -28,6 +28,7 @@
 #include "ItemTemplate.h"   // ItemSubclassArmor
 
 struct ItemTemplate;
+class Item;
 class Player;
 
 namespace Playerbot::Gear {
@@ -109,6 +110,22 @@ char const* RaidRoleName(RaidRole role);
 // means useless to this role, a very negative value means never wear (PvP stats). Includes the equip / use / proc
 // item spells' auras (+healing, +damage, +attack power, hit, crit, mp5...) that are not item stats.
 int32 ScoreItemRaid(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level, uint8 slot);
+
+// The share (0-1) of an item's stat points that sit on stats the (class, spec) role weighs at all: 1 for a piece with no stats.
+// An intellect / spirit helm on a warrior tank is 0, a stamina / intellect one 0.5. A random-suffix green counts the suffix
+// RoleSuffixFor would give it.
+float RoleStatShare(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level);
+
+// Random-suffix greens ("of the Bear", "of the Owl"): the item has no stats of its own, a player's copy rolls one suffix bonus
+// list from its pool (item_random_bonus_list_template). Loaded once with the gear tables.
+void LoadRandomSuffixOptions();
+
+// The suffix bonus list a bot's copy of the item gets: one of the pool's best for the (class, spec) role, the seed choosing among
+// near-equal ones. 0 when the item has no suffix pool. `share` gets that suffix's role stat share.
+uint32 RoleSuffixFor(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint64 seed, float* share = nullptr);
+
+// A random-suffix piece made without its suffix (bot gear before 13 Dec 2026): it has no stats, so the gear code makes a new copy.
+bool LacksRolledSuffix(Item const* item);
 
 // The share of its worth an armor piece keeps for this wearer: 1 for its own armor type, a fifth less a tier under the best type it
 // can put on at `level` (two fifths for a tank), 1 for anything that is not a head-to-feet armor piece (Bot/Gear/ArmorTypeFit.h).

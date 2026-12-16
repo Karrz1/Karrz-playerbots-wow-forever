@@ -676,6 +676,32 @@ void DispatchDead(BotAI& ai,
             (cmap_chk != 0 && cmap_chk == snapshot.map_id() && cinst_chk != binst_chk);
         if (!cross_map_chk)
         {
+            // A ghost at a graveyard that mobs stand on (the Mount Hyjal graveyard by 4954,-1872 among Forgotten Soldiers and
+            // Eternal Sentries: grindmove2, 12-14, bots stood up there and died again 8-16 s later, 65% of 943 deaths in the hour)
+            // walks out of their reach first, as a player's ghost does, and stands up there: 35 y from the nearest one.
+            if (snapshot.is_ghost())
+            {
+                float gx, gy, gz;
+                snapshot.position(gx, gy, gz);
+                NearbyUnit const* threat = nullptr;
+                float threat_dsq = 30.0f * 30.0f;
+                for (auto const& u : snapshot.raw().combat.nearby_enemies)
+                {
+                    if (!u.guid.IsCreature() || u.hp <= 0 || u.no_xp_kill || u.is_pacified || u.untargetable) continue;
+                    float const tdsq = (u.x - gx) * (u.x - gx) + (u.y - gy) * (u.y - gy);
+                    if (tdsq < threat_dsq) { threat_dsq = tdsq; threat = &u; }
+                }
+                if (threat)
+                {
+                    float ax = gx - threat->x, ay = gy - threat->y;
+                    float const alen = std::sqrt(ax * ax + ay * ay);
+                    if (alen > 0.1f) { ax /= alen; ay /= alen; } else { ax = 1.f; ay = 0.f; }
+                    float const step = 35.0f - std::sqrt(threat_dsq) + 2.0f;
+                    emit.move_to(gx + ax * step, gy + ay * step, gz, /*run*/ true);
+                    ai.set_last_rule_fired("dead:spirit_resurrect_clear_of_camp");
+                    return;
+                }
+            }
             // Re-arm via ghost_since_ms_ so we emit at most once per ~5s
             // window instead of every tick while the async resurrect lands.
             // (ghost_since_ms_ is otherwise the corpse-run no-progress timer;

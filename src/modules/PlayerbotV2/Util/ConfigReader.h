@@ -131,6 +131,12 @@ public:
     bool   economy_buy_enabled() const { return economy_buy_enabled_; }
     bool   economy_buy_upgrades() const { return economy_buy_upgrades_; }
     bool   world_mount_long_walks() const { return world_mount_long_walks_; }
+    bool   world_live_gold() const { return world_live_gold_; }
+    // Playerbot.World.GrindMoveOnSec: a grinding world bot that finds its spot cleared moves on to another after this many seconds (0 = it
+    // stays and wanders until the mobs come back). Playerbot.World.OpenRideGapSec: least time between two mount summons of a free world
+    // bot in the open world (capitals: none at all).
+    uint32 world_grind_move_on_ms() const { return world_grind_move_on_ms_; }
+    uint32 world_open_ride_gap_ms() const { return world_open_ride_gap_ms_; }
     // Playerbot.World.Fishing / FishingShare: free world bots that like fishing (FishingShare percent of them) fish now and then where
     // they stand at water (idle:fishing).
     bool   world_fishing() const { return world_fishing_; }
@@ -366,6 +372,18 @@ public:
     bool behavior_raid_gear()           const { return bhv_raid_gear_; }
     bool gear_raid_enchants()           const { return gear_raid_enchants_; }
     bool behavior_accept_owner_trade()  const { return bhv_accept_owner_trade_; }
+    // Playerbot.Remote.Enable / Playerbot.Remote.Scope: the ForeverBots Remote management (panel inventory and transfers,
+    // Session/AddonRemote.cpp). Scope bits (Api/RemoteInventoryRules.h): 1 = companions, 2 = alts of the same account, 3 = both.
+    bool  remote_enable() const { return remote_enable_; }
+    uint8 remote_scope()  const { return remote_scope_; }
+    // Camp supply (phase 6): defaults when the panel sends none.
+    uint8  remote_supply_reserve()     const { return remote_supply_reserve_; }
+    uint64 remote_supply_max_copper()  const { return remote_supply_max_copper_; }
+    uint32 remote_supply_max_stacks()  const { return remote_supply_max_stacks_; }
+    float  remote_supply_vendor_yards() const { return remote_supply_vendor_yards_; }
+    // Playerbot.Remote.Prep.*: Prepare for Adventure (phase 7): repair below this durability %, bag room wanted.
+    uint8  remote_prep_min_durability() const { return remote_prep_min_durability_; }
+    uint32 remote_prep_min_free_slots() const { return remote_prep_min_free_slots_; }
     bool behavior_formation()          const { return bhv_formation_; }
     bool behavior_distance_order()      const { return bhv_distance_order_; }
     bool behavior_owner_main_tank()     const { return bhv_owner_main_tank_; }
@@ -441,6 +459,7 @@ public:
         bool        swearing           = false;  // chat_in says the program may use everyday bad language (never slurs)
         bool        moments            = true;   // the bots' own party lines (loot, level-up, wipe...) come from the program
         uint32      moments_per_minute = 6;      // at most this many moment events a minute for the whole server
+        uint32      answers_per_minute = 2;      // at most this many bot answers to channel posts a minute, realm-wide
         bool        talk               = true;   // world bots' gathering talk (bot to bot) comes from the program too
         // Playerbot.Bridge.Actions.*: a reply may also carry one action from a fixed list ("do"). Off by default.
         bool        actions                = false;
@@ -662,6 +681,9 @@ private:
     bool   economy_buy_enabled_ = true;
     bool   economy_buy_upgrades_ = true;
     bool   world_mount_long_walks_ = false;   // Playerbot.World.MountLongWalks
+    bool   world_live_gold_ = false;          // Playerbot.World.LiveGold
+    uint32 world_grind_move_on_ms_ = 0;       // Playerbot.World.GrindMoveOnSec
+    uint32 world_open_ride_gap_ms_ = 300000;  // Playerbot.World.OpenRideGapSec
     bool   world_fishing_ = false;
     uint32 world_fishing_share_ = 25;
     bool   world_quest_parties_ = false;
@@ -731,6 +753,14 @@ private:
     bool   bhv_raid_gear_            = true;
     bool   gear_raid_enchants_       = true;
     bool   bhv_accept_owner_trade_   = true;
+    bool   remote_enable_            = true;
+    uint8  remote_scope_             = 3;
+    uint8  remote_supply_reserve_    = 3;
+    uint64 remote_supply_max_copper_ = 0;
+    uint32 remote_supply_max_stacks_ = 0;
+    float  remote_supply_vendor_yards_ = 1000.0f;
+    uint8  remote_prep_min_durability_ = 50;
+    uint32 remote_prep_min_free_slots_ = 4;
     bool   bhv_formation_            = true;
     bool   bhv_distance_order_       = true;
     bool   bhv_owner_main_tank_      = true;

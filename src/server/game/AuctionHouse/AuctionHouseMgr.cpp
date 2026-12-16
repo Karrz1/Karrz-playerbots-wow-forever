@@ -349,7 +349,8 @@ public:
     AuctionsResultBuilder(uint32 offset, LocaleConstant locale, std::span<WorldPackets::AuctionHouse::AuctionSortDef const> sorts, AuctionHouseResultLimits maxResults)
         : _offset(offset), _sorter(locale, sorts), _maxResults(AsUnderlyingType(maxResults)), _totalCount(0)
     {
-        _items.reserve(_maxResults + offset + 1);
+        // the offset is the client's page start: reserve no more than one page past what a browse can hold
+        _items.reserve(_maxResults + std::min<std::size_t>(offset, _maxResults) + 1);
     }
 
     void AddItem(T const* item)
@@ -362,8 +363,13 @@ public:
             _items.pop_back();
     }
 
+    // A page that starts past the last result is empty. begin() + _offset beyond end() made a span of negative length, and the
+    // callers read pointers past the end of the list (Linux worldserver segfault in AuctionBucketKey::operator= from BuildBucketInfo
+    // with ~500 bots browsing, Discord 2026-12-13, Sagiroth, 0.1.42.1).
     std::span<T const* const> GetResultRange() const
     {
+        if (_offset >= _items.size())
+            return {};
         return std::span(_items.begin() + _offset, _items.end());
     }
 
@@ -746,7 +752,6 @@ void AuctionHouseMgr::UpdatePendingAuctions()
         {
             // Expire any auctions that we couldn't get a deposit for
             TC_LOG_WARN("auctionHouse", "Player {} was offline, unable to retrieve deposit!", playerGUID.ToString());
-            ++itr;
             CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
             for (PendingAuctionInfo const& pendingAuction : itr->second.Auctions)
             {
@@ -759,7 +764,7 @@ void AuctionHouseMgr::UpdatePendingAuctions()
                 trans->Append(stmt);
             }
             CharacterDatabase.CommitTransaction(trans);
-            _pendingAuctionsByPlayer.erase(playerGUID);
+            itr = _pendingAuctionsByPlayer.erase(itr);
         }
     }
 }
@@ -889,6 +894,18 @@ void EraseAuctionId(std::unordered_map<ObjectGuid, std::unordered_set<uint32>>& 
 
 void AuctionHouseObject::AddAuction(CharacterDatabaseTransaction trans, AuctionPosting auction)
 {
+    // An item that is already on sale must never be listed again: its auction_items row is unique, and a second listing of one item
+    // object sells it twice. Seen once on dev (Duplicate entry for auction_items.idx_itemGuid, with a mail_items duplicate next to it);
+    // this names the listing and the item so the caller can be found.
+    if (trans)
+        for (Item* item : auction.Items)
+            if (Item const* listed = sAuctionMgr->GetAItem(item->GetGUID()))
+                TC_LOG_ERROR("auctionHouse", "AuctionHouseObject::AddAuction: item {} (entry {}, count {}) is already in an auction house; "
+                    "new auction {} (house {}, owner {}{}), item owner {}, same item object: {}",
+                    item->GetGUID().ToString(), item->GetEntry(), item->GetCount(), auction.Id, _auctionHouse->ID, auction.Owner.ToString(),
+                    sAuctionBotConfig->IsBotChar(auction.Owner) ? ", auction house bot seller" : "", item->GetOwnerGUID().ToString(),
+                    listed == item ? "yes" : "no");
+
     AuctionsBucketKey key = AuctionsBucketKey::ForItem(auction.Items[0]);
     auto [bucketItr, isNew] = _buckets.try_emplace(key);
     AuctionsBucketData* bucket = &bucketItr->second;

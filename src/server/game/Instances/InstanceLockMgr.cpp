@@ -187,6 +187,10 @@ void InstanceLockMgr::Load()
             if (!mapEntry || !mapEntry->IsDungeon())
                 continue;
 
+            // Instance.KeepDungeonProgress: the dead creatures of a kept dungeon are not stale
+            if (IsKeptDungeonInstance(mapId, instanceId))
+                continue;
+
             CharacterDatabasePreparedStatement* delStmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ALL_RESPAWNS);
             delStmt->setUInt16(0, mapId);
             delStmt->setUInt32(1, instanceId);
@@ -583,4 +587,208 @@ InstanceLockMgr& InstanceLockMgr::Instance()
 {
     static InstanceLockMgr instance;
     return instance;
+}
+
+// Instance.KeepDungeonProgress
+void InstanceLockMgr::LoadDungeonProgress()
+{
+    std::scoped_lock guard(_dungeonProgressMutex);
+    _keptDungeons.clear();
+    _keptDungeonOwners.clear();
+
+    if (!sWorld->getBoolConfig(CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS))
+    {
+        // the option is off: nothing is kept, every dungeon starts fresh as it always did. The dead creatures of the
+        // dropped instances go with the stale respawn sweep in Load(), as their ids are no longer kept.
+        CharacterDatabase.DirectExecute("DELETE FROM instance_dungeon_progress_owner");
+        CharacterDatabase.DirectExecute("DELETE FROM instance_dungeon_progress");
+        return;
+    }
+
+    // owners of deleted characters, and kept instances nobody points at any more (everyone moved on to another copy)
+    CharacterDatabase.DirectExecute("DELETE o FROM instance_dungeon_progress_owner o LEFT JOIN characters c ON c.guid = o.guid WHERE c.guid IS NULL");
+    CharacterDatabase.DirectExecute("DELETE p FROM instance_dungeon_progress p LEFT JOIN instance_dungeon_progress_owner o ON o.instanceId = p.instanceId WHERE o.guid IS NULL");
+
+    //                                                                0           1      2           3
+    if (QueryResult result = CharacterDatabase.Query("SELECT instanceId, mapId, difficulty, data FROM instance_dungeon_progress ORDER BY instanceId"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 instanceId = fields[0].GetUInt32();
+            uint32 mapId = fields[1].GetUInt32();
+            Difficulty difficulty = Difficulty(fields[2].GetUInt8());
+
+            MapEntry const* mapEntry = sMapStore.LookupEntry(mapId);
+            MapDifficultyEntry const* mapDifficulty = mapEntry ? sDB2Manager.GetMapDifficultyData(mapId, difficulty) : nullptr;
+            if (!instanceId || !mapEntry || !mapEntry->IsDungeon() || mapEntry->IsBattlegroundOrArena() || !mapDifficulty || mapDifficulty->HasResetSchedule())
+            {
+                TC_LOG_ERROR("instance.locks", "Kept dungeon progress of instance {} names map {} difficulty {}, which is not a dungeon without a reset schedule. Dropped.",
+                    instanceId, mapId, uint32(difficulty));
+                CharacterDatabase.PExecute("DELETE FROM instance_dungeon_progress_owner WHERE instanceId = {}", instanceId);
+                CharacterDatabase.PExecute("DELETE FROM instance_dungeon_progress WHERE instanceId = {}", instanceId);
+                continue;
+            }
+
+            sMapMgr->RegisterInstanceId(instanceId);
+
+            KeptDungeonProgress& progress = _keptDungeons[instanceId];
+            progress.MapId = mapId;
+            progress.DifficultyId = difficulty;
+            progress.Data = fields[3].GetString();
+        } while (result->NextRow());
+    }
+
+    //                                                                0     1      2
+    if (QueryResult result = CharacterDatabase.Query("SELECT guid, mapId, instanceId FROM instance_dungeon_progress_owner"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 mapId = fields[1].GetUInt32();
+            uint32 instanceId = fields[2].GetUInt32();
+            auto itr = _keptDungeons.find(instanceId);
+            if (itr == _keptDungeons.end() || itr->second.MapId != mapId)
+                continue;
+
+            _keptDungeonOwners[ObjectGuid::Create<HighGuid::Player>(fields[0].GetUInt64())][mapId] = instanceId;
+        } while (result->NextRow());
+    }
+
+    TC_LOG_INFO("server.loading", ">> Instance.KeepDungeonProgress: {} kept dungeon instance(s) for {} character(s)",
+        _keptDungeons.size(), _keptDungeonOwners.size());
+}
+
+uint32 InstanceLockMgr::FindKeptDungeonInstance(ObjectGuid const& ownerGuid, uint32 mapId, Difficulty difficulty) const
+{
+    std::scoped_lock guard(_dungeonProgressMutex);
+    auto ownerItr = _keptDungeonOwners.find(ownerGuid);
+    if (ownerItr == _keptDungeonOwners.end())
+        return 0;
+
+    auto mapItr = ownerItr->second.find(mapId);
+    if (mapItr == ownerItr->second.end())
+        return 0;
+
+    auto progressItr = _keptDungeons.find(mapItr->second);
+    if (progressItr == _keptDungeons.end() || progressItr->second.MapId != mapId || progressItr->second.DifficultyId != difficulty)
+        return 0;
+
+    return mapItr->second;
+}
+
+Optional<InstanceLockMgr::KeptDungeonProgress> InstanceLockMgr::GetKeptDungeonProgress(uint32 instanceId, uint32 mapId) const
+{
+    std::scoped_lock guard(_dungeonProgressMutex);
+    auto itr = _keptDungeons.find(instanceId);
+    if (itr == _keptDungeons.end() || itr->second.MapId != mapId)
+        return {};
+
+    return itr->second;
+}
+
+bool InstanceLockMgr::IsKeptDungeonInstance(uint32 mapId, uint32 instanceId) const
+{
+    std::scoped_lock guard(_dungeonProgressMutex);
+    auto itr = _keptDungeons.find(instanceId);
+    return itr != _keptDungeons.end() && itr->second.MapId == mapId;
+}
+
+void InstanceLockMgr::SaveDungeonProgress(uint32 instanceId, uint32 mapId, Difficulty difficulty, std::string data, bool synchronous)
+{
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_DUNGEON_PROGRESS);
+    stmt->setUInt32(0, instanceId);
+    stmt->setUInt32(1, mapId);
+    stmt->setUInt8(2, uint8(difficulty));
+    stmt->setString(3, data);
+    stmt->setUInt64(4, uint64(GameTime::GetGameTime()));
+    if (synchronous)
+        CharacterDatabase.DirectExecute(stmt);
+    else
+        CharacterDatabase.Execute(stmt);
+
+    std::scoped_lock guard(_dungeonProgressMutex);
+    KeptDungeonProgress& progress = _keptDungeons[instanceId];
+    progress.MapId = mapId;
+    progress.DifficultyId = difficulty;
+    progress.Data = std::move(data);
+}
+
+void InstanceLockMgr::SetDungeonProgressOwner(ObjectGuid const& playerGuid, uint32 mapId, uint32 instanceId)
+{
+    {
+        std::scoped_lock guard(_dungeonProgressMutex);
+        uint32& ownedInstanceId = _keptDungeonOwners[playerGuid][mapId];
+        if (ownedInstanceId == instanceId)
+            return;
+
+        ownedInstanceId = instanceId;
+    }
+
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_DUNGEON_PROGRESS_OWNER);
+    stmt->setUInt64(0, playerGuid.GetCounter());
+    stmt->setUInt32(1, mapId);
+    stmt->setUInt32(2, instanceId);
+    CharacterDatabase.Execute(stmt);
+}
+
+void InstanceLockMgr::DeleteDungeonProgress(uint32 mapId, uint32 instanceId)
+{
+    {
+        std::scoped_lock guard(_dungeonProgressMutex);
+        _keptDungeons.erase(instanceId);
+        for (auto ownerItr = _keptDungeonOwners.begin(); ownerItr != _keptDungeonOwners.end(); )
+        {
+            auto mapItr = ownerItr->second.find(mapId);
+            if (mapItr != ownerItr->second.end() && mapItr->second == instanceId)
+                ownerItr->second.erase(mapItr);
+
+            if (ownerItr->second.empty())
+                ownerItr = _keptDungeonOwners.erase(ownerItr);
+            else
+                ++ownerItr;
+        }
+    }
+
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_DUNGEON_PROGRESS_OWNERS);
+    stmt->setUInt32(0, instanceId);
+    trans->Append(stmt);
+
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_DUNGEON_PROGRESS);
+    stmt->setUInt32(0, instanceId);
+    trans->Append(stmt);
+
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ALL_RESPAWNS);
+    stmt->setUInt16(0, uint16(mapId));
+    stmt->setUInt32(1, instanceId);
+    trans->Append(stmt);
+    CharacterDatabase.CommitTransaction(trans);
+}
+
+std::vector<uint32> InstanceLockMgr::ForgetUnloadedDungeonProgress(ObjectGuid const& playerGuid)
+{
+    std::vector<std::pair<uint32 /*mapId*/, uint32 /*instanceId*/>> owned;
+    {
+        std::scoped_lock guard(_dungeonProgressMutex);
+        auto ownerItr = _keptDungeonOwners.find(playerGuid);
+        if (ownerItr == _keptDungeonOwners.end())
+            return {};
+
+        owned.assign(ownerItr->second.begin(), ownerItr->second.end());
+    }
+
+    std::vector<uint32> forgottenMaps;
+    for (auto const& [mapId, instanceId] : owned)
+    {
+        // a loaded instance is reset (or refused) by the normal reset path
+        if (sMapMgr->FindMap(mapId, instanceId))
+            continue;
+
+        DeleteDungeonProgress(mapId, instanceId);
+        forgottenMaps.push_back(mapId);
+        TC_LOG_DEBUG("instance.locks", "Kept dungeon progress of map {} instance {} dropped: {} reset instances", mapId, instanceId, playerGuid.ToString());
+    }
+
+    return forgottenMaps;
 }

@@ -152,7 +152,7 @@ std::unordered_map<uint64, PostAsk> g_post_ask;
 struct LastPost { std::string channel, text; uint32 ms = 0; };
 std::unordered_map<BotId, LastPost> g_last_post;
 struct PostAnswer { uint32 due_ms = 0; BotId poster = 0; std::string poster_name, text; uint8 channel_id = 1; uint32 team = 0, zone = 0;
-                    uint8 poster_level = 1; };
+                    uint8 poster_level = 1; bool set_piece = false; };
 std::vector<PostAnswer> g_post_answers;
 std::deque<uint32> g_post_answer_minute;
 std::string FinishPost(BotId bot, PostAsk const& post, std::string text, uint32 now_ms);
@@ -2216,6 +2216,9 @@ struct Post { BotId bot = 0; uint8 channel_id = 1; std::string what, detail, exa
 std::atomic<bool>  g_talk_on{false};
 std::vector<Post>  g_posts;         // g_moment_mtx
 std::deque<uint32> g_post_minute;   // g_moment_mtx
+// Lines a bot already said as written (NotePosted), kept as posts on the world thread (DrainSaid).
+struct Said { BotId bot = 0; uint8 channel_id = 1; std::string text; uint32 answer_pct = 0; bool set_piece = false; };
+std::vector<Said> g_said;          // g_moment_mtx
 
 char const* ChannelWord(uint8 channel_id) { return channel_id == 2 ? "trade" : "general"; }
 char const* ChannelTitle(uint8 channel_id) { return channel_id == 2 ? "Trade" : "General"; }
@@ -2387,6 +2390,34 @@ std::string FinishPost(BotId bot, PostAsk const& post, std::string text, uint32 
     return text;
 }
 
+// Lines said as written (NotePosted): each becomes the bot's post, as FinishPost does for a written one, and may get an answer.
+void DrainSaid(uint32 now_ms)
+{
+    std::vector<Said> list;
+    {
+        std::lock_guard<std::mutex> lk(g_moment_mtx);
+        if (g_said.empty())
+            return;
+        list.swap(g_said);
+    }
+    for (Said const& s : list)
+    {
+        Player* p = FindBot(s.bot);
+        if (!p || !p->IsInWorld())
+            continue;
+        uint32 entry = 0;
+        std::string first;
+        std::string const plain = V2::ChannelTalk::StripLinks(s.text, entry, first);
+        if (g_last_post.size() > 4096)
+            g_last_post.clear();
+        g_last_post[s.bot] = LastPost{ ChannelTitle(s.channel_id), plain, now_ms };
+        NoteRecentPost(ChannelKey(uint32(p->GetTeam()), s.channel_id, p->GetZoneId()), p->GetName(), plain);
+        if (urand(1, 100) <= s.answer_pct && g_post_answers.size() < 16)
+            g_post_answers.push_back(PostAnswer{ now_ms + urand(8000, 25000), s.bot, p->GetName(), plain, s.channel_id,
+                                                 uint32(p->GetTeam()), p->GetZoneId(), uint8(p->GetLevel()), s.set_piece });
+    }
+}
+
 // A due answer: a free world bot of the poster's side (in a city for Trade, in the same zone for General) writes one line back.
 void RunPostAnswers(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
 {
@@ -2399,7 +2430,7 @@ void RunPostAnswers(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
         if (int32(now_ms - it->due_ms) < 0) { ++it; continue; }
         PostAnswer const a = *it;
         it = g_post_answers.erase(it);
-        if (g_post_answer_minute.size() >= 2 || now_ms - a.due_ms > 30000)
+        if (g_post_answer_minute.size() >= cfg.answers_per_minute || now_ms - a.due_ms > 30000)
             continue;
         Player* pick = nullptr;
         uint32 seen = 0;
@@ -2425,7 +2456,15 @@ void RunPostAnswers(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
             continue;
         // The answer names places for the poster's level (he asked), and only what is true there: "Blackfathom Deeps is good for
         // grinding around 60" and "Westfall or Redridge" for a 60 were the model's own guesses (PC 2026-11-09).
-        std::string const scene = fmt::format("You are in {}. In the {} channel {} (level {}) just wrote: \"{}\". You answer in that "
+        // An old-realm joke (Barrens chat: Chuck Norris facts, Mankrik's wife) gets played along with, the way Barrens General did:
+        // another fact, a groan, a comeback. Asked like any post, the model answered "what level are you?" to a Chuck Norris fact.
+        std::string const scene = a.set_piece
+            ? fmt::format("You are in {}. In the {} channel {} just wrote: \"{}\". That is old Barrens General banter. You answer in that "
+                "channel with one short line the way Barrens chat did: your own Chuck Norris fact (a new one, never one already said), a "
+                "groan or lol at the joke, a Mankrik's wife comeback, or a dry one-liner back at {}. Never more than one line, no greeting, "
+                "no quotes.{}", AreaName(pick->GetZoneId()), ChannelTitle(a.channel_id), a.poster_name, a.text, a.poster_name,
+                RecentPostsText(ChannelKey(a.team, a.channel_id, a.channel_id == 2 ? 0u : a.zone)))
+            : fmt::format("You are in {}. In the {} channel {} (level {}) just wrote: \"{}\". You answer in that "
             "channel with one short line, the way players do: a question (how much? which dungeon? what level?), an offer, pst, inv, a "
             "joke or a small complaint. You may name {}. Never more than one line. If you name a place for {}: {}{}",
             AreaName(pick->GetZoneId()), ChannelTitle(a.channel_id), a.poster_name, uint32(a.poster_level), a.text, a.poster_name,
@@ -2693,6 +2732,16 @@ bool BotBridge::QueuePost(BotId bot, uint8 channel_id, std::string what, std::st
     return true;
 }
 
+void BotBridge::NotePosted(BotId bot, uint8 channel_id, std::string text, uint32 answer_pct, bool set_piece)
+{
+    if (!bot || text.empty() || !g_talk_on.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(g_moment_mtx);
+    if (g_said.size() >= 32)
+        return;
+    g_said.push_back(Said{ bot, channel_id == 2 ? uint8(2) : uint8(1), std::move(text), std::min<uint32>(answer_pct, 100), set_piece });
+}
+
 std::vector<std::pair<std::string, std::string>> BotBridge::TakeTalk(uint64 key)
 {
     std::vector<std::pair<std::string, std::string>> out;
@@ -2920,6 +2969,7 @@ void BotBridge::Update(uint32 now_ms)
     DrainMoments(cfg, now_ms);
     DrainPosts(cfg, now_ms);
     DrainGreets(now_ms);
+    DrainSaid(now_ms);
     RunPostAnswers(cfg, now_ms);
     if (g_moments_on && int32(now_ms - g_next_speak_ms) >= 0)
     {

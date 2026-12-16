@@ -135,6 +135,9 @@ void ConfigReader::apply_from_loaded_config()
     economy_buy_enabled_ = c.GetBoolDefault("PlayerbotV2.Economy.BuyEnabled", true, true);
     economy_buy_upgrades_ = c.GetBoolDefault("PlayerbotV2.Economy.BuyUpgrades", true, true);
     world_mount_long_walks_ = c.GetBoolDefault("Playerbot.World.MountLongWalks", false, true);
+    world_live_gold_ = c.GetBoolDefault("Playerbot.World.LiveGold", true, true);
+    world_grind_move_on_ms_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.World.GrindMoveOnSec", 0, true), 0, 3600)) * 1000u;
+    world_open_ride_gap_ms_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.World.OpenRideGapSec", 300, true), 20, 3600)) * 1000u;
     world_fishing_ = c.GetBoolDefault("Playerbot.World.Fishing", false, true);
     world_fishing_share_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.World.FishingShare", 25, true), 0, 100));
     world_quest_parties_ = c.GetBoolDefault("Playerbot.World.QuestParties", false, true);
@@ -233,6 +236,14 @@ void ConfigReader::apply_from_loaded_config()
     bhv_raid_gear_            = c.GetBoolDefault("Playerbot.Behavior.RaidGear", true, true);
     gear_raid_enchants_       = c.GetBoolDefault("Playerbot.Gear.RaidEnchants", true, true);
     bhv_accept_owner_trade_   = c.GetBoolDefault("Playerbot.Behavior.AcceptOwnerTrade", true, true);
+    remote_enable_            = c.GetBoolDefault("Playerbot.Remote.Enable", true, true);
+    remote_scope_             = uint8(std::clamp<int32>(c.GetIntDefault("Playerbot.Remote.Scope", 3, true), 0, 3));
+    remote_supply_reserve_    = uint8(std::clamp<int32>(c.GetIntDefault("Playerbot.Remote.Supply.Reserve", 3, true), 1, 3));
+    remote_supply_max_copper_ = uint64(std::max<int64>(c.GetInt64Default("Playerbot.Remote.Supply.MaxCopper", 0, true), 0));
+    remote_supply_max_stacks_ = uint32(std::max<int32>(c.GetIntDefault("Playerbot.Remote.Supply.MaxStacks", 0, true), 0));
+    remote_supply_vendor_yards_ = std::clamp(c.GetFloatDefault("Playerbot.Remote.Supply.VendorYards", 1000.0f, true), 50.0f, 5000.0f);
+    remote_prep_min_durability_ = uint8(std::clamp<int32>(c.GetIntDefault("Playerbot.Remote.Prep.MinDurability", 50, true), 1, 100));
+    remote_prep_min_free_slots_ = uint32(std::clamp<int32>(c.GetIntDefault("Playerbot.Remote.Prep.MinFreeSlots", 4, true), 0, 100));
     bhv_formation_            = c.GetBoolDefault("Playerbot.Behavior.Formation", true, true);
     bhv_distance_order_       = c.GetBoolDefault("Playerbot.Behavior.DistanceOrder", true, true);
     bhv_owner_main_tank_      = c.GetBoolDefault("Playerbot.Behavior.OwnerMainTank", true, true);
@@ -305,6 +316,7 @@ void ConfigReader::apply_from_loaded_config()
         b.swearing           = c.GetBoolDefault("Playerbot.Bridge.Swearing", false, true);
         b.moments            = c.GetBoolDefault("Playerbot.Bridge.Moments", true, true);
         b.moments_per_minute = num("Playerbot.Bridge.MomentsPerMinute", 6, 0, 120);
+        b.answers_per_minute = num("Playerbot.Bridge.AnswersPerMinute", 2, 0, 60);
         b.talk               = c.GetBoolDefault("Playerbot.Bridge.Talk", true, true);
         b.actions                = c.GetBoolDefault("Playerbot.Bridge.Actions.Enable", false, true);
         b.actions_owned_bots     = c.GetBoolDefault("Playerbot.Bridge.Actions.OwnedBots", false, true);

@@ -84,6 +84,9 @@ class TC_GAME_API PathGenerator
         std::string const& DiveRefusal() const { return _diveRefusal; }
         // Why the last path came back incomplete (empty when it did not, or for a reason not named here).
         std::string const& IncompleteReason() const { return _incompleteReason; }
+        // A creature that swims: what the last BuildPointPath did with its route under the water (straight swim, sunk route, or why
+        // its route kept the navmesh's surface points). Empty when it is no such creature or no route was built.
+        std::string const& SwimNote() const { return _swimNote; }
 
         // Optional check (set by a module): returns true when `source` should keep out of liquid and `path` touches liquid.
         // CalculatePath then searches a land-only route and keeps it when it is dry, else keeps the first route (IsWetRoute).
@@ -187,12 +190,14 @@ class TC_GAME_API PathGenerator
         bool _wetRoute = false;
         std::string _diveRefusal;
         std::string _incompleteReason;
+        std::string _swimNote;
         bool _avoidedClosedDoor = false;
         bool CalculatePathImpl(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
         bool CalculateLiquidAwarePath(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
         bool FindClosedDoorOnPath(G3D::Vector3& hit, std::vector<ClosedDoorShape> const* publishedDoors) const;
         bool FinishPath(bool ok);
-        bool SinkSwimRoute(G3D::Vector3 const& start, G3D::Vector3 const& end);
+        bool SinkSwimRoute(G3D::Vector3 const& start, G3D::Vector3 const& end, std::string& why);
+        bool DetourSwimRoute(G3D::Vector3 const& start, G3D::Vector3 const& end, std::string& why);
         static LiquidRouteCheck _liquidRouteCheck;
         static WaterRouteAdjust _waterRouteAdjust;
         static ClosedDoorCheck _closedDoorCheck;

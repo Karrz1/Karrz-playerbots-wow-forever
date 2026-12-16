@@ -68,7 +68,7 @@ static_assert(sizeof(MmapTileHeader) == 20, "MmapTileHeader size drift");
 // "land creature" filter.
 static constexpr uint16_t NAV_GROUND       = 1u << (11 - 11); // 0x01
 static constexpr uint16_t NAV_GROUND_STEEP = 1u << (11 - 10); // 0x02
-static constexpr uint16_t NAV_WATER        = 1u << (11 - 9);  // 0x04
+[[maybe_unused]] static constexpr uint16_t NAV_WATER = 1u << (11 - 9);  // 0x04
 // NAV_MAGMA_SLIME = 0x08
 static constexpr uint16_t NAV_ROAD         = 1u << (11 - 7);  // 0x10
 static constexpr int      NAV_AREA_ROAD    = 7;               // area id of a road polygon (MMapDefines.h)

@@ -1753,6 +1753,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void RemoveEnchantmentDurationsReferences(Item* item);
         void RemoveArenaEnchantments(EnchantmentSlot slot);
         void AddEnchantmentDuration(Item* item, EnchantmentSlot slot, uint32 duration);
+        // Time left of a timed enchantment now, in ms. The item's own duration field is only brought up to date when the player saves.
+        uint32 GetEnchantmentTimeLeft(Item const* item, EnchantmentSlot slot) const;
         void ApplyEnchantment(Item* item, EnchantmentSlot slot, bool apply, bool apply_dur = true, bool ignore_condition = false);
         void ApplyEnchantment(Item* item, bool apply);
         void UpdateSkillEnchantments(uint16 skill_id, uint16 curr_value, uint16 new_value);
@@ -1785,6 +1787,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         int32 GetQuestMinLevel(uint32 contentTuningId) const;
         int32 GetQuestLevel(Quest const* quest) const;
         int32 GetQuestLevel(uint32 contentTuningId) const;
+        bool IsQuestTrivial(Quest const* quest) const;
         void PrepareQuestMenu(ObjectGuid guid);
         void SendPreparedQuest(WorldObject* source);
         bool IsActiveQuest(uint32 quest_id) const;

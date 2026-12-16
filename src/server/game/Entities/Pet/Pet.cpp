@@ -16,7 +16,6 @@
  */
 
 #include "Pet.h"
-#include "PetScaling.h"
 #include "CharmInfo.h"
 #include "Chat.h"
 #include "Common.h"
@@ -890,12 +889,21 @@ void Pet::Update(uint32 diff)
             // Classic 1.60: hunter pets slowly lose happiness, 1.5 times as fast in combat (VMaNGOS Pet::LooseHappiness)
             // Rate.PetHappiness.Decay = 0 turns happiness off (the client is told PetHappinessEnabled = false and cannot
             // show it): the pet is held at full, like a bot's pet, so a pet saved or tamed unhappy cannot lose loyalty.
+            // Held pets are topped up only when below full: SetPower sends a power update to everyone in sight on every call, and
+            // this runs every pet update - ~30 packets a second per hunter pet for nothing (Arthritic Gamer, frame drops with a
+            // bot party: one bot hunter's pet sent 16k of them in 10 minutes).
             if (HasHappiness())
             {
                 if (!IsHappinessOn())
-                    SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                {
+                    if (GetPower(POWER_HAPPINESS) < HAPPINESS_MAX)
+                        SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                }
                 else if (Player const* owner = GetOwner(); owner && owner->GetSession() && owner->GetSession()->IsBot())
-                    SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                {
+                    if (GetPower(POWER_HAPPINESS) < HAPPINESS_MAX)
+                        SetPower(POWER_HAPPINESS, HAPPINESS_MAX);
+                }
                 else if (m_happinessTimer > diff)
                     m_happinessTimer -= diff;
                 else
@@ -2575,10 +2583,9 @@ float Pet::GetFollowAngle() const
 
 float Pet::GetNativeObjectScale() const
 {
-    CreatureFamilyEntry const* creatureFamily = sCreatureFamilyStore.LookupEntry(GetCreatureTemplate()->family);
-    // both ends must be set: a family with MinScale but MaxScale 0 would give its pets ObjectScale 0 (invisible, client asserts)
-    if (creatureFamily && creatureFamily->MinScale > 0.0f && creatureFamily->MaxScale > 0.0f && getPetType() == HUNTER_PET)
-        return PetScaling::FamilyScale(*creatureFamily, GetLevel());
+    // Classic 1.60: no family size by level for hunter pets. The retail rule (CreatureFamily MinScale at MinScaleLevel up to MaxScale at
+    // MaxScaleLevel) made low level pets small (Discord 12-10: a level 11 Mazzranache, tallstrider). Live sends ObjectScale 1 for every
+    // hunter pet: 1,098 pet create blocks in 37 live captures (families 1-7, 9, 11, 12, 20, 21, 25-27, 319, levels 7-60), all 1.0.
 
     // a template without a scale would give the pet ObjectScale 0, which the client asserts on ("scale > FLT_EPSILON") when it draws the pet
     float const scale = Guardian::GetNativeObjectScale();

@@ -13,6 +13,8 @@
 #include "DB2Stores.h"   // sItemSetStore
 #include "Log.h"
 #include "ObjectMgr.h"
+#include "DatabaseEnv.h"
+#include "ItemBonusMgr.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -586,9 +588,23 @@ float RaidStatWeight(RaidWeights const& w, RaidRole role, int32 t)
 float RaidItemSpellScore(ItemTemplate const* tpl, RaidWeights const& w, RaidRole role, bool& recognised, bool& mismatch)
 {
     float total = 0.0f;
-    for (ItemEffectEntry const* e : tpl->Effects)
+    for (size_t ei = 0; ei < tpl->Effects.size(); ++ei)
     {
+        ItemEffectEntry const* e = tpl->Effects[ei];
         if (!e || e->SpellID <= 0)
+            continue;
+        // One spell counts once. Nat Pagle's Broken Reel (19947) carries its use spell 24610 on two effect rows (cooldown 60 s and
+        // 75 s): both were counted, which doubled its 10 % spell hit and put it in a trinket slot of almost every caster bot, ahead
+        // of the Talisman of Ephemeral Power (GitHub #55, 12-15). The row with the longest cooldown stands for the spell.
+        bool counted_elsewhere = false;
+        for (size_t ej = 0; ej < tpl->Effects.size() && !counted_elsewhere; ++ej)
+        {
+            ItemEffectEntry const* o = tpl->Effects[ej];
+            if (ej == ei || !o || o->SpellID != e->SpellID || o->TriggerType != e->TriggerType)
+                continue;
+            counted_elsewhere = o->CoolDownMSec > e->CoolDownMSec || (o->CoolDownMSec == e->CoolDownMSec && ej < ei);
+        }
+        if (counted_elsewhere)
             continue;
         float scale;
         switch (e->TriggerType)
@@ -601,6 +617,11 @@ float RaidItemSpellScore(ItemTemplate const* tpl, RaidWeights const& w, RaidRole
         SpellInfo const* si = sSpellMgr->GetSpellInfo(uint32(e->SpellID), DIFFICULTY_NONE);
         if (!si)
             continue;
+        // A use effect counts for its share of the fight, its duration over its cooldown (capped at the old flat quarter): 15 s every
+        // 75 s is a fifth, 15 s every 90 s (Talisman of Ephemeral Power) a sixth.
+        if (e->TriggerType == ITEM_SPELLTRIGGER_ON_USE)
+            if (int32 const dur = si->GetDuration(); dur > 0 && e->CoolDownMSec > 0)
+                scale = std::min(scale, float(dur) / float(std::max<int32>(e->CoolDownMSec, dur)));
         // A proc counts for its uptime: at about one proc a minute, the share of the fight its aura is up (capped at the old flat 0.17).
         // Felstriker's 3 s of +100% hit and crit scored as 17 % of a permanent +100 %, above any tank weapon's whole budget, and put the
         // rogue dagger in every protection warrior's main hand (Karrz 11-15, Naxx: "I don't know why the tanks have that dagger").
@@ -699,6 +720,29 @@ int32 ResistPoints(ItemTemplate const* tpl, uint8 school, uint8 level)
     return int32(points + 0.5f);
 }
 
+// True when every spell of the item only summons a creature (a pet or guardian), with no aura or damage of its own.
+static bool OnlySummonsCreature(ItemTemplate const* tpl)
+{
+    bool any = false;
+    for (ItemEffectEntry const* e : tpl->Effects)
+    {
+        if (!e || e->SpellID <= 0)
+            continue;
+        SpellInfo const* si = sSpellMgr->GetSpellInfo(uint32(e->SpellID), DIFFICULTY_NONE);
+        if (!si)
+            return false;
+        for (SpellEffectInfo const& effect : si->GetEffects())
+        {
+            if (!effect.IsEffect())
+                continue;
+            if (!effect.IsEffect(SPELL_EFFECT_SUMMON) && !effect.IsEffect(SPELL_EFFECT_SUMMON_PET))
+                return false;
+            any = true;
+        }
+    }
+    return any;
+}
+
 int32 ScoreItemRaid(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level, uint8 slot)
 {
     if (!tpl)
@@ -745,11 +789,17 @@ int32 ScoreItemRaid(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level
     bool recognised = false, mismatch = false;
     float const spells = tpl->Effects.empty() ? 0.0f : RaidItemSpellScore(tpl, w, role, recognised, mismatch);
     total += spells;
+    // A relic (libram, idol, totem) is all spell effect, and its effects change one class spell, which no weight sees: the same small credit as
+    // an unknown trinket effect, more for a later one, so a paladin, druid or shaman wears one instead of an empty ranged slot (GitHub #55).
+    if (inv == INVTYPE_RELIC && !mismatch && spells <= 0.0f)
+        total += 20.0f + 0.1f * float(ilvl);
     if (inv == INVTYPE_TRINKET)
     {
         // A trinket's point is its effect, which no stat weight sees: unknown effects get a small credit, an effect only
         // another role wants a penalty (a healer trinket on a warrior).
-        bool const has_effect = !tpl->Effects.empty();
+        // A trinket whose only use is to call a creature (Dog Whistle 3456's hyena, the mechanical pets) adds nothing to the
+        // fight: it got the unknown-effect credit and went on nearly every bot from 25 to 45, each with a hyena (Discord 12-10/12-12).
+        bool const has_effect = !tpl->Effects.empty() && !OnlySummonsCreature(tpl);
         if (has_effect && !recognised)
             total += 20.0f;
         else if (recognised && spells > 0.0f)
@@ -785,6 +835,124 @@ int32 ScoreItemRaid(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level
     // Tie-break for items with no weighted stat at all: item level and quality, so an empty slot still prefers the best.
     total += 0.1f * float(ilvl) + 0.5f * float(tpl->GetQuality());
     return int32(total * 10.0f);
+}
+
+float RoleStatShare(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level)
+{
+    if (!tpl)
+        return 0.0f;
+    RaidRole const role = RaidRoleForBot(cls, spec);
+    RaidWeights const w = WeightsFor(role, cls, spec);
+    uint32 const ilvl = uint32(std::max<int32>(1, EffectiveItemLevelForLevel(tpl, level)));
+    float wanted = 0.0f, all = 0.0f;
+    for (uint32 i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
+    {
+        int32 const t = tpl->GetStatModifierBonusStat(i);
+        if (t < 0)
+            continue;
+        float const v = RaidStatValue(tpl, i, ilvl);
+        if (v <= 0.0f)
+            continue;
+        all += v;
+        if (RaidStatWeight(w, role, t) > 0.0f)
+            wanted += v;
+    }
+    if (all > 0.0f)
+        return wanted / all;
+    // A random-suffix green has no stats of its own: it is worn with the suffix RoleSuffixFor gives it.
+    float suffix_share = 0.0f;
+    if (RoleSuffixFor(tpl, cls, spec, 0, &suffix_share))
+        return suffix_share;
+    return 1.0f;
+}
+
+namespace {
+// Random-suffix pools (item_random_bonus_list_template): pool id -> the suffix bonus lists a player's copy can roll.
+std::unordered_map<uint32, std::vector<uint32>> g_suffixOptions;
+
+// How well one suffix bonus list suits the role: `fit` = role weight x stat share summed, `share` = the part of its stat
+// budget on stats the role weighs at all (ITEM_BONUS_STAT: Value[0] the stat, Value[1] its share of the item's stat points).
+void SuffixFit(uint32 list, RaidWeights const& w, RaidRole role, float& fit, float& share)
+{
+    float wanted = 0.0f, all = 0.0f;
+    fit = 0.0f;
+    for (ItemBonusEntry const* bonus : ItemBonusMgr::GetItemBonuses(list))
+    {
+        if (bonus->Type != ITEM_BONUS_STAT || bonus->Value[1] <= 0)
+            continue;
+        float const part = float(bonus->Value[1]);
+        float const weight = RaidStatWeight(w, role, bonus->Value[0]);
+        all += part;
+        if (weight > 0.0f)
+        {
+            wanted += part;
+            fit += weight * part;
+        }
+    }
+    share = all > 0.0f ? wanted / all : 0.0f;
+}
+} // namespace
+
+void LoadRandomSuffixOptions()
+{
+    g_suffixOptions.clear();
+    uint32 count = 0;
+    if (QueryResult result = WorldDatabase.Query("SELECT Id, BonusListID FROM item_random_bonus_list_template"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            g_suffixOptions[fields[0].GetUInt32()].push_back(fields[1].GetUInt32());
+            ++count;
+        } while (result->NextRow());
+    }
+    TC_LOG_INFO("playerbot.v2", "[gear] {} random suffix options in {} pools for bot gear", count, g_suffixOptions.size());
+}
+
+uint32 RoleSuffixFor(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint64 seed, float* share)
+{
+    if (share)
+        *share = 0.0f;
+    if (!tpl || !tpl->RandomBonusListTemplateId)
+        return 0;
+    auto const pool = g_suffixOptions.find(tpl->RandomBonusListTemplateId);
+    if (pool == g_suffixOptions.end() || pool->second.empty())
+        return 0;
+    RaidRole const role = RaidRoleForBot(cls, spec);
+    RaidWeights const w = WeightsFor(role, cls, spec);
+    struct Option { uint32 list; float fit; float share; };
+    std::vector<Option> options;
+    float best = 0.0f;
+    for (uint32 const list : pool->second)
+    {
+        Option o{ list, 0.0f, 0.0f };
+        SuffixFit(list, w, role, o.fit, o.share);
+        best = std::max(best, o.fit);
+        options.push_back(o);
+    }
+    // The best suffixes for the role (a player keeps the "of the Bear" piece for a tank); among near-equal ones the seed picks.
+    std::vector<Option const*> top;
+    for (Option const& o : options)
+        if (o.fit >= best * 0.95f)
+            top.push_back(&o);
+    Option const* pick = top[seed % top.size()];
+    if (share)
+        *share = pick->share;
+    return pick->list;
+}
+
+bool LacksRolledSuffix(Item const* item)
+{
+    ItemTemplate const* tpl = item ? item->GetTemplate() : nullptr;
+    if (!tpl || !tpl->RandomBonusListTemplateId)
+        return false;
+    auto const pool = g_suffixOptions.find(tpl->RandomBonusListTemplateId);
+    if (pool == g_suffixOptions.end() || pool->second.empty())
+        return false;
+    for (int32 const id : item->GetBonusListIDs())
+        if (std::find(pool->second.begin(), pool->second.end(), uint32(id)) != pool->second.end())
+            return false;
+    return true;
 }
 
 int32 ScoreItemForBot(ItemTemplate const* tpl, Player* bot)

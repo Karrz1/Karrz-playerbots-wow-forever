@@ -16,7 +16,7 @@ namespace Playerbot::Gear::Loadout {
 enum class Role : std::uint8_t { Tank, Healer, Caster, Melee, Hunter };
 
 // Equipment slots (EquipmentSlots values).
-constexpr std::uint8_t SLOT_HEAD = 0, SLOT_SHOULDERS = 2, SLOT_LEGS = 6, SLOT_CHEST = 4, SLOT_FEET = 7, SLOT_WRISTS = 8, SLOT_HANDS = 9, SLOT_BACK = 14, SLOT_MAINHAND = 15, SLOT_OFFHAND = 16;
+constexpr std::uint8_t SLOT_HEAD = 0, SLOT_NECK = 1, SLOT_SHOULDERS = 2, SLOT_LEGS = 6, SLOT_CHEST = 4, SLOT_FEET = 7, SLOT_WRISTS = 8, SLOT_HANDS = 9, SLOT_BACK = 14, SLOT_MAINHAND = 15, SLOT_OFFHAND = 16;
 
 struct EnchantWish
 {
@@ -41,6 +41,19 @@ EnchantTier TierForAverageItemLevel(std::uint32_t avg_ilvl);
 // The tier an enchant (a candidate name of a wish) belongs to, and whether a bot of `tier` may wear it.
 EnchantTier TierOfEnchant(std::string_view name);
 inline bool EnchantAllowed(std::string_view name, EnchantTier tier) { return TierOfEnchant(name) <= tier; }
+
+// What an off-hand (or main-hand) candidate goes on: a slot holds one wish, and the off-hand wish lists the candidates for each kind of
+// item the slot can hold (a healer's held item and its shield). "Enchant Shield" names go on shields, "Enchant Off Hand" names and
+// "@entry" formulas (the vendor off-hand enchant) on held items, every other name on weapons.
+enum class HandItem : std::uint8_t { Weapon, Shield, Held };
+constexpr HandItem HandItemOfEnchant(std::string_view name)
+{
+    if (name.starts_with("Enchant Shield"))
+        return HandItem::Shield;
+    if (name.starts_with("Enchant Off Hand") || name.starts_with("@"))
+        return HandItem::Held;
+    return HandItem::Weapon;
+}
 
 // The first candidate of `names` for which `has(name)` is true; empty when none.
 template <typename Has>

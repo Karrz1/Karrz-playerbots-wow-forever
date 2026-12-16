@@ -552,6 +552,10 @@ public:
     }
 
     // Before the member is taken out: an owner who removes a companion (or a companion that leaves) lets it go.
+    void OnDisband(Group* group) override
+    {
+        Module::instance().OnGroupDisband(group);
+    }
     void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod method, ObjectGuid kicker, char const* /*reason*/) override
     {
         Module::instance().OnGroupMemberRemoved(group, guid, uint8(method), kicker);

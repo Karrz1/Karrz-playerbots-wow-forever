@@ -1274,6 +1274,7 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
 
             // Classic 1.60: surname chosen in character creation ("Name Surname"), up to 48 characters
             std::string surname = createInfo->Surname;
+            normalizeSurname(surname);
             if (utf8length(surname) > 48)
                 surname.clear();
             if (!surname.empty())
@@ -2243,6 +2244,7 @@ void WorldSession::HandleCharRenameCallBack(std::shared_ptr<WorldPackets::Charac
     trans->Append(stmt);
 
     // Classic 1.60: the rename dialog also sets the surname (up to 48 characters, like character creation)
+    normalizeSurname(renameInfo->NewSurname);
     if (utf8length(renameInfo->NewSurname) > 48)
         renameInfo->NewSurname.clear();
     CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
@@ -2421,7 +2423,7 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
         if (packet.CustomizedChrModelID)
         {
             ChrCustomizationOptionEntry const* option = sChrCustomizationOptionStore.LookupEntry(optionId);
-            return option && option->ChrModelID == packet.CustomizedChrModelID;
+            return option && option->ChrModelID == uint32(packet.CustomizedChrModelID);
         }
 
         return isRaceModelOption(oldSex, optionId) || isRaceModelOption(newSex, optionId);
@@ -2580,6 +2582,7 @@ void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<WorldPackets::Cha
         trans->Append(stmt);
 
         // Classic 1.60: the surname is edited in the same screen (up to 48 characters, like character creation)
+        normalizeSurname(customizeInfo->CharSurname);
         if (utf8length(customizeInfo->CharSurname) > 48)
             customizeInfo->CharSurname.clear();
         CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);
@@ -2933,6 +2936,7 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
         trans->Append(stmt);
 
         // Classic 1.60: the surname is edited in the same screen (up to 48 characters, like character creation)
+        normalizeSurname(factionChangeInfo->Surname);
         if (utf8length(factionChangeInfo->Surname) > 48)
             factionChangeInfo->Surname.clear();
         CharacterDatabasePreparedStatement* surnameStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_SURNAME);

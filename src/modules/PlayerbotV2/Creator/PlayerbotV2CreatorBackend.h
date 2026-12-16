@@ -16,6 +16,7 @@
 
 #include "AsyncCallbackProcessor.h"
 #include "DatabaseEnvFwd.h"
+#include "Transaction.h"
 
 namespace Playerbot::V2::Creator
 {

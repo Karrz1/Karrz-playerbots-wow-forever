@@ -1326,6 +1326,10 @@ struct QuestLogState
     std::vector<BridgeLeg>           bridge_route;
     uint64                           bridge_route_goal_key = 0;
     QuestAreaTrigger                 current_objective_areatrigger{};
+    // An area trigger the bot stands inside that an open exploration objective of any quest in its log asks for (objective 10 or
+    // areatrigger_involvedrelation), 0 = none. A client sends CMSG_AREA_TRIGGER on walking in; idle:area_trigger_enter does it for
+    // the bot, a companion following its player included.
+    uint32                           inside_quest_areatrigger = 0;
     QuestTool                        current_objective_tool{};
     std::vector<ActionableObjective> actionable_objectives;
     ScenarioStepInfo                 scenario_step{};
@@ -1348,6 +1352,7 @@ struct QuestLogState
         bridge_route.clear();
         bridge_route_goal_key = 0;
         current_objective_areatrigger = QuestAreaTrigger{};
+        inside_quest_areatrigger = 0;
         current_objective_tool = QuestTool{};
         actionable_objectives.clear();
         scenario_step = ScenarioStepInfo{};
@@ -2974,6 +2979,9 @@ struct BotSnapshot
     bool no_tag_stance = false;
     // The controller told the bot to Stay / Hold: a tank does not walk after a loose mob (a taunt, which moves nobody, still works).
     bool holding_position = false;
+    // "Tank leads" is on for this bot in a five-man (BotAI::tank_lead_engaged, mirrored by the builder): the player follows the tank,
+    // so the group's fight is wherever the group is, not within a leash of the player (UnclaimedLooseAttacker).
+    bool tank_leads = false;
     // Flat distance to the owner when it is on the bot's map, else -1. nearby_friends keeps only the 12 nearest friends, so in a raid
     // the owner is rarely in it (companion_may_sit).
     float owner_dist = -1.0f;
@@ -3307,6 +3315,7 @@ struct BotSnapshot
         controller_guid = ObjectGuid::Empty;
         no_tag_stance = false;
         holding_position = false;
+        tank_leads = false;
         owner_dist = -1.0f;
         tactic_burn = false;
         tactic_save_mana = false;

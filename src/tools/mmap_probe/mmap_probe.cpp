@@ -75,7 +75,7 @@ std::string FormatMmapPath(std::string const& dir, uint32_t mapId)
     return (std::filesystem::path(dir) / buf).string();
 }
 
-bool ReadFile(std::string const& path, std::vector<uint8_t>& out)
+[[maybe_unused]] bool ReadFile(std::string const& path, std::vector<uint8_t>& out)
 {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f)

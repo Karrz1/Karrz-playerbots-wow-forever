@@ -1901,6 +1901,63 @@ struct SnapRecyclePool
 // clear of shut doors (PathGenerator::SetClosedDoorCheck), so the tank stood at each of them until the run stalled (deadmines_full
 // 19 Nov: 62 s at the door to Sneed, 120 s at the door to Gilnid). A door a boss, a lever or a script opens has no such lock case
 // (Factory, Mast Room and Foundry Door: lock 85, no key at all) or is locked or unselectable, and stays shut to the bots as to players.
+// Quest -> the area triggers that credit it (areatrigger_involvedrelation and objectives with a trigger id, as ObjectMgr loaded them
+// trigger -> quests). Built once on first use; the stores are read-only after load.
+static std::unordered_map<uint32, std::vector<uint32>> const& QuestAreaTriggersByQuest()
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const byQuest = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> m;
+        for (AreaTriggerEntry const* at : sAreaTriggerStore)
+            if (at)
+                if (std::unordered_set<uint32> const* quests = sObjectMgr->GetQuestsForAreaTrigger(at->ID))
+                    for (uint32 q : *quests)
+                        m[q].push_back(at->ID);
+        return m;
+    }();
+    return byQuest;
+}
+
+// The area trigger the bot stands in that an open exploration objective in its quest log asks for, 0 = none: the same objectives
+// WorldSession::HandleAreaTriggerOpcode credits (type 10 with that trigger or -1, or a quest completed by its trigger).
+static uint32 InsideQuestAreaTrigger(Player const* p)
+{
+    auto const& byQuest = QuestAreaTriggersByQuest();
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const questId = p->GetQuestSlotQuestId(slot);
+        if (!questId || p->GetQuestStatus(questId) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+        auto const it = byQuest.find(questId);
+        auto inside = [&](uint32 triggerId) -> bool
+        {
+            AreaTriggerEntry const* at = sAreaTriggerStore.LookupEntry(triggerId);
+            return at && uint32(at->ContinentID) == p->GetMapId() && p->IsInAreaTrigger(at);
+        };
+        bool open = quest->HasFlag(QUEST_FLAGS_COMPLETION_AREA_TRIGGER);
+        for (QuestObjective const& obj : quest->Objectives)
+        {
+            if (obj.Type != QUEST_OBJECTIVE_AREATRIGGER || p->IsQuestObjectiveComplete(slot, quest, obj))
+                continue;
+            if (obj.ObjectID > 0)
+            {
+                if (inside(uint32(obj.ObjectID)))
+                    return uint32(obj.ObjectID);
+            }
+            else
+                open = true;
+        }
+        if (open && it != byQuest.end())
+            for (uint32 const triggerId : it->second)
+                if (inside(triggerId))
+                    return triggerId;
+    }
+    return 0;
+}
+
 static bool IsShutHandDoor(GameObject const* go)
 {
     if (go->GetGoType() != GAMEOBJECT_TYPE_DOOR || !go->isSpawned() || go->GetGoState() != GO_STATE_READY)
@@ -2021,6 +2078,54 @@ static bool IsListedKeyChest(Player const* p, GameObject const* go)
 // creature's spells are written as data; a script's own C++ casts are not known until it casts one (NearbyUnit::casting_spell_id,
 // SelfAoeRadiusOfSpell). Cached per entry: both are load-time data. Radii under 4 y (a melee swipe) or over 20 y (the whole room,
 // nowhere to step to) are left out.
+// Only an effect that hurts or holds whoever stands in it counts: damage, a drain, a knock back, or an aura that deals damage, roots,
+// stuns, fears, silences or slows. A stat debuff does neither. stockade_full_tanklead b58 (15 Dec): Defias Insurgent 1715's
+// Demoralizing Shout (13730, attack power down, 10 y) gave it a 10 y reach; the priest and the hunter kept stepping back out of it
+// while the tank fought Kam Deepfury and the Insurgent in the cell 17 y away (raid:area_attack_step against converge_to_fight, the
+// mage's crowd control from the same spot logged no line of sight), and the tank died with the priest at full mana and no heal on
+// him in his last 27 s.
+static bool SelfAoeEffectHurts(SpellEffectInfo const& eff)
+{
+    switch (eff.Effect)
+    {
+        case SPELL_EFFECT_SCHOOL_DAMAGE:
+        case SPELL_EFFECT_ENVIRONMENTAL_DAMAGE:
+        case SPELL_EFFECT_HEALTH_LEECH:
+        case SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL:
+        case SPELL_EFFECT_WEAPON_PERCENT_DAMAGE:
+        case SPELL_EFFECT_WEAPON_DAMAGE:
+        case SPELL_EFFECT_NORMALIZED_WEAPON_DMG:
+        case SPELL_EFFECT_POWER_BURN:
+        case SPELL_EFFECT_POWER_DRAIN:
+        case SPELL_EFFECT_KNOCK_BACK:
+            return true;
+        case SPELL_EFFECT_APPLY_AURA:
+            switch (eff.ApplyAuraName)
+            {
+                case SPELL_AURA_PERIODIC_DAMAGE:
+                case SPELL_AURA_PERIODIC_DAMAGE_PERCENT:
+                case SPELL_AURA_PERIODIC_LEECH:
+                case SPELL_AURA_PERIODIC_MANA_LEECH:
+                case SPELL_AURA_MOD_STUN:
+                case SPELL_AURA_MOD_ROOT:
+                case SPELL_AURA_MOD_ROOT_2:
+                case SPELL_AURA_MOD_FEAR:
+                case SPELL_AURA_MOD_CONFUSE:
+                case SPELL_AURA_MOD_CHARM:
+                case SPELL_AURA_MOD_POSSESS:
+                case SPELL_AURA_TRANSFORM:
+                case SPELL_AURA_MOD_SILENCE:
+                case SPELL_AURA_MOD_PACIFY_SILENCE:
+                case SPELL_AURA_MOD_DECREASE_SPEED:
+                    return true;
+                default:
+                    return false;
+            }
+        default:
+            return false;
+    }
+}
+
 static float SelfAoeRadiusOfSpell(uint32 spell_id)
 {
     SpellInfo const* si = spell_id ? sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE) : nullptr;
@@ -2029,7 +2134,7 @@ static float SelfAoeRadiusOfSpell(uint32 spell_id)
     float best = 0.f;
     for (SpellEffectInfo const& eff : si->GetEffects())
     {
-        if (!eff.IsEffect() || si->IsPositiveEffect(eff.EffectIndex))
+        if (!eff.IsEffect() || si->IsPositiveEffect(eff.EffectIndex) || !SelfAoeEffectHurts(eff))
             continue;
         SpellRadiusEntry const* re = nullptr;
         if (eff.TargetA.GetTarget() == TARGET_UNIT_SRC_AREA_ENEMY ||
@@ -2275,7 +2380,29 @@ std::unordered_map<uint32, std::vector<Hole>>& Holes()
                 holes[d.mapId].push_back(Hole{ d.spawnPoint.GetPositionX(), d.spawnPoint.GetPositionY(), d.spawnPoint.GetPositionZ() });
                 ++n;
             }
-        TC_LOG_INFO("playerbot.v2", "[fishing] {} fishing pool spawns on {} maps mark the water bots walk to", n, holes.size());
+        // The capitals have no fishing pools; their water is marked where live players' bobbers landed (live captures 1-11 Dec, 4,156
+        // bobbers seen, grouped into 20 y cells: the busiest cells per capital, mean x/y and median z of the bobbers in each). Bots of
+        // either side may fish there; idle:live_fish_walk sends capital bots to them.
+        struct CapitalWater { uint32 map; float x, y, z; };
+        static constexpr CapitalWater kCapitalWater[] = {
+            { 0, -8818.6f, 761.3f, 95.5f }, { 0, -8795.4f, 784.6f, 95.5f }, { 0, -8784.2f, 784.5f, 95.5f },   // Stormwind canals
+            { 0, -8773.5f, 764.6f, 95.5f }, { 0, -8767.3f, 765.7f, 95.5f }, { 0, -8718.9f, 557.6f, 95.5f },
+            { 0, -8738.8f, 521.6f, 95.5f }, { 0, -8716.2f, 703.0f, 95.5f }, { 0, -8764.5f, 778.5f, 95.5f },
+            { 0, -8705.9f, 573.9f, 95.5f }, { 0, -8818.1f, 773.3f, 95.5f }, { 0, -8836.4f, 753.3f, 95.5f },
+            { 1, 1991.2f, -4615.5f, 24.6f }, { 1, 1970.0f, -4642.6f, 24.6f }, { 1, 1980.5f, -4672.3f, 24.6f },   // Orgrimmar
+            { 0, -4658.6f, -1077.6f, 500.5f }, { 0, -4661.0f, -1098.4f, 500.5f },                                // Ironforge
+            { 0, 1658.5f, 97.9f, -64.5f }, { 0, 1592.8f, 272.9f, -64.5f }, { 0, 1723.8f, 146.0f, -64.5f },       // Undercity
+            { 0, 1742.1f, 174.8f, -64.5f },
+            { 1, 9852.5f, 2424.4f, 1313.7f }, { 1, 9832.9f, 2456.6f, 1313.7f }, { 1, 9822.0f, 2446.1f, 1313.7f }, // Darnassus
+            { 1, 9827.6f, 2455.0f, 1313.7f }, { 1, 9848.2f, 2421.2f, 1313.7f },
+        };
+        for (CapitalWater const& w : kCapitalWater)
+        {
+            holes[w.map].push_back(Hole{ w.x, w.y, w.z });
+            ++n;
+        }
+        TC_LOG_INFO("playerbot.v2", "[fishing] {} fishing pool spawns and capital fishing spots on {} maps mark the water bots walk to", n,
+            holes.size());
     });
     return holes;
 }
@@ -2654,10 +2781,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     snap->area.is_indoors  = !p->IsOutdoors();
     // Water survival: is_underwater = head submerged (drowning state),
     // not just feet wet. GetLiquidStatus has been updated by the engine
-    // every position-change tick, so this read is cheap. Surface Z comes
-    // from Map::GetWaterLevel which queries the liquid header at (x,y);
-    // 0 if no water (the rule gates on is_underwater, so 0 is never used
-    // when is_underwater=true).
+    // every position-change tick, so this read is cheap. Surface Z is the
+    // level of the liquid found at the bot (terrain or WMO water); 0 if no
+    // water (the rule gates on is_underwater).
     {
         // Re-query the liquid status with full LiquidData so we can
         // distinguish water from magma/slime by type. The cheaper
@@ -2681,9 +2807,11 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         snap->environment.is_underwater = (liquid & LIQUID_MAP_UNDER_WATER) != 0 && !hurts;
         // The core burns on any contact, floor within a tenth of the surface included (WATER_WALK): the Majordomo dais.
         snap->environment.is_in_damaging_liquid = (liquid & MAP_LIQUID_STATUS_IN_CONTACT) != 0 && hurts;
-        if (snap->environment.is_underwater && lqmap)
-            snap->environment.water_surface_z = lqmap->GetWaterLevel(
-                p->GetPhaseShift(), p->GetPositionX(), p->GetPositionY());
+        // The surface is the level of the liquid the bot is in, from the same query: Map::GetWaterLevel reads only the terrain grid's
+        // liquid, which a dungeon's water (a WMO's liquid) is not. In Blackfathom Deeps it gave no surface at all, idle:surface_to_breathe
+        // stopped the tank where it was, 6 y under, and it drowned (dungeon sweep 12 Dec, bfd_full_tanklead).
+        if (snap->environment.is_underwater && ld.level > INVALID_HEIGHT)
+            snap->environment.water_surface_z = ld.level;
         else
             snap->environment.water_surface_z = 0.0f;
         // The breath the server counts, whatever state the bot was in: a fight under water used it up as much as a swim does.
@@ -3889,7 +4017,9 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 return;
             w.guid           = item->GetGUID();
             w.temp_enchant   = item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT);
-            w.temp_remaining = Ms{ w.temp_enchant ? item->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) : 0u };
+            // The live count: the item's duration field only moves when the bot saves, so it read as the full 30 minutes until the
+            // imbue or poison ran out and the "under a minute left" refresh never came.
+            w.temp_remaining = Ms{ w.temp_enchant ? p->GetEnchantmentTimeLeft(item, TEMP_ENCHANTMENT_SLOT) : 0u };
         };
         fill_weapon(EQUIPMENT_SLOT_MAINHAND, cu.main_hand);
         fill_weapon(EQUIPMENT_SLOT_OFFHAND, cu.off_hand);
@@ -4277,6 +4407,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         if (bot_ai)
         {
             snap->holding_position = bot_ai->holding_position(snap->published_at_ms);
+            snap->tank_leads = bot_ai->tank_lead_engaged() && snap->instance_ctx.is_in_dungeon && !snap->instance_ctx.is_in_raid;
             auto const stance = bot_ai->owner_stance();
             snap->no_fight = stance == BotAI::OwnerStance::NoFight;
             snap->no_tag_stance = bot_ai->owner_passive() ||
@@ -5090,7 +5221,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // State_InCombat's skip_target filter can reject environmental
             // hazards that enter m_attackers via aura damage (e.g. Glubtok
             // Firewall Platters — encounter mechanics the bot can't kill).
-            u.no_xp_kill = !ac->CanGiveExperience();
+            u.no_xp_kill = !ac->CanGiveExperience() && !ac->GetVictim();   // one hitting somebody is no prop (nearby_enemies below)
             u.is_pacified = ac->HasUnitFlag(UNIT_FLAG_PACIFIED);
             u.damage_immune = TakesNoDamage(ac);
             // Uninteractible (NOT_SELECTABLE) attackers can never be acquired as a
@@ -5741,7 +5872,10 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
                 // NO_XP. Training dummies and other no-reward targets must
                 // never be grind-engaged (they don't die, grant nothing, and
                 // wedge the bot InCombat forever).
-                u.no_xp_kill = !c->CanGiveExperience();
+                // A no-XP creature that is hitting somebody is no prop, as with the PACIFIED template flag below: the Rookery Whelps
+                // a UBRS egg hatches give no XP and hit for ~500, and every bot rule passed them over (rookery r6, 13 Dec: the tank
+                // stood 25 s beside three whelps beating the player, "no mob of the group's fight in its scan", no_xp 1).
+                u.no_xp_kill = !c->CanGiveExperience() && !c->GetVictim();
                 // Robust, data-independent dummy catch: identify training /
                 // practice / test dummies by NAME and force no_xp_kill. Their
                 // NO_XP static flag is mis-authored on this realm (entry 44820's
@@ -8016,6 +8150,12 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             }
         }
     }
+
+    // ---- Exploration trigger the bot stands in ----
+    // Any quest in the log, not only the current objective: a companion follows its player into the Jasperlode Mine and never runs
+    // the quest walk, yet its own quest asks for the mine as much as the player's does. The server credits only the character whose
+    // client said it walked in (WorldSession::HandleAreaTriggerOpcode), so idle:area_trigger_enter says it for the bot.
+    snap->quest_log.inside_quest_areatrigger = InsideQuestAreaTrigger(p);
 
     // ---- Stuck-by-terrain tracker update ----
     // Detects bots wedged on geometry pursuing an unreachable target. Per-bot

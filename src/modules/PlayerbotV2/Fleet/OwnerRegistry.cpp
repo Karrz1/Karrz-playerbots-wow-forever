@@ -639,12 +639,20 @@ OwnerRegistry::SquadState OwnerRegistry::SquadStateFromFields(Field const* f)
     out.follow_distance  = f[2].GetFloat();
     out.owner_verbose    = f[3].GetBool();
     out.owner_orders     = f[4].GetUInt8();
+    out.formation_spacing = std::min<uint8>(f[5].GetUInt8(), 2);
+    out.spacing_yards     = std::clamp(f[6].GetFloat(), 0.f, 20.f);
     return out;
 }
 
 void OwnerRegistry::SaveOwnerOrders(BotId bot, uint8 orders) const
 {
     Db().DirectPExecute("UPDATE playerbot_v2_character SET owner_orders = {} WHERE character_guid_low = {}", uint32(orders), bot);
+}
+
+void OwnerRegistry::SaveFormationSpacing(BotId bot, uint8 preset, float yards) const
+{
+    Db().DirectPExecute("UPDATE playerbot_v2_character SET formation_spacing = {}, spacing_yd = {:.2f} WHERE character_guid_low = {}",
+        uint32(std::min<uint8>(preset, 2)), std::clamp(yards, 0.f, 20.f), bot);
 }
 
 void OwnerRegistry::SaveSquadState(BotId bot, SquadState const& s) const

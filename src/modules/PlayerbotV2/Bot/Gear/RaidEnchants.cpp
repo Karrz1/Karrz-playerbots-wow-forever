@@ -6,6 +6,7 @@
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "Log.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "RaidLoadout.h"
 #include "SharedDefines.h"
@@ -35,9 +36,35 @@ uint32 EnchantIdOfSpell(SpellInfo const* si)
     return 0;
 }
 
+// The enchantment a formula item teaches: its item spells, or the spell a learning spell of it teaches (a recipe carries the generic learning
+// spell and the taught spell as its two effects).
+uint32 EnchantIdOfFormula(uint32 item_entry)
+{
+    ItemTemplate const* tpl = sObjectMgr->GetItemTemplate(item_entry);
+    if (!tpl)
+        return 0;
+    for (ItemEffectEntry const* eff : tpl->Effects)
+    {
+        SpellInfo const* si = eff ? sSpellMgr->GetSpellInfo(uint32(eff->SpellID), DIFFICULTY_NONE) : nullptr;
+        if (!si)
+            continue;
+        if (uint32 const id = EnchantIdOfSpell(si))
+            return id;
+        for (SpellEffectInfo const& e : si->GetEffects())
+            if (e.Effect == SPELL_EFFECT_LEARN_SPELL && e.TriggerSpell)
+                if (SpellInfo const* taught = sSpellMgr->GetSpellInfo(e.TriggerSpell, DIFFICULTY_NONE))
+                    if (uint32 const id = EnchantIdOfSpell(taught))
+                        return id;
+    }
+    return 0;
+}
+
 // Highest-id spell of that exact name with a permanent enchant effect.
 uint32 ResolveEnchantId(std::string const& name)
 {
+    // "@274393": the enchant the formula item of that entry teaches, for the vendor formulas whose spell names the item names do not give.
+    if (!name.empty() && name[0] == '@')
+        return EnchantIdOfFormula(uint32(std::strtoul(name.c_str() + 1, nullptr, 10)));
     // "#24161": the enchanting spell by id, for the Zandalar enchants whose names the client data shares between spells (the wish lists the name after it).
     if (!name.empty() && name[0] == '#')
     {
@@ -176,19 +203,22 @@ uint32 ApplyRaidEnchants(Player* p, uint16 spec)
         ItemTemplate const* tpl = item->GetTemplate();
         if (!tpl)
             continue;
-        // Weapon enchants go on weapons only (a shield or held-in-off-hand item takes none of them); shield enchants on shields only.
+        // Weapon enchants go on weapons only, shield enchants on shields only, "Enchant Off Hand" on held-in-off-hand items only
+        // (RaidLoadout.h HandItemOfEnchant). A hand slot whose item no candidate fits keeps what it has.
         bool const weapon_slot = w.slot == Loadout::SLOT_MAINHAND || w.slot == Loadout::SLOT_OFFHAND;
-        bool const wants_shield = w.names.starts_with("Enchant Shield");
-        if (weapon_slot && !wants_shield && tpl->GetClass() != ITEM_CLASS_WEAPON)
+        Loadout::HandItem const hand = tpl->GetInventoryType() == INVTYPE_SHIELD ? Loadout::HandItem::Shield
+            : tpl->GetInventoryType() == INVTYPE_HOLDABLE ? Loadout::HandItem::Held : Loadout::HandItem::Weapon;
+        if (weapon_slot && hand == Loadout::HandItem::Weapon && tpl->GetClass() != ITEM_CLASS_WEAPON)
             continue;
-        if (wants_shield && tpl->GetInventoryType() != INVTYPE_SHIELD)
+        auto const fits = [&](std::string_view n) { return !weapon_slot || Loadout::HandItemOfEnchant(n) == hand; };
+        if (Loadout::FirstKnown(w.names, fits).empty())
             continue;
         // "Enchant 2H Weapon" enchants go on two-handers only.
         bool const two_hand = tpl->GetInventoryType() == INVTYPE_2HWEAPON;
         bool any_known = false;
         std::string_view const name = Loadout::FirstKnown(w.names, [&](std::string_view n)
         {
-            if ((!two_hand && n.starts_with("Enchant 2H")) || ResolveEnchantId(std::string(n)) == 0)
+            if (!fits(n) || (!two_hand && n.starts_with("Enchant 2H")) || ResolveEnchantId(std::string(n)) == 0)
                 return false;
             any_known = true;
             return Loadout::EnchantAllowed(n, tier);

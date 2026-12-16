@@ -197,7 +197,7 @@ TEST_CASE("Golemagg's script names him alone; the Core Ragers are never the focu
 
 // ---- Majordomo, version B ----
 
-TEST_CASE("Majordomo: only the owner's skull is hit, and he is never the focus", "[ClassicRaidFightScript]")
+TEST_CASE("Majordomo: the owner's skull is hit, else the kill order, and he is never the focus", "[ClassicRaidFightScript]")
 {
     constexpr uint32_t kMajordomo = 12018, kHealer = 11663, kElite = 11664;
     Fight const* f = FightFor(kMc, kMajordomo);
@@ -207,7 +207,12 @@ TEST_CASE("Majordomo: only the owner's skull is hit, and he is never the focus",
     CHECK(FightFor(kMc, kElite) == f);
     CHECK(f->startWaitMs == Playerbot::kRaidBossOpenWaitMs);
     Enemy const all[] = { E(1, kMajordomo, 100.f), E(2, kElite, 50.f), E(3, kElite, 100.f), E(4, kHealer, 100.f), E(5, kHealer, 80.f) };
-    CHECK(PickFocus(*f, all, 5, 0, 0) == 0);              // no skull: nobody is hit, however hurt
+    CHECK(PickFocus(*f, all, 5, 0, 0) == 5);              // no skull: the kill order, the Healers first, the most hurt one (row 502)
+    CHECK(PickFocus(*f, all, 5, 0, 4) == 4);              // ... and the last pick is kept while it is in the first rank
+    Enemy const elites[] = { E(1, kMajordomo, 100.f), E(2, kElite, 50.f), E(3, kElite, 100.f), E(4, kHealer, 100.f, false) };
+    CHECK(PickFocus(*f, elites, 4, 0, 0) == 2);           // a sheeped Healer is not taken: the Elites, the most hurt one
+    Enemy const boss_only[] = { E(1, kMajordomo, 100.f) };
+    CHECK(PickFocus(*f, boss_only, 1, 0, 0) == 0);        // never Majordomo himself
     CHECK(PickFocus(*f, all, 5, 4, 5) == 4);              // the skull, not the last pick
     Enemy const sheeped[] = { E(1, kMajordomo, 100.f), E(4, kHealer, 100.f, false), E(5, kHealer, 80.f) };
     CHECK(PickFocus(*f, sheeped, 3, 4, 0) == 0);          // a skull that cannot be hit is not replaced by another

@@ -52,6 +52,7 @@
 #include "Log.h"
 #include "Loot.h"
 #include "LootMgr.h"
+#include "LossOfControl.h"
 #include "Map.h"
 #include "MiscPackets.h"
 #include "MotionMaster.h"
@@ -3155,6 +3156,22 @@ void Spell::EffectInterruptCast()
                 int32 duration = m_spellInfo->GetDuration();
                 duration = unitTarget->ModSpellDuration(m_spellInfo, unitTarget, duration, false, 1 << effectInfo->EffectIndex);
                 unitTarget->GetSpellHistory()->LockSpellSchool(curSpellInfo->GetSchoolMask(), Milliseconds(duration));
+                // Classic 1.60: the "<school> locked" loss-of-control alert, sent like live to everyone who sees the player (sniffs
+                // 2026-12-11: Counterspell 2139 with mechanic 26 interrupt, Kick 1769 / Spell Lock 19647 / Earth Shock 10414 with 0, the
+                // school mask of the interrupted spell, duration = time left at the hit)
+                if (unitTarget->GetTypeId() == TYPEID_PLAYER && duration > 0)
+                {
+                    WorldPackets::Spells::AddLossOfControl lossOfControl;
+                    lossOfControl.Victim = unitTarget->GetGUID();
+                    lossOfControl.SpellID = m_spellInfo->Id;
+                    lossOfControl.Caster = m_caster->GetGUID();
+                    lossOfControl.Duration = duration;
+                    lossOfControl.DurationRemaining = duration;
+                    lossOfControl.LockoutSchoolMask = curSpellInfo->GetSchoolMask();
+                    lossOfControl.LocType = LossOfControl::TYPE_SCHOOL_INTERRUPT;
+                    lossOfControl.Mechanic = uint8(m_spellInfo->GetEffectMechanic(effectInfo->EffectIndex));
+                    unitTarget->SendMessageToSet(lossOfControl.Write(), true);
+                }
                 std::ranges::find(m_UniqueTargetInfo, unitTarget->GetGUID(), &TargetInfo::TargetGUID)->ProcHitMask |= PROC_HIT_INTERRUPT;
                 SendSpellInterruptLog(unitTarget, curSpellInfo->Id);
                 unitTarget->InterruptSpell(CurrentSpellTypes(i), false, false, SPELL_FAILED_INTERRUPTED_COMBAT, SPELL_FAILED_DONT_REPORT, m_caster->GetGUID());

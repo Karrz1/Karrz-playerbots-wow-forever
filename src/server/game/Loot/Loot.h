@@ -323,6 +323,9 @@ struct TC_GAME_API Loot
     void SetDungeonEncounterId(uint32 dungeonEncounterId) { _dungeonEncounterId = dungeonEncounterId; }
 
     bool isLooted() const { return gold == 0 && unlootedCount == 0; }
+    // isLooted, but money and shares that only bot players (WorldSession::IsBot) may take are not counted: a player's skinning is not
+    // held up by a party bot's quest drop or a world bot's kill that the bot never loots. Without a bot module this is isLooted.
+    bool IsLootedExceptBotShares() const;
     bool IsChanged() const { return _changed; }
 
     void NotifyLootList(Map const* map) const;

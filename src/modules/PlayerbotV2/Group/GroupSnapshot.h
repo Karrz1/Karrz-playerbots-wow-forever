@@ -57,6 +57,8 @@ struct GroupMemberSummary
     // Sitting with a drink (a food-and-drink or drink aura) right now. The tank leading a player's five-man waits for a member who sat
     // down to drink, bot or player, until the drink is done (Classic::LedMemberHoldsPull, bug 648). Kept in instances only.
     bool                   is_drinking = false;
+    // A tank the human leader sent to pull (GroupControl::SentPullActive): its fight is the group's however far it stands from him.
+    bool                   sent_to_pull = false;
     bool                   is_mounted = false;
     bool                   in_flight = false;   // on a taxi flight (Player::IsInFlight)
     // The ship or zeppelin the member rides (a type-15 Transport), empty when on none. His bots do not chase him on the ground

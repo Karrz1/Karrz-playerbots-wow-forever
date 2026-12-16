@@ -535,8 +535,10 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         {
             switch (GetClass())
             {
+                // Live Forever (hunter create blocks, levels 34-47, no buffs): ranged attack power is exactly 2 per level plus 2 per
+                // Agility minus 20 (level 40 with 221 Agility: 502); 1 per Agility minus 10 gave 291
                 case CLASS_HUNTER:
-                    val2 = level * 2.0f + agility - 10.0f;
+                    val2 = level * 2.0f + agility * 2.0f - 20.0f;
                     break;
                 case CLASS_ROGUE:
                 case CLASS_WARRIOR:
@@ -932,6 +934,10 @@ void Player::UpdateDodgePercentage()
 {
     float diminishing = 0.0f, nondiminishing = 0.0f;
     GetDodgeFromAgility(diminishing, nondiminishing);
+    // The Agility tooltip's dodge: live sends the dodge from Agility as a fraction (a level 60 rogue with 209 Agility: 0.1442, the
+    // 14.42% our rate gives; hunters 0.10-0.15, sniffs 2026-12-01 to 12-11). Never set before, so the tooltip said +0% (GitHub #60).
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::DodgePercentageFromAttribute),
+        nondiminishing / 100.0f);
     // Classic 1.60 (vanilla, VMaNGOS): base dodge of the class
     nondiminishing += GetClassicBaseCritAndDodge();
     // Classic 1.60: 0.04% per point of defense skill above / below the level maximum
@@ -1007,13 +1013,15 @@ void Player::UpdateArmorPenetration(int32 amount)
 // +hit auras and gear only
 // Classic 1.60: the +hit auras (SPELL_AURA_MOD_HIT_CHANCE: Precision, Surefooted, gear) count in Unit::MeleeSpellMissChance, not here.
 // The character sheet reads UiHitModifier (GetHitModifier), UiRangedHitModifier (GetRangedHitModifier) and UiSpellHitModifier, which
-// nothing set: it showed no hit with Precision, Surefooted and +hit gear (player reports). They get the totals the combat rolls use
-// (Unit::MeleeSpellMissChance: the rating of the attack type plus every SPELL_AURA_MOD_HIT_CHANCE).
+// nothing set: it showed no hit with Precision and Surefooted (player reports). The sheet shows GetCombatRatingBonus(CR_HIT_*), which
+// the client works out from CombatRatings itself, plus these modifiers, so they carry the +hit auras only, never the rating: live
+// sends a level 60 rogue with 17 hit rating (CombatRatings 5-7) and Precision modifiers 3, 3, 0, 3 (sniffs 2026-12-02 to 12-11), and
+// with the rating in them too the sheet showed gear hit twice (GitHub #60: Beastslayer's Trident 1.6% shown as 3.2%).
 void Player::UpdateMeleeHitChances()
 {
     m_modMeleeHitChance = GetRatingBonusValue(CR_HIT_MELEE);
     SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiHitModifier),
-        m_modMeleeHitChance + GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
+        GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
 
     // WoW Forever: pets inherit owner hit through the scaling aura
     if (Pet* pet = GetPet())
@@ -1024,7 +1032,7 @@ void Player::UpdateRangedHitChances()
 {
     m_modRangedHitChance = GetRatingBonusValue(CR_HIT_RANGED);
     SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiRangedHitModifier),
-        m_modRangedHitChance + GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
+        GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
 
     if (Pet* pet = GetPet())
         pet->RecalculateOwnerScalingAuras();
@@ -1032,9 +1040,9 @@ void Player::UpdateRangedHitChances()
 
 void Player::UpdateSpellHitChances()
 {
-    m_modSpellHitChance = GetTotalAuraModifier(SPELL_AURA_MOD_SPELL_HIT_CHANCE);
-    m_modSpellHitChance += GetRatingBonusValue(CR_HIT_SPELL);
-    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiSpellHitModifier), m_modSpellHitChance);
+    float spellHitFromAuras = GetTotalAuraModifier(SPELL_AURA_MOD_SPELL_HIT_CHANCE);
+    m_modSpellHitChance = spellHitFromAuras + GetRatingBonusValue(CR_HIT_SPELL);
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiSpellHitModifier), spellHitFromAuras);
 
     if (Pet* pet = GetPet())
         pet->RecalculateOwnerScalingAuras();

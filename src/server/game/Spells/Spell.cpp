@@ -46,6 +46,7 @@
 #include "Log.h"
 #include "Loot.h"
 #include "LootMgr.h"
+#include "LossOfControl.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -3382,7 +3383,13 @@ void Spell::DoSpellEffectHit(Unit* unit, SpellEffectInfo const& spellEffectInfo,
                     }
 
                     if (refresh)
+                    {
                         hitInfo.HitAura->AddStaticApplication(unit, aura_effmask);
+                        // Classic 1.60: a refreshed crowd-control aura restarts the loss-of-control alert with its new time (a new
+                        // aura sends it from Unit::_ApplyAura; here the duration above already has diminishing returns in it)
+                        if (AuraApplication const* aurApp = hitInfo.HitAura->GetApplicationOfTarget(unit->GetGUID()))
+                            LossOfControl::SendAuraUpdate(aurApp, aurApp->GetEffectMask());
+                    }
                 }
             }
             else
@@ -6151,8 +6158,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
     if (m_caster->GetTypeId() == TYPEID_PLAYER && VMAP::VMapFactory::createOrGetVMapManager()->isLineOfSightCalcEnabled())
     {
+        // Classic.ShapeshiftIndoorsRules: default 1 (enabled/restrict) keeps Vanilla behaviour,
+        // shapeshift forms are refused indoors; 0 allows them indoors
+        bool const allowShapeshiftIndoors = !sWorld->getBoolConfig(CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES);
+        // Shapeshift spells either apply SPELL_AURA_MOD_SHAPESHIFT directly (Bear Form, Cat Form, …)
+        // or are dummy spells like Travel Form (783) that carry stance requirements instead
+        bool const isShapeshiftSpell = m_spellInfo->HasAura(SPELL_AURA_MOD_SHAPESHIFT) ||
+            (m_spellInfo->Stances | m_spellInfo->StancesNot) != 0;
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_OUTDOORS) &&
-            !m_caster->IsOutdoors())
+            !m_caster->IsOutdoors() &&
+            !(allowShapeshiftIndoors && isShapeshiftSpell))
             return SPELL_FAILED_ONLY_OUTDOORS;
 
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_INDOORS) &&
@@ -6737,8 +6752,12 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                     return SPELL_FAILED_TARGET_UNSKINNABLE;
 
                 Creature* creature = m_targets.GetUnitTarget()->ToCreature();
-                Loot* loot = creature->GetLootForPlayer(m_caster->ToPlayer());
-                if (loot && (!loot->isLooted() || loot->loot_type == LOOT_SKINNING))
+                Player* skinner = m_caster->ToPlayer();
+                Loot* loot = creature->GetLootForPlayer(skinner);
+                // Loot only bots may take (a party bot's own quest drop, a world bot's kill it never looted) does not hold up a player's
+                // skinning; once skinned, that loot is gone as with any skinned corpse. A bot skinning still waits for every share.
+                bool const skinnerIsBot = skinner->GetSession() && skinner->GetSession()->IsBot();
+                if (loot && (loot->loot_type == LOOT_SKINNING || !(skinnerIsBot ? loot->isLooted() : loot->IsLootedExceptBotShares())))
                     return SPELL_FAILED_TARGET_NOT_LOOTED;
 
                 break;

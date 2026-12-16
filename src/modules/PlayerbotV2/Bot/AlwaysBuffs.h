@@ -47,6 +47,20 @@ constexpr uint8 kAlwaysBuffMinLevel = 58;
 // Also under Playerbot.AlwaysBuffs: gear is kept whole (durability back to full, no repair bill) and a bot never has less gold than this.
 constexpr int32 kAlwaysGoldFloor = 200;   // gold: enough for any trainer
 
+// Playerbot.World.LiveGold: a free world bot's floor by its level instead (level^2 / 12 gold: 8 at 10, 33 at 20, 75 at 30, 133 at 40,
+// 300 at 60), roughly what players of that level carry, so a level 15 bot no longer buys like a rich 60. It also keeps no more than
+// five times that (at least floor + 50 g): gold over it is taken back at the same upkeep.
+inline unsigned long long LiveGoldFloorCopper(unsigned level)
+{
+    unsigned long long const gold = level * level / 12u;
+    return (gold < 1u ? 1u : gold) * 10000ull;
+}
+inline unsigned long long LiveGoldCeilingCopper(unsigned level)
+{
+    unsigned long long const f = LiveGoldFloorCopper(level);
+    return f * 5u > f + 500000ull ? f * 5u : f + 500000ull;
+}
+
 // World buffs every role gets.
 constexpr AlwaysAura kWorldBuffs[] = {
     { AlwaysKind::Spell, 22888, "Rallying Cry of the Dragonslayer", false, true },

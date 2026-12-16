@@ -11,8 +11,13 @@
 #include "DB2Stores.h"           // sItemSetStore: tier set pieces
 #include "ItemTemplate.h"
 #include "Player.h"
+#include "Item.h"
+#include "ItemBonusMgr.h"
+#include "ClassicSpec.h"         // EffectiveSpecId: the suffix fits the spec the bot plays
 #include "PlayerbotAPI.h"  // IsItemRenderableInSlot — the renderability gate
 #include "Log.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "World.h"
 #include "Config.h"
 #include "DatabaseEnv.h"         // the holiday loot conditions (Bots.HolidayClothes)
@@ -215,6 +220,12 @@ namespace Playerbot::V2::Gear {
 
 namespace {
 
+// The seed of a bot's random-suffix choice for one item: the same bot keeps the same suffix on the same piece.
+uint64 SuffixSeed(uint64 bot_id, uint32 entry)
+{
+    return (bot_id * 0x9E3779B97F4A7C15ull ^ uint64(entry) * 0xC2B2AE3D27D4EB4Full) >> 7;
+}
+
 // Equipment slot indices we generate for. Bag slots (19-22) come from the
 // starter kit, not from gear generation. Tabard/Body/Shirt are cosmetic
 // and skipped.
@@ -258,6 +269,44 @@ constexpr bool ResistGearSlot(uint8 slot)
 // two drift apart.
 using ::Playerbot::Gear::PreferredArmorForClass;
 
+// Class weapon proficiency, bit = ItemSubclassWeapon value (see the index in Initialize, audit B15).
+uint32 WeaponMaskForClass(uint8 c)
+{
+    constexpr uint32 AXE=1u<<0, AXE2=1u<<1, BOW=1u<<2, GUN=1u<<3,
+        MACE=1u<<4, MACE2=1u<<5, POLEARM=1u<<6, SWORD=1u<<7,
+        SWORD2=1u<<8, GLAIVE=1u<<9, STAFF=1u<<10, FIST=1u<<13,
+        DAGGER=1u<<15, THROWN=1u<<16, XBOW=1u<<18, WAND=1u<<19;
+    switch (c)
+    {
+        case 1:  return AXE|AXE2|MACE|MACE2|POLEARM|SWORD|SWORD2|STAFF|DAGGER|FIST|BOW|GUN|XBOW|THROWN; // Warrior
+        case 2:  return AXE|AXE2|MACE|MACE2|POLEARM|SWORD|SWORD2;                   // Paladin
+        case 3:  return BOW|GUN|XBOW|AXE|AXE2|SWORD|SWORD2|POLEARM|STAFF|DAGGER|FIST; // Hunter
+        case 4:  return DAGGER|SWORD|AXE|MACE|FIST|BOW|GUN|XBOW|THROWN;             // Rogue
+        case 5:  return MACE|DAGGER|STAFF|WAND;                                     // Priest
+        case 6:  return AXE|AXE2|MACE|MACE2|SWORD|SWORD2|POLEARM;                   // Death Knight
+        case 7:  return AXE|AXE2|MACE|MACE2|STAFF|DAGGER|FIST;                      // Shaman
+        case 8:  return DAGGER|SWORD|STAFF|WAND;                                    // Mage
+        case 9:  return DAGGER|SWORD|STAFF|WAND;                                    // Warlock
+        case 10: return FIST|AXE|MACE|SWORD|STAFF|POLEARM;                          // Monk
+        case 11: return MACE|MACE2|STAFF|DAGGER|FIST|POLEARM;                       // Druid
+        case 12: return GLAIVE|SWORD|AXE|FIST;                                      // Demon Hunter
+        case 13: return DAGGER|FIST|MACE|SWORD|AXE|STAFF;                           // Evoker
+        default: return 0;
+    }
+}
+
+// Classic relics go in the ranged slot, one kind per class: librams for paladins, idols for druids, totems for shamans.
+bool RelicFitsClass(uint32 subclass, uint8 cls)
+{
+    switch (subclass)
+    {
+        case ITEM_SUBCLASS_ARMOR_LIBRAM: return cls == CLASS_PALADIN;
+        case ITEM_SUBCLASS_ARMOR_IDOL:   return cls == CLASS_DRUID;
+        case ITEM_SUBCLASS_ARMOR_TOTEM:  return cls == CLASS_SHAMAN;
+        default:                         return false;
+    }
+}
+
 // Quick "is armor inventory type"
 bool IsArmorSlot(uint8 slot)
 {
@@ -298,7 +347,7 @@ bool InventoryTypeFitsSlot(uint8 slot, uint8 inv)
         case EQUIPMENT_SLOT_OFFHAND:   return inv == INVTYPE_WEAPON || inv == INVTYPE_WEAPONOFFHAND
                                            || inv == INVTYPE_SHIELD || inv == INVTYPE_HOLDABLE;
         case EQUIPMENT_SLOT_RANGED:    return inv == INVTYPE_RANGED || inv == INVTYPE_RANGEDRIGHT
-                                           || inv == INVTYPE_THROWN;
+                                           || inv == INVTYPE_THROWN || inv == INVTYPE_RELIC;
         default:                       return false;
     }
 }
@@ -491,6 +540,7 @@ void Initialize()
 {
     if (g_initialized) return;
     g_initialized = true;
+    ::Playerbot::Gear::LoadRandomSuffixOptions();
 
     auto const& store = sObjectMgr->GetItemTemplateStore();
     uint32 examined = 0, indexed = 0, skipped_unrenderable = 0;
@@ -558,7 +608,8 @@ void Initialize()
             case INVTYPE_WEAPONMAINHAND: target_slot = EQUIPMENT_SLOT_MAINHAND; break;
             case INVTYPE_RANGED:
             case INVTYPE_RANGEDRIGHT:
-            case INVTYPE_THROWN:      target_slot = EQUIPMENT_SLOT_RANGED; break;
+            case INVTYPE_THROWN:
+            case INVTYPE_RELIC:       target_slot = EQUIPMENT_SLOT_RANGED; break;   // Classic: librams, idols, totems
             case INVTYPE_WEAPONOFFHAND:
             case INVTYPE_SHIELD:
             case INVTYPE_HOLDABLE:    target_slot = EQUIPMENT_SLOT_OFFHAND; break;
@@ -603,29 +654,6 @@ void Initialize()
         // DHs, 14% of Evokers) fought BARE-HANDED — a bigger DPS loss than
         // every rotation bug combined; weapon-requiring abilities hard-
         // failed with SPELL_FAILED_EQUIPPED_ITEM_CLASS (audit B15).
-        auto weapon_mask_for_class = [](uint8 c) -> uint32 {
-            constexpr uint32 AXE=1u<<0, AXE2=1u<<1, BOW=1u<<2, GUN=1u<<3,
-                MACE=1u<<4, MACE2=1u<<5, POLEARM=1u<<6, SWORD=1u<<7,
-                SWORD2=1u<<8, GLAIVE=1u<<9, STAFF=1u<<10, FIST=1u<<13,
-                DAGGER=1u<<15, THROWN=1u<<16, XBOW=1u<<18, WAND=1u<<19;
-            switch (c)
-            {
-                case 1:  return AXE|AXE2|MACE|MACE2|POLEARM|SWORD|SWORD2|STAFF|DAGGER|FIST|BOW|GUN|XBOW|THROWN; // Warrior
-                case 2:  return AXE|AXE2|MACE|MACE2|POLEARM|SWORD|SWORD2;                   // Paladin
-                case 3:  return BOW|GUN|XBOW|AXE|AXE2|SWORD|SWORD2|POLEARM|STAFF|DAGGER|FIST; // Hunter
-                case 4:  return DAGGER|SWORD|AXE|MACE|FIST|BOW|GUN|XBOW|THROWN;             // Rogue
-                case 5:  return MACE|DAGGER|STAFF|WAND;                                     // Priest
-                case 6:  return AXE|AXE2|MACE|MACE2|SWORD|SWORD2|POLEARM;                   // Death Knight
-                case 7:  return AXE|AXE2|MACE|MACE2|STAFF|DAGGER|FIST;                      // Shaman
-                case 8:  return DAGGER|SWORD|STAFF|WAND;                                    // Mage
-                case 9:  return DAGGER|SWORD|STAFF|WAND;                                    // Warlock
-                case 10: return FIST|AXE|MACE|SWORD|STAFF|POLEARM;                          // Monk
-                case 11: return MACE|MACE2|STAFF|DAGGER|FIST|POLEARM;                       // Druid
-                case 12: return GLAIVE|SWORD|AXE|FIST;                                      // Demon Hunter
-                case 13: return DAGGER|FIST|MACE|SWORD|AXE|STAFF;                           // Evoker
-                default: return 0;
-            }
-        };
         // For each class, check if it can wear this item.
         for (uint8 cls = 1; cls < MAX_CLASSES; ++cls)
         {
@@ -637,11 +665,14 @@ void Initialize()
             if (tpl.GetClass() == ITEM_CLASS_WEAPON)
             {
                 const uint32 sub = tpl.GetSubClass();
-                if (sub > 31 || !(weapon_mask_for_class(cls) & (1u << sub)))
+                if (sub > 31 || !(WeaponMaskForClass(cls) & (1u << sub)))
                     continue;
             }
             // Shields: Warrior / Paladin / Shaman only.
             if (inv == INVTYPE_SHIELD && cls != 1 && cls != 2 && cls != 7)
+                continue;
+            // Relics: only the class's own kind (paladins, druids and shamans went without one: the slot table had no relic).
+            if (inv == INVTYPE_RELIC && !RelicFitsClass(tpl.GetSubClass(), cls))
                 continue;
 
             // For armor slots, filter by class's preferred armor type.
@@ -750,7 +781,29 @@ bool ShieldGoesOnShieldTank(uint16 spec, uint8 slot, uint32 bag_entry, uint32 wo
 
 int32 LiveRaidIlvlCap() { return RaidIlvlCap(); }
 bool GearQualityAllowed(ItemTemplate const* tpl) { return tpl && int32(tpl->GetQuality()) <= MaxGearQuality(); }
+bool GearQualityAllowed(ItemTemplate const* tpl, GearGenerationContext const& ctx)
+{
+    static int32 const owned_cap_quality =
+        std::clamp(sConfigMgr->GetIntDefault("Playerbot.Gear.Owned.CapMaxQuality", Owned::kDefaultOwnedCapQuality, true), 2, 7);
+    int32 const ceiling = Owned::QualityCeiling(ctx.world_bot(), ctx.level >= MaxPlayerLevel(), MaxGearQuality(), owned_cap_quality);
+    return tpl && int32(tpl->GetQuality()) <= ceiling;
+}
 bool LiveGearPoolOn() { return LivePoolOn(); }
+
+bool BlockedByTwinSlot(Player const* p, uint8 slot, ItemTemplate const* tpl)
+{
+    uint8 const twin = slot == EQUIPMENT_SLOT_FINGER1 ? EQUIPMENT_SLOT_FINGER2 : slot == EQUIPMENT_SLOT_FINGER2 ? EQUIPMENT_SLOT_FINGER1
+                     : slot == EQUIPMENT_SLOT_TRINKET1 ? EQUIPMENT_SLOT_TRINKET2 : slot == EQUIPMENT_SLOT_TRINKET2 ? EQUIPMENT_SLOT_TRINKET1 : 0xFF;
+    if (!p || !tpl || twin == 0xFF)
+        return false;
+    Item const* worn = p->GetItemByPos(INVENTORY_SLOT_BAG_0, twin);
+    ItemTemplate const* wtpl = worn ? worn->GetTemplate() : nullptr;
+    if (!wtpl)
+        return false;
+    if (wtpl->GetId() == tpl->GetId() && tpl->HasFlag(ITEM_FLAG_UNIQUE_EQUIPPABLE))
+        return true;
+    return SharesSingleEquipLimit(tpl, wtpl);
+}
 int32 LiveWorldIlvlCap() { return WorldIlvlCap(); }
 
 bool OwnedLevelGearActive(uint8 level, ::Playerbot::Pool::BotRole role)
@@ -779,6 +832,12 @@ int32 OwnedOwnerSlack()
 }
 
 int32 OwnedConfiguredCap() { return RaidIlvlCap(); }
+
+int32 OwnedCapFloor()
+{
+    static int32 const floor = std::clamp(sConfigMgr->GetIntDefault("Playerbot.Gear.Owned.CapFloor", Owned::kRaidReadyFloor, true), 0, 200);
+    return floor;
+}
 
 int32 OwnedSlotScore(ItemTemplate const* tpl, uint8 cls, uint16 spec, uint8 level, uint8 slot)
 {
@@ -1144,12 +1203,32 @@ struct LivePickRules
     ItemTemplate const* mainhand = nullptr;    // the main hand picked so far
 };
 
+// Pool pieces the last PickLivePiece call passed over as off-role (the [gear_role] line reports it).
+thread_local uint32 t_live_off_role_skips = 0;
+
+// The stat types a piece carries, "4 7" for strength and stamina (ItemModType numbers), with its random suffix's stats when it
+// has one, for the [gear_role] line.
+std::string PieceStatTypes(ItemTemplate const* tpl, uint32 suffix)
+{
+    std::string out;
+    auto add = [&out](int32 t) { if (!out.empty()) out += ' '; out += std::to_string(t); };
+    for (uint32 i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
+        if (tpl->GetStatModifierBonusStat(i) >= 0 && tpl->GetStatPercentEditor(i))
+            add(tpl->GetStatModifierBonusStat(i));
+    if (suffix)
+        for (ItemBonusEntry const* bonus : ItemBonusMgr::GetItemBonuses(suffix))
+            if (bonus->Type == ITEM_BONUS_STAT && bonus->Value[1] > 0)
+                add(bonus->Value[0]);
+    return out.empty() ? "none" : out;
+}
+
 // One piece for the slot from the live pool, at random weighted by how many outfits it was seen in (times the armour share
 // LevellingArmorFactor gives the bot's class, so a warrior mostly wears mail like the warriors of its level do). The roll is
 // fixed per bot, slot and level: a regear at the same level puts on the same piece, a level up rolls again. nullptr when no
 // pool piece fits.
 ItemTemplate const* PickLivePiece(GearGenerationContext const& ctx, uint8 slot, LivePickRules const& rules)
 {
+    t_live_off_role_skips = 0;
     if (slot >= EQUIPMENT_SLOT_END)
         return nullptr;
     struct Option { ItemTemplate const* tpl; double weight; };
@@ -1158,7 +1237,7 @@ ItemTemplate const* PickLivePiece(GearGenerationContext const& ctx, uint8 slot, 
     for (LivePool::Piece const& piece : LivePoolBySlot()[slot])
     {
         ItemTemplate const* tpl = sObjectMgr->GetItemTemplate(piece.entry);
-        if (!tpl || !GearQualityAllowed(tpl) || tpl->GetQuality() < ITEM_QUALITY_UNCOMMON || ::Playerbot::Gear::IsPvpItem(tpl))
+        if (!tpl || !GearQualityAllowed(tpl, ctx) || tpl->GetQuality() < ITEM_QUALITY_UNCOMMON || ::Playerbot::Gear::IsPvpItem(tpl))
             continue;
         if (!InventoryTypeFitsSlot(slot, tpl->GetInventoryType()) || !IsBotWearableItemId(piece.entry) || !InSeason(piece.entry))
             continue;
@@ -1197,6 +1276,14 @@ ItemTemplate const* PickLivePiece(GearGenerationContext const& ctx, uint8 slot, 
         // The role scorer refuses what the class cannot use at all (a plate piece on a mage, a wand on a warrior).
         if (::Playerbot::Gear::ScoreItemRaid(tpl, ctx.cls, ctx.spec, ctx.level, slot) <= -100000)
             continue;
+        // Nor a piece whose stats are mostly ones the bot's role has no use for: the pool is every class's outfits, so a warrior
+        // tank drew a mail helm of intellect and spirit a shaman wore (barselon, Discord 13 Dec: finder tanks in caster stats).
+        // A piece with half its points on the role's stats (stamina and intellect on a tank) is still a levelling player's find.
+        if (::Playerbot::Gear::RoleStatShare(tpl, ctx.cls, ctx.spec, ctx.level) < 0.5f)
+        {
+            ++t_live_off_role_skips;
+            continue;
+        }
         float const armour_share = LevellingArmorFactor(piece.entry, ctx.cls, ctx.spec, ctx.level);
         double const weight = double(piece.seen) * double(armour_share) * double(armour_share);
         if (weight <= 0.0)
@@ -1297,8 +1384,11 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         { ++slot_idx; continue; }
 
         // Like the live realm: a piece players were seen wearing, at random (Playerbot.Gear.LivePool). Not for an owner's tier or
-        // best-in-slot choice, nor for a fight's resistance piece.
-        if (LivePoolOn() && !tier_mode && !bis_mode && !(resist_mode && ResistGearSlot(slot)))
+        // best-in-slot choice, nor for a fight's resistance piece, nor for an owned or hired bot at the level cap: that one wears
+        // the role-best raid-level picks under its ceiling (Owned.CapFloor, Karrz 12-15). The live pool is what levelling players
+        // wore, mostly blues of item level 58-63 whatever the ceiling (raidbots run10: cap 76, average item level 58-63).
+        bool const owned_raid = raid && !ctx.world_bot();
+        if (LivePoolOn() && !owned_raid && !tier_mode && !bis_mode && !(resist_mode && ResistGearSlot(slot)))
         {
             LivePickRules rules;
             rules.shield_tank = shield_tank;
@@ -1308,6 +1398,12 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
             rules.mainhand = picked_mainhand;
             if (ItemTemplate const* live = PickLivePiece(ctx, slot, rules))
             {
+                // Each live pick with its stats and role share (the PC check reads these lines for finder tanks).
+                uint32 const suffix = ::Playerbot::Gear::RoleSuffixFor(live, ctx.cls, ctx.spec, SuffixSeed(ctx.bot_id, live->GetId()));
+                TC_LOG_INFO("playerbot.v2",
+                            "[gear_role] bot {} class {} spec {} level {} slot {}: item {} stats {} suffix {} role share {:.2f}, {} off-role passed over",
+                            ctx.bot_id, uint32(ctx.cls), uint32(ctx.spec), uint32(ctx.level), uint32(slot), live->GetId(), PieceStatTypes(live, suffix),
+                            suffix, ::Playerbot::Gear::RoleStatShare(live, ctx.cls, ctx.spec, ctx.level), t_live_off_role_skips);
                 out.push_back({ slot, live->GetId() });
                 if (slot == EQUIPMENT_SLOT_FINGER1)  picked_finger1 = live;
                 if (slot == EQUIPMENT_SLOT_TRINKET1) picked_trinket1 = live;
@@ -1349,7 +1445,7 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         {
             if (tpl->GetBaseRequiredLevel() > ctx.level) continue;
             if (!InSeason(tpl->GetId())) continue;
-            if (!GearQualityAllowed(tpl)) continue;
+            if (!GearQualityAllowed(tpl, ctx)) continue;
             if (raid)
             {
                 bool const prep_item = tpl->GetQuality() >= ITEM_QUALITY_RARE && tpl->GetBaseRequiredLevel() >= int32(kRaidMinRequiredLevel);
@@ -1416,6 +1512,11 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
                 if (!pvp_piece && ctx.world_bot() && tpl->GetQuality() >= ITEM_QUALITY_EPIC && !WorldEpicAllowed(ctx.bot_id, slot)) continue;
                 int32 const fit = ::Playerbot::Gear::ScoreItemRaid(tpl, ctx.cls, ctx.spec, ctx.level, slot);
                 if (fit <= -100000) continue;
+                // The raid-prep pass takes only pieces worth something to this role, so a slot whose prep pieces are all useless to it
+                // falls through to the plain pass. Nat Pagle's Broken Reel (19947, a level 60 blue whose only effect is melee hit) scored
+                // below zero for a mage, yet as the one prep trinket it won the slot and every caster trinket of a lower required level
+                // was never looked at: almost every bot wore it (GitHub #55, 12-15).
+                if (pass == 0 && fit <= 0 && !resist_slot) continue;
                 // Rare / epic of the raid-prep levels outrank everything else, whatever the stats; the rest only fill a slot
                 // nothing better can.
                 bool const prep = tpl->GetQuality() >= ITEM_QUALITY_RARE && tpl->GetBaseRequiredLevel() >= int32(kRaidMinRequiredLevel);
@@ -1445,6 +1546,31 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
             }
             scored.push_back({ tpl, combined, ilvl });
             if (combined > best_score) { best_score = combined; best = tpl; }
+        }
+
+        // Diagnostic (GitHub #55, 12-15): a level-cap trinket pick names its best candidates and scores, so a piece that wins every bot
+        // (Nat Pagle's Broken Reel on 192 bots) shows why. Trinket slots at the cap only.
+        if ((slot == EQUIPMENT_SLOT_TRINKET1 || slot == EQUIPMENT_SLOT_TRINKET2) && ctx.level >= MaxPlayerLevel() && !scored.empty())
+        {
+            std::vector<Scored> top = scored;
+            std::ranges::sort(top, [](Scored const& x, Scored const& y) {
+                return x.combined != y.combined ? x.combined > y.combined : x.tpl->GetId() < y.tpl->GetId(); });
+            std::string list;
+            for (size_t i = 0; i < top.size() && i < 6; ++i)
+                list += fmt::format("{}{} {} ({}, q{} il{})", i ? "; " : "", top[i].tpl->GetId(), top[i].combined,
+                    top[i].tpl->GetDefaultLocaleName(), uint32(top[i].tpl->GetQuality()), top[i].ilvl);
+            std::string fx;
+            if (best)
+                for (ItemEffectEntry const* e : best->Effects)
+                    if (e && e->SpellID > 0)
+                        if (SpellInfo const* si = sSpellMgr->GetSpellInfo(uint32(e->SpellID), DIFFICULTY_NONE))
+                            for (SpellEffectInfo const& eff : si->GetEffects())
+                                if (eff.IsAura())
+                                    fx += fmt::format(" spell {} trigger {} cd {} dur {} aura {} misc {} amount {};", e->SpellID, int32(e->TriggerType),
+                                        e->CoolDownMSec, si->GetDuration(), uint32(eff.ApplyAuraName), eff.MiscValue, eff.CalcValueAsInt());
+            TC_LOG_INFO("playerbot.v2", "[gear_trinket] bot {} {} cls {} spec {} slot {} pass-raid {} cands {}: {} | best fx:{}",
+                ctx.bot_id, ctx.wearer ? ctx.wearer->GetName() : std::string(), uint32(ctx.cls), uint32(ctx.spec), uint32(slot), raid ? 1 : 0,
+                scored.size(), list, fx);
         }
 
         // Raid-ready variety: any of the best few (same tier, within a few percent of the best score) by the bot's guid and
@@ -1593,11 +1719,11 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         for (SourcedGearPick const& pick : sourced)
         {
             ItemTemplate const* tpl = sObjectMgr->GetItemTemplate(pick.entry);
-            if (!tpl || resist_held[pick.slot] || !GearQualityAllowed(tpl) || (ctx.wearer && ctx.wearer->CanUseItem(tpl) != EQUIP_ERR_OK))
+            if (!tpl || resist_held[pick.slot] || !GearQualityAllowed(tpl, ctx) || (ctx.wearer && ctx.wearer->CanUseItem(tpl) != EQUIP_ERR_OK))
             {
                 TC_LOG_INFO("playerbot.v2", "[gear] bot {} sourced pick {} for slot {} skipped: {}", ctx.bot_id, pick.entry, uint32(pick.slot),
                             !tpl ? "no such item in the item data" : resist_held[pick.slot] ? "slot held by resistance gear"
-                                 : !GearQualityAllowed(tpl) ? "above Playerbot.Gear.MaxQuality"
+                                 : !GearQualityAllowed(tpl, ctx) ? "above Playerbot.Gear.MaxQuality"
                                  : fmt::format("CanUseItem error {}", uint32(ctx.wearer->CanUseItem(tpl))));
                 continue;
             }
@@ -1624,7 +1750,7 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         for (uint32 const entry : !TierSetIsHealerSet(ctx.cls, ctx.spec) ? TierSetPieces(ctx.cls, Owned::TierNumber(ctx.gear_mode)) : std::vector<uint32>{})
         {
             ItemTemplate const* tpl = sObjectMgr->GetItemTemplate(entry);
-            if (!tpl || !GearQualityAllowed(tpl))
+            if (!tpl || !GearQualityAllowed(tpl, ctx))
                 continue;
             if (!::Playerbot::Gear::ClassMayWear(tpl, ctx.cls))
                 continue;
@@ -1652,9 +1778,11 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
     }
     // Best-in-slot candidates of the tier for the slots no tier set covers (BisPools.h): neck, back, rings, trinkets. A candidate goes on only when
     // the role-weighted raid score beats what the pick above holds there, under the tier's item level ceiling; unknown names are skipped.
-    if (tier_mode)
+    // The BiS preset takes them too, up to Naxxramas: it ranked by score alone, so its off hand and ranged slot held the best-scoring
+    // piece of the item data, not the role's list (GitHub #55, InTeL3D 12-16).
+    if (tier_mode || bis_mode)
     {
-        int const tier = int(Owned::TierNumber(ctx.gear_mode));
+        int const tier = bis_mode ? 3 : int(Owned::TierNumber(ctx.gear_mode));
         auto const role = ::Playerbot::Gear::Loadout::Role(uint8(::Playerbot::Gear::RaidRoleForBot(ctx.cls, ctx.spec)));
         auto const resolve = [](std::string_view name) -> uint32
         {
@@ -1744,7 +1872,7 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
                         note(e.name, entry, !tpl ? "refused: no item template" : "refused: taken or does not fit the slot");
                         continue;
                     }
-                    if (::Playerbot::Gear::EffectiveItemLevelForLevel(tpl, ctx.level) > raid_cap || ::Playerbot::Gear::IsPvpItem(tpl) || !GearQualityAllowed(tpl))
+                    if (::Playerbot::Gear::EffectiveItemLevelForLevel(tpl, ctx.level) > raid_cap || ::Playerbot::Gear::IsPvpItem(tpl) || !GearQualityAllowed(tpl, ctx))
                     {
                         note(e.name, entry, "refused: over the item level cap or the quality cap, or a PvP item");
                         continue;
@@ -1752,6 +1880,17 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
                     if (ctx.wearer && ctx.wearer->CanUseItem(tpl) != EQUIP_ERR_OK)
                     {
                         note(e.name, entry, "refused: the wearer cannot use it");
+                        continue;
+                    }
+                    // The pools are per role, not per class: a role's list holds every class's relic and wand (a druid or shaman picked a wand it
+                    // cannot equip over its idol or totem and wore nothing, gearbis r2), and a crossbow where the class
+                    // throws (Playerbot.Behavior.TankRangedWeapon) is refused here.
+                    if ((tpl->GetInventoryType() == INVTYPE_RELIC && !RelicFitsClass(tpl->GetSubClass(), ctx.cls)) ||
+                        (thrown_only && slot == EQUIPMENT_SLOT_RANGED && tpl->GetSubClass() != ITEM_SUBCLASS_WEAPON_THROWN) ||
+                        (tpl->GetClass() == ITEM_CLASS_WEAPON && (tpl->GetSubClass() > 31 || !(WeaponMaskForClass(ctx.cls) & (1u << tpl->GetSubClass())))) ||
+                        !::Playerbot::Gear::ClassMayWear(tpl, ctx.cls))
+                    {
+                        note(e.name, entry, "refused: not for this class");
                         continue;
                     }
                     if (ctx.race)
@@ -1792,7 +1931,7 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         if (tpl)
             for (uint8 s : kSlots)
                 if (InventoryTypeFitsSlot(s, tpl->GetInventoryType())) { slot = s; break; }
-        if (tpl && slot != 255 && GearQualityAllowed(tpl) && (!ctx.wearer || ctx.wearer->CanUseItem(tpl) == EQUIP_ERR_OK))
+        if (tpl && slot != 255 && GearQualityAllowed(tpl, ctx) && (!ctx.wearer || ctx.wearer->CanUseItem(tpl) == EQUIP_ERR_OK))
         {
             auto it = std::ranges::find(out, slot, &GearItem::slot);
             if (it != out.end())
@@ -1802,7 +1941,7 @@ std::vector<GearItem> GenerateGearFor(GearGenerationContext const& ctx)
         }
         else
             TC_LOG_INFO("playerbot.v2", "[gear] bot {} cannot wear the fight's piece {}: {}", ctx.bot_id, ctx.wear_entry,
-                        !tpl ? "no such item" : slot == 255 ? "no equipment slot takes it" : !GearQualityAllowed(tpl) ? "above Playerbot.Gear.MaxQuality"
+                        !tpl ? "no such item" : slot == 255 ? "no equipment slot takes it" : !GearQualityAllowed(tpl, ctx) ? "above Playerbot.Gear.MaxQuality"
                         : "CanUseItem refuses it");
     }
     // How many slots came from the live pool (the PC check counts these lines).
@@ -1924,6 +2063,26 @@ bool IsTierSetPick(uint8 cls, Owned::GearMode mode, uint32 entry, uint16 spec)
             return true;
     auto const& pieces = TierSetPieces(cls, Owned::TierNumber(mode));
     return std::ranges::find(pieces, entry) != pieces.end();
+}
+
+uint32 BotSuffixFor(Player const* bot, uint32 entry)
+{
+    if (!bot)
+        return 0;
+    return ::Playerbot::Gear::RoleSuffixFor(sObjectMgr->GetItemTemplate(entry), bot->GetClass(),
+                                            uint16(::Playerbot::Classic::EffectiveSpecId(bot)), SuffixSeed(bot->GetGUID().GetCounter(), entry));
+}
+
+Item* EquipNewBotItem(Player* bot, uint16 pos, uint32 entry)
+{
+    uint32 const suffix = BotSuffixFor(bot, entry);
+    if (!suffix)
+        return bot->EquipNewItem(pos, entry, ItemContext::NONE, true);
+    Item* item = Item::CreateItem(entry, 1, ItemContext::NONE, bot);
+    if (!item)
+        return nullptr;
+    item->SetItemRandomBonusList(suffix);
+    return bot->EquipItem(pos, item, true);
 }
 
 } // namespace Playerbot::V2::Gear

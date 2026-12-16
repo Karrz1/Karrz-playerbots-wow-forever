@@ -4413,6 +4413,17 @@ void SpellMgr::LoadSpellInfoCorrections()
         });
     });
 
+    // Classic 1.60 Prayer of Mending (auras 401877, 1240848, 1240849): the aura's stacks are the jumps left and its amount is the heal of
+    // one jump ("heals them for X ... jumps up to 5 times"). Without this the amount was multiplied by the stacks, and as every jump passes
+    // the amount on, the heal grew 5x, 20x, 60x, 120x over the bounces (GitHub #59: 120k heals in T2)
+    ApplySpellFix({ 401877, 1240848, 1240849 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->EffectAttributes |= SpellEffectAttributes::SuppressPointsStacking;
+        });
+    });
+
     // Classic 1.60 warrior Deep Wounds: the bleed tick (412613) never misses, never crits and ignores armor; WoW Forever: the warrior's
     // damage bonuses (Death Wish, Enrage) do not scale it either (wowsims/forever, MIT, docs/evidence EV-0139)
     ApplySpellFix({ 412613 }, [](SpellInfo* spellInfo)

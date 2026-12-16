@@ -81,6 +81,7 @@
 #include "Session/BotSessionMgr.h"   // IsHeadless: a self bot's real client answers its own loot window
 #include "Fleet/BotAccountMgr.h"   // is_pool_account: a player's own alt gets no free gold or repair
 #include "Util/ConfigReader.h"
+#include "Fleet/OwnerRegistry.h"
 #include "BotTrade.h"
 #include "BotTradeShop.h"
 #include "SocialMgr.h"  // SOCIAL_FLAG_FRIEND/IGNORED for friend ops
@@ -4606,30 +4607,97 @@ namespace
         ZLiquidStatus const st = leader->GetMap()->GetLiquidStatus(leader->GetPhaseShift(), x, y, floor, {}, nullptr, bot->GetCollisionHeight());
         return (st & LIQUID_MAP_UNDER_WATER) != 0;
     }
+
+    // A world trap that hurts whoever stands in it: a campfire's flames (2061, Flames 7897), a bonfire, a lava grate. The core fires an
+    // environmental trap at any player within its full radius (GameObject::Update), the same test idle:flee_hazard steps a bot out by.
+    struct FollowTrap
+    {
+        float x, y, z, radius;
+        uint32 entry;
+    };
+
+    void HostileTrapsNear(Unit const* leader, float range, std::vector<FollowTrap>& out)
+    {
+        out.clear();
+        FindGameObjectOptions options;
+        options.GameObjectType = GAMEOBJECT_TYPE_TRAP;
+        std::list<GameObject*> traps;
+        leader->GetGameObjectListWithOptionsInGrid(traps, range, options);
+        for (GameObject const* go : traps)
+        {
+            GameObjectTemplate const* tmpl = go->GetGOInfo();
+            if (!tmpl || !tmpl->trap.spell || !tmpl->trap.radius)
+                continue;
+            SpellInfo const* si = sSpellMgr->GetSpellInfo(tmpl->trap.spell, DIFFICULTY_NONE);
+            if (!si || si->IsPositive())
+                continue;
+            float const radius = go->GetOwnerGUID().IsEmpty() ? float(tmpl->trap.radius) : tmpl->trap.radius / 2.0f;
+            out.push_back({ go->GetPositionX(), go->GetPositionY(), go->GetPositionZ(), radius, go->GetEntry() });
+        }
+    }
+
+    // The bot stops up to 2.5 y short of its slot (formation hold), so the slot keeps that much more than the trap's radius.
+    constexpr float kFollowTrapMargin = 3.0f;
+    constexpr float kFollowTrapScan = 12.0f;   // past the follow distance; the largest world trap radii are about 10 y
+
+    FollowTrap const* FollowPointInTrap(Unit const* leader, std::vector<FollowTrap> const& traps, float x, float y)
+    {
+        if (traps.empty())
+            return nullptr;
+        float z = leader->GetMapHeight(x, y, leader->GetPositionZ() + 2.0f);
+        if (z <= INVALID_HEIGHT)
+            z = leader->GetPositionZ();
+        for (FollowTrap const& t : traps)
+        {
+            float const dx = x - t.x, dy = y - t.y, dz = z - t.z;
+            float const r = t.radius + kFollowTrapMargin;
+            if (dx * dx + dy * dy + dz * dz < r * r)
+                return &t;
+        }
+        return nullptr;
+    }
 }
 
-// The follow angle (relative to the leader's facing, 0 = in front, pi = behind) whose point is not in the water, for a leader on dry
-// footing; the angle asked for when it is dry, when the leader is in the water himself, or when no candidate is dry. A changed angle
-// logs [follow_dry] once a minute per bot.
+// The follow angle (relative to the leader's facing, 0 = in front, pi = behind) whose point is neither in the water (for a leader on
+// dry footing) nor in a trap that burns (a campfire's flames): the angle asked for when its point is fine, or when no candidate is. A
+// changed angle logs [follow_dry] once a minute per bot.
+// The trap test: a party bot beside its owner at the Dolanaar cooking fire had its slot in the flames; idle:flee_hazard stepped it 5 y
+// out and the follow took it back in, over and over (Discord 14 Dec).
 float API::DryFollowAngle(Unit const* leader, float& distance, float angle_radians) const
 {
-    if (!p_ || !leader || leader->GetMap() != p_->GetMap() || leader->IsInWater() || leader->IsFlying())
+    if (!p_ || !leader || leader->GetMap() != p_->GetMap() || leader->IsFlying())
         return angle_radians;
-    auto wet = [&](float dist, float rel)
+    bool const check_water = !leader->IsInWater();
+    thread_local std::vector<FollowTrap> traps;
+    HostileTrapsNear(leader, distance + kFollowTrapScan, traps);
+    if (!check_water && traps.empty())
+        return angle_radians;
+    uint32 trap_entry = 0;
+    float trap_radius = 0.0f;
+    auto bad = [&](float dist, float rel)
     {
         // the point as the formation slot and the follow place it: dist from the leader at rel from his facing
         float const a = leader->ToAbsoluteAngle(rel);
-        return FollowPointWet(p_, leader, leader->GetPositionX() + dist * std::cos(a), leader->GetPositionY() + dist * std::sin(a));
+        float const x = leader->GetPositionX() + dist * std::cos(a), y = leader->GetPositionY() + dist * std::sin(a);
+        if (check_water && FollowPointWet(p_, leader, x, y))
+            return true;
+        if (FollowTrap const* t = FollowPointInTrap(leader, traps, x, y))
+        {
+            if (!trap_entry) { trap_entry = t->entry; trap_radius = t->radius; }
+            return true;
+        }
+        return false;
     };
-    if (!wet(distance, angle_radians))
+    if (!bad(distance, angle_radians))
         return angle_radians;
     float const asked_distance = distance;
-    float const tries[] = { float(M_PI), float(M_PI) - 0.6f, float(M_PI) + 0.6f, 0.0f };
-    for (float const d : { distance, std::max(1.0f, distance * 0.5f) })
+    float const tries[] = { float(M_PI), float(M_PI) - 0.6f, float(M_PI) + 0.6f, 0.0f, float(M_PI) / 2.0f, -float(M_PI) / 2.0f };
+    // The farther ring last: a leader at a fire's edge has no point clear of the flames at his follow distance on that side.
+    for (float const d : { distance, std::max(1.0f, distance * 0.5f), distance + 3.0f })
         for (float const rel : tries)
         {
             float const a = Position::NormalizeOrientation(rel);
-            if (wet(d, a))
+            if (bad(d, a))
                 continue;
             distance = d;
             thread_local std::unordered_map<uint64, uint32> s_dryLogMs;
@@ -4638,8 +4706,9 @@ float API::DryFollowAngle(Unit const* leader, float& distance, float angle_radia
             if (!last || now_ms - last >= 60000u)
             {
                 last = now_ms;
-                TC_LOG_INFO("playerbot.v2", "[follow_dry] {} follows {} at {:.1f} y, angle {:.2f} (asked {:.1f} y, {:.2f}: in the water) at ({:.1f},{:.1f},{:.1f}) map {}",
-                            p_->GetName(), leader->GetName(), d, a, asked_distance, angle_radians, leader->GetPositionX(),
+                std::string const why = trap_entry ? fmt::format("in trap {} r={:.1f}", trap_entry, trap_radius) : std::string("in the water");
+                TC_LOG_INFO("playerbot.v2", "[follow_dry] {} follows {} at {:.1f} y, angle {:.2f} (asked {:.1f} y, {:.2f}: {}) at ({:.1f},{:.1f},{:.1f}) map {}",
+                            p_->GetName(), leader->GetName(), d, a, asked_distance, angle_radians, why, leader->GetPositionX(),
                             leader->GetPositionY(), leader->GetPositionZ(), leader->GetMapId());
             }
             return a;
@@ -5018,7 +5087,18 @@ Result API::always_buffs(uint8 set, uint8 mask)
                     changed += " +repair";
                     break;
                 }
-        uint64 const floor = uint64(kAlwaysGoldFloor) * 10000ull;   // copper per gold
+        uint64 floor = uint64(kAlwaysGoldFloor) * 10000ull;   // copper per gold
+        bool const live_gold = Services::Config().world_live_gold() && Services::Owners().GetOwner(p_->GetGUID().GetCounter()).account_id == 0;
+        if (live_gold)
+        {
+            floor = LiveGoldFloorCopper(p_->GetLevel());
+            uint64 const ceiling = LiveGoldCeilingCopper(p_->GetLevel());
+            if (p_->GetMoney() > ceiling)
+            {
+                p_->SetMoney(ceiling);
+                changed += " -gold";
+            }
+        }
         if (p_->GetMoney() < floor)
         {
             p_->SetMoney(floor);
@@ -5765,6 +5845,26 @@ Result API::enter_area_trigger(uint32 area_trigger_id)
 // matches the 25% gear hit a real spirit-healer rez incurs. We skip the
 // SpiritHealerActivate NPC validation Ã¢Â€Â” State_Dead has already chosen this
 // path; there's no NPC to interact with for a headless bot.
+// How near the graveyard a ghost must stand for the spirit healer to raise it there.
+static constexpr float kSpiritHealerReachYd = 80.0f;   // wide enough for a ghost that stepped clear of a camped graveyard (State_Dead)
+
+// Once per two minutes per bot: the repop lands where the graveyard row is raised to the floor (SnapBuriedLocToFloor), which can be
+// 40+ y off the row's own spot on a cliff, and a ghost already standing there was sent back every 6 s for good without ever moving
+// (deathfix4, 12-14: 46153 send-backs in an hour, ~96 bots). After one send-back the ghost stands up where it is.
+static bool SpiritSendBackDue(uint64 guid_low)
+{
+    static std::mutex m;
+    static std::unordered_map<uint64, uint32> sent;
+    constexpr uint32 kSendBackGapMs = 2u * 60u * 1000u;
+    uint32 const now = GameTime::GetGameTimeMS();
+    std::lock_guard<std::mutex> lock(m);
+    auto [it, fresh] = sent.try_emplace(guid_low, now);
+    if (!fresh && now - it->second < kSendBackGapMs)
+        return false;
+    it->second = now;
+    return true;
+}
+
 Result API::spirit_resurrect()
 {
     if (!p_) return Result::Other;
@@ -5793,6 +5893,28 @@ Result API::spirit_resurrect()
             p_->GetName(), rel_x, rel_y, p_->GetMapId(),
             std::sqrt((dest.GetPositionX() - rel_x) * (dest.GetPositionX() - rel_x) + (dest.GetPositionY() - rel_y) * (dest.GetPositionY() - rel_y)),
             uint32(p_->GetTeleportState()));
+        // The repop's teleport lands on a later tick (a near teleport waits for the ack DriveTeleportAck sends). Standing up now
+        // would revive the bot where it died, in the fight that killed it, and the teleport would then carry a living bot off
+        // (deathfix2 r2, 12-13: Janon died 616 times in an hour on one spot 281 y from his graveyard). The ghost lands first;
+        // State_Dead asks again within 5 s and the bot stands up at the graveyard.
+        if (p_->IsBeingTeleported())
+            return Result::NotReady;
+    }
+    else if (WorldSafeLocsEntry const* grave = sObjectMgr->GetClosestGraveyard(*p_, p_->GetTeam(), p_);
+             grave && grave->Loc.GetMapId() == p_->GetMapId() && !grave->TransportSpawnId && p_->GetExactDist2d(grave->Loc) > kSpiritHealerReachYd
+             && SpiritSendBackDue(p_->GetGUID().GetCounter()))
+    {
+        // A ghost away from the graveyard (it walked back to its corpse first, then the death-spiral escape chose the spirit
+        // healer) stood up where it stood, by the corpse in the camp that killed it (deathfix3, 12-14: Enick 530 deaths on one spot
+        // among the Strashaz naga, no repop at all). The spirit healer is at the graveyard: the ghost goes back there first, as
+        // release does, and stands up on the next try.
+        float const gx = p_->GetPositionX(), gy = p_->GetPositionY();
+        p_->RepopAtGraveyard();
+        TC_LOG_INFO("playerbot.v2", "[release] {} spirit resurrect: ghost at ({:.1f},{:.1f}) map {} was {:.0f} y from the graveyard, sent back to it",
+            p_->GetName(), gx, gy, p_->GetMapId(), std::sqrt((grave->Loc.GetPositionX() - gx) * (grave->Loc.GetPositionX() - gx) +
+                                                             (grave->Loc.GetPositionY() - gy) * (grave->Loc.GetPositionY() - gy)));
+        if (p_->IsBeingTeleported())
+            return Result::NotReady;
     }
     p_->ResurrectPlayer(0.5f, /*applySickness*/ true);
     p_->DurabilityLossAll(0.25f, true);
@@ -9329,6 +9451,31 @@ static bool CanInteractWithMailbox(Player* p, ObjectGuid mailbox)
     return false;
 }
 
+// The mail's row and its taken attachments, written in the caller's transaction as Player::_SaveMail writes them (the live take
+// handlers save the mail with the inventory). Left to the next periodic save, a taken item stayed in mail_items while it was already
+// in the bags: listed and sold or expired, it was mailed again (Duplicate entry for mail_items.PRIMARY), which rolled back that whole
+// auction house transaction and left its auctions behind in the database (Duplicate entry for auction_items.idx_itemGuid when the item
+// was listed again). The mail stays marked changed, so the next save writes it once more, which changes nothing.
+static void SaveTakenMail(CharacterDatabaseTransaction trans, Mail* m)
+{
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_MAIL);
+    stmt->setUInt8(0, uint8(m->HasItems() ? 1 : 0));
+    stmt->setInt64(1, m->expire_time);
+    stmt->setInt64(2, m->deliver_time);
+    stmt->setUInt64(3, m->money);
+    stmt->setUInt64(4, m->COD);
+    stmt->setUInt32(5, uint8(m->checked));
+    stmt->setUInt64(6, m->messageID);
+    trans->Append(stmt);
+    for (ObjectGuid::LowType taken : m->removedItems)
+    {
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_MAIL_ITEM);
+        stmt->setUInt64(0, taken);
+        trans->Append(stmt);
+    }
+    m->removedItems.clear();
+}
+
 Result API::mail_take_money(ObjectGuid mailbox, uint64 mail_id)
 {
     if (!p_) return Result::Other;
@@ -9348,16 +9495,10 @@ Result API::mail_take_money(ObjectGuid mailbox, uint64 mail_id)
     m->state = MAIL_STATE_CHANGED;
     p_->m_mailsUpdated = true;
 
-    // Persist inventory immediately so the gold pickup is durable across a
-    // crash. The mail row mutation (state=CHANGED, m_mailsUpdated=true) is
-    // picked up by the next player save (Player::_SaveMail walks the mail
-    // vector unconditionally when m_mailsUpdated is set). _SaveMail is
-    // protected on Player and not friend-accessible from this module, so we
-    // can't co-commit it inside our own transaction Ã¢Â€Â” relying on the
-    // periodic save tick for mail durability is the same pattern Trinity
-    // uses for the in-game UI mail-money take button.
+    // Gold and mail in one commit, as the live take handler saves them (SaveTakenMail): a restart between the two gave the money twice.
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
     p_->SaveInventoryAndGoldToDB(trans);
+    SaveTakenMail(trans, m);   // the money is gone from the mail in the same commit
     CharacterDatabase.CommitTransaction(trans);
     return Result::Ok;
 }
@@ -9418,8 +9559,7 @@ Result API::mail_take_item(ObjectGuid mailbox, uint64 mail_id, uint64 item_guid_
     item->SetState(ITEM_UNCHANGED);   // pre-store, so subsequent moves stay valid
     p_->MoveItemToInventory(dest, item, true);
     p_->SaveInventoryAndGoldToDB(trans);
-    // _SaveMail is protected; rely on m_mailsUpdated for the next periodic
-    // save (same rationale as mail_take_money Ã¢Â€Â” see comment there).
+    SaveTakenMail(trans, m);   // the item leaves mail_items in the same commit that puts it in the bags
     CharacterDatabase.CommitTransaction(trans);
     return Result::Ok;
 }

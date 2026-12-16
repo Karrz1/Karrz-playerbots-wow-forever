@@ -137,7 +137,16 @@ uint64 VendorUnit(uint32 entry)
 bool TooDear(uint32 entry, uint64 unit_price)
 {
     if (!V2::AhLive::Cfg().enabled) return false;
-    if (V2::AhLive::BuyOk(LiveMarket(entry), unit_price, V2::AhLive::Cfg().buy_max_pct)) return false;
+    // A player's listing at the price the game's auction window offers (vendor sell price x1.5, up to the next silver, at least 1 s)
+    // is never too dear: with the live market prices a few copper for cheap goods, those listings were never bought (Mansen, 12-13).
+    uint64 market = LiveMarket(entry);
+    if (market)
+    {
+        uint64 window = VendorUnit(entry) * 3 / 2;
+        window += 100 - window % 100;
+        market = std::max<uint64>({ market, window, 100 });
+    }
+    if (V2::AhLive::BuyOk(market, unit_price, V2::AhLive::Cfg().buy_max_pct)) return false;
     g_ah_dear.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

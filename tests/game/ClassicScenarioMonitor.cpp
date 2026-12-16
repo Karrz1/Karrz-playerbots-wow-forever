@@ -1249,6 +1249,24 @@ TEST_CASE("ScenarioMonitor: a leading tank that holds a trash pull for mana fail
         REQUIRE_FALSE(Has(drinking, ScenarioFailKind::ManaHold));
         REQUIRE(Has(full, ScenarioFailKind::ManaHold, "Tank"));
     }
+    SECTION("dfull-1211: the hold said for a second or two after the last drinker stands up passes; one that stays fails")
+    {
+        l.pull_ready_mana_pct = 60.f;
+        ScenarioMonitor stale(l);
+        ScenarioMonitor stays(l);
+        for (std::uint32_t t = 0; t <= 20000; t += 1000)
+        {
+            auto squad = Squad(-100.f + float(t) * 0.001f, -500.f);
+            squad[1].mana_pct = t < 8000 ? 80.f + float(t) * 0.001f : 96.f;   // the priest drinks to 95 % and stands up at 8 s
+            squad[1].drinking = t < 8000;
+            squad[0].mana_hold = t >= 2000 && t <= 10000;                     // the tank says "waiting for mana" until 10 s
+            stale.Feed(t, squad, true);
+            squad[0].mana_hold = t >= 2000;                                   // the tank never lets go
+            stays.Feed(t, squad, true);
+        }
+        REQUIRE_FALSE(Has(stale, ScenarioFailKind::ManaHold));
+        REQUIRE(Has(stays, ScenarioFailKind::ManaHold, "Tank"));
+    }
     SECTION("off unless the scenario asks")
     {
         ScenarioMonitor m(Limits());

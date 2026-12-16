@@ -188,6 +188,10 @@ bool GatherFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,Bo
     if (auto const* open = OpenGatherLoot(s))
     {
         emit.emit(UseObjectIntent{open->guid});
+        // A vein opens several times (GameObject::TryReopenChest: copper 2-4) and is ready again once this loot is taken. The 5 min
+        // retry noted when the cast went out is for a node that refused it; kept here, the bot mined a vein once and walked off from
+        // the ore still in it (twinwtf, Discord 2026-12-11). Cleared, the next tick casts on it again while it stays ready.
+        ai.clear_action_retry(BotAI::ActionKind::Gather, open->guid.GetCounter());
         if (s.is_led_by_player())
             ai.grant_detour(now_ms);
         ai.set_last_rule_fired("idle:gather");

@@ -327,10 +327,11 @@ void ApplyFightScript(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& order
                     std::find(held.begin(), held.end(), enemy) == held.end())
                     o.forbidden_targets.push_back(enemy->GetGUID());
 
-        // Skull only: everything else of the fight, marked or sheeped or not, is off limits for this bot.
+        // Skull only: everything else of the fight, marked or sheeped or not, is off limits for this bot. With no skull on the fight the kill
+        // order picks (RaidFightScript.h), and an add held in crowd control (the owner's sheep, a bot's) is off limits.
         if (fight->skullOnly)
             for (Unit* enemy : mine)
-                if (enemy->GetGUID() != ownerMark)
+                if (ownerMark.IsEmpty() ? enemy->HasBreakableByDamageCrowdControlAura() : enemy->GetGUID() != ownerMark)
                     o.forbidden_targets.push_back(enemy->GetGUID());
 
         // A caster counts the schools of its main nuke (MemberMainSchools: a frost mage leaves the Blue Drakonids to the others); when

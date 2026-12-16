@@ -113,8 +113,7 @@
 #include "Bot/BotSnapshot.h"
 #include "Bot/BotSnapshotView.h"
 #include "Session/AddonControl.h"
-#include "Session/LazyKey.h"
-#include "Session/LazyLock.h"
+#include "LazyKeyPress.h"            // .playerbot lazy: the rotation lives in the LazyKey module (src/modules/LazyKey)
 #include "World/WorldMetadata.h"
 #include "ObjectMgr.h"
 #include "QuestDef.h"               // .playerbot xpprobe
@@ -1196,23 +1195,37 @@ public:
 
     // .bot lfg [tank|healer|dps]: fill the group's missing tank / healer / damage places now with level-matched companions
     // (the Group Finder does the same by itself when nobody joins a posted listing in time). The word is your own role.
-    static bool HandleBotLfg(ChatHandler* handler, Optional<std::string> ownRoleArg)
+    static bool HandleBotLfg(ChatHandler* handler, Optional<std::string> ownRoleArg, Optional<std::string> secondArg)
     {
         Playerbot::BotLanguage::LocalizedHandler localized(handler); handler = localized.Get();   // replies in the player's language
         WorldSession* sess = handler->GetSession();
         Player* me = sess ? sess->GetPlayer() : nullptr;
         if (!me || !Playerbot::Services::Initialized())
         { handler->SendSysMessage("`.bot lfg` is in-game only."); return Refuse(handler); }
+        // `.bot lfg [size] [tank|healer|dps]`, either order: a number 5-40 is the party size (a 40-man raid: `.bot lfg 40`), a word
+        // is your own role.
         Playerbot::Role own = Playerbot::Role::Unknown;
-        if (ownRoleArg)
+        uint32 wantSize = 0;
+        for (Optional<std::string> const* arg : { &ownRoleArg, &secondArg })
         {
+            if (!*arg)
+                continue;
+            std::string const& word = **arg;
+            if (!word.empty() && std::all_of(word.begin(), word.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            {
+                uint32 const n = word.size() <= 3 ? uint32(std::stoul(word)) : 0u;
+                if (n < 5 || n > 40)
+                { handler->SendSysMessage("Usage: .bot lfg [5-40] [tank|healer|dps] (party size, your own role)"); return Refuse(handler); }
+                wantSize = n;
+                continue;
+            }
             bool ok = false;
-            own = ParseRoleWord(*ownRoleArg, ok);
+            own = ParseRoleWord(word, ok);
             if (!ok)
-            { handler->SendSysMessage("Usage: .bot lfg [tank|healer|dps] (your own role)"); return Refuse(handler); }
+            { handler->SendSysMessage("Usage: .bot lfg [5-40] [tank|healer|dps] (party size, your own role)"); return Refuse(handler); }
         }
         std::string msg;
-        bool const ok = Playerbot::V2::LfgFillNow(me, own, msg);
+        bool const ok = Playerbot::V2::LfgFillNow(me, own, msg, wantSize);
         handler->SendSysMessage(msg.c_str());
         return ok ? true : Refuse(handler);
     }
@@ -9544,8 +9557,9 @@ public:
     // Status sub-form prints whether bot logic is currently attached to self
     // without changing anything, useful for verifying the toggle.
     // `.playerbot lazy [dps|tank|heal]`: one press casts the next spell of the player's rotation on the target (the add-on's "Lazy key"
-    // runs this line as a secure macro, so it works in combat). The warlock has its own rotation (Session/LazyLock.h), every other class
-    // the one in Session/LazyKey.h; the role word overrides the role of the player's spec for that press.
+    // runs this line as a secure macro, so it works in combat). The rotations live in the LazyKey module (src/modules/LazyKey: the warlock's
+    // in LazyLockRules.h, every other class's in LazyKeyRules.h); the role word overrides the role of the player's spec for that press.
+    // This command stays so the add-on's keys and players' macros keep working; it is not gated by LazyKey.Enable (that is `.lazy`'s).
     static bool HandleLazy(ChatHandler* handler, Optional<std::string> role)
     {
         Playerbot::BotLanguage::LocalizedHandler localized(handler); handler = localized.Get();   // replies in the player's language
@@ -9563,7 +9577,7 @@ public:
             handler->SendSysMessage("Usage: .playerbot lazy [dps|tank|heal]");
             return false;
         }
-        std::string const msg = me->GetClass() == CLASS_WARLOCK ? Playerbot::LazyLockPress(me) : Playerbot::LazyKeyPress(me, word);
+        std::string const msg = me->GetClass() == CLASS_WARLOCK ? LazyKeyModule::LazyLockPress(me) : LazyKeyModule::LazyKeyPress(me, word);
         if (!msg.empty())
             handler->SendSysMessage(msg.c_str());
         return true;

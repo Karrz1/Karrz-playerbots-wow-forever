@@ -91,6 +91,11 @@ public:
     static bool QueuePost(BotId bot, uint8 channel_id, std::string what, std::string detail, std::string example, std::string link_name,
                           std::string link);
 
+    // Any thread (BotTextMgr Suggest's Barrens lines). A line a world bot already said in General (1) or Trade (2) as written: kept as
+    // its post, so later posts don't echo it, and `answer_pct` percent of the time another world bot answers it there, as for a post
+    // the program wrote. `set_piece`: an old-realm joke (Chuck Norris, Mankrik's wife) the answer plays along with. No-op with Talk off.
+    static void NotePosted(BotId bot, uint8 channel_id, std::string text, uint32 answer_pct, bool set_piece);
+
     // World thread, from Module::OnWorldUpdate: writes queued events, reads new reply lines, status every 10 s.
     static void Update(uint32 now_ms);
 

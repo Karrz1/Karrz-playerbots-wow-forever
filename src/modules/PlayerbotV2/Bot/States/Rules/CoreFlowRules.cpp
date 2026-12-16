@@ -12,6 +12,7 @@
 // All these register at priority >= 700 so they fire from the high-priority
 // top-of-tick dispatch in `State_Idle::DispatchIdle`.
 
+#include "Bot/WorldMountPace.h"
 #include "Bot/IdleRule.h"
 #include "Bot/InstanceFullHold.h"
 #include "Group/GroupSnapshot.h"
@@ -763,7 +764,8 @@ bool RejoinTravelFar(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
 
     // Long walk ahead and outdoors: ride. The next walking target is the
     // current leg's end (walk) or its start (flight master, dock, portal).
-    if (!s.is_mounted() && !s.is_indoors() && (rr.mount_ms == 0 || now_ms - rr.mount_ms >= 30000u))
+    if (!s.is_mounted() && !s.is_indoors() && (rr.mount_ms == 0 || now_ms - rr.mount_ms >= 30000u)
+        && ::Playerbot::V2::WorldMountPace::Ok(s, ai, now_ms))
     {
         float wx = t.x, wy = t.y;
         bool on_map = same_map;
@@ -780,6 +782,7 @@ bool RejoinTravelFar(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit
             rr.mount_ms = now_ms ? now_ms : 1u;
             if (emit.mount_appropriate())
             {
+                ::Playerbot::V2::WorldMountPace::Note(s, ai, now_ms, ::Playerbot::V2::WorldMountPace::Rejoin);
                 ai.set_last_rule_fired("idle:rejoin_mount");
                 return true;
             }
@@ -1305,10 +1308,43 @@ bool QuestPartyInviteFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView
     return true;
 }
 
+// ---------- idle:area_trigger_enter ----------
+// The bot stands in an area trigger an open exploration objective of its quest log asks for (BotSnapshot inside_quest_areatrigger):
+// it says so as a client does on walking in, CMSG_AREA_TRIGGER through API::enter_area_trigger, and HandleAreaTriggerOpcode gives the
+// credit. Without it no bot ever finished an exploration objective, its player's companions included (The Jasperlode Mine 76, twinwtf
+// Discord 2026-12-11). Once per trigger per 5 s while the objective stays open (BotAI::ActionKind::QuestAreaTrigger).
+bool AreaTriggerEnterGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32 now_ms)
+{
+    uint32 const trigger = s.inside_quest_areatrigger();
+    return trigger && !ai.action_recently_tried(BotAI::ActionKind::QuestAreaTrigger, trigger, now_ms);
+}
+
+bool AreaTriggerEnterFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, BotIntentEmitter& emit, uint32 now_ms)
+{
+    uint32 const trigger = s.inside_quest_areatrigger();
+    if (!trigger)
+        return false;
+    emit.enter_area_trigger(trigger);
+    ai.note_action_retry(BotAI::ActionKind::QuestAreaTrigger, trigger, now_ms);
+    ai.set_last_rule_fired("idle:area_trigger_enter");
+    TC_LOG_INFO("playerbot.v2", "[quest_areatrigger] {} inside area trigger {} of an open exploration objective", s.name(), trigger);
+    return true;
+}
+
 } // anonymous namespace
 
 void RegisterCoreFlowRules(IdleRuleRegistry& r)
 {
+    {
+        IdleRule rule;
+        rule.name     = "idle:area_trigger_enter";
+        // Above the owner orders (960-994): a companion following its player is in the trigger too, and the owner's follow consumes
+        // the tick. It moves nothing and fires once per trigger per 5 s, so it may run before them.
+        rule.priority = 995;
+        rule.gate     = &AreaTriggerEnterGate;
+        rule.fire     = &AreaTriggerEnterFire;
+        r.register_rule(std::move(rule));
+    }
     {
         IdleRule rule;
         rule.name     = "idle:soak_travel";

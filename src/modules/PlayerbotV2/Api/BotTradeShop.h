@@ -73,6 +73,13 @@ void StoreGift(Player const* bot, ObjectGuid partner, std::vector<ObjectGuid> it
 // when that window closes or after ten minutes; one per bot.
 void StoreEnchantJob(Player const* bot, ObjectGuid partner, ObjectGuid item, uint64 serial);
 
+// Opens (or reuses) the trade window between `bot` and `owner` for an enchant on `piece` (worn or in the bags, never the bank) and
+// stores the job (StoreEnchantJob). The callers check that `owner` may order the bot: the "enchant <item>" whisper
+// (BotCommandParser) and the panel's INV_ACT enchant (Session/AddonRemote.cpp). Nothing changes hands: the piece only sits in the
+// "will not be traded" slot.
+enum class EnchantStart : uint8 { Ok, BotTrading, OwnerTrading, TooFar, NotOpened, BadPiece };
+EnchantStart BeginEnchant(Player* bot, Player* owner, Item* piece);
+
 // "1) Linen Cloth x20 - 40s" lines packed into whisper-sized chunks.
 std::vector<std::string> Describe(std::vector<Offer> const& list);
 

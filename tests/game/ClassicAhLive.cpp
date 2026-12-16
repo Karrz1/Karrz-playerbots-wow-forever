@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 #include "tc_catch2.h"
+#include <cmath>
 
 #include "../../src/modules/PlayerbotV2/Bot/AhLive.h"
 
@@ -71,14 +72,19 @@ TEST_CASE("The auction house keeps its live share of the city's bots, spread ove
     REQUIRE(CellTarget(150, 0, 25, 8, 30) == 30);   // no spot known: treated as one
 }
 
-TEST_CASE("A crowd of 30 at an auctioneer stays in reach and in front of the counter", "[ClassicAhLive]")
+TEST_CASE("Bots stand where live players stand at an auctioneer: in reach, in front", "[ClassicAhLive]")
 {
-    for (std::uint32_t slot = 0; slot < 30; ++slot)
+    for (int i = 0; i < 100; ++i)
     {
-        float ring = 0.f;
-        std::uint32_t angle = 99;
-        StandSlot(slot, ring, angle);
-        REQUIRE(ring <= 5.0f);
-        REQUIRE(angle < 8u);
+        float const u = float(i) / 100.0f;
+        float dist = 0.f, angle = 9.f;
+        LiveStandSpot(u, u, u, dist, angle);
+        REQUIRE(dist >= 1.2f);
+        REQUIRE(dist <= 5.0f);                       // in reach of the auctioneer
+        REQUIRE(std::fabs(angle) <= 80.0f * 0.0175f); // never behind the counter
     }
+    float dist = 0.f, angle = 0.f;
+    LiveStandSpot(0.5f, 0.5f, 0.9f, dist, angle);
+    REQUIRE(dist == Catch::Approx(2.61f));            // the live median
+    REQUIRE(angle == Catch::Approx(24.5f * 0.017453293f));
 }

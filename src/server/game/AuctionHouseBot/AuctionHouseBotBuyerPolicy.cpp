@@ -100,6 +100,18 @@ namespace
         return uint64(std::max<uint32>(proto->GetBaseItemLevel(), 1)) * _dropFloorPerLevel;
     }
 
+    // The price the game's own auction window puts in for the player (Blizzard_AuctionHouseSellFrame GetDefaultPrice): the vendor sell
+    // price times DEFAULT_AUCTION_PRICE_MULTIPLIER (1.5), raised to the next whole silver, at least 1 silver. With the live market
+    // prices (0.1.42) the fair price of cheap goods fell to their market value, often a few copper, and the price cap to three times
+    // that, so a player's listing at the price the window offers was never bought any more (Discord 12-13, Mansen). A listing at
+    // the window's own price counts as fair again; the market price still wins where it is higher.
+    uint64 ClientDefaultUnitPrice(ItemTemplate const* proto)
+    {
+        uint64 price = uint64(proto->GetSellPrice()) * 3 / 2;
+        price += SILVER - price % SILVER;   // the window's round-up: always to the next silver, even from a whole one
+        return std::max<uint64>(price, SILVER);
+    }
+
     // What the item is worth per unit: the vendor buy price, or four times the vendor sell price
     // (the same stand-in the seller uses when an item has no buy price).
     uint64 FairUnitPrice(ItemTemplate const* proto)
@@ -107,7 +119,7 @@ namespace
         // a known market price is what the item is worth, also below 1 silver and below the stand-ins
         // (AuctionHouseBot.Vanilla.MarketPrices); the seller lists at the same price
         if (uint64 market = AuctionBotVanilla::MarketUnitPrice(proto))
-            return market;
+            return std::max(market, ClientDefaultUnitPrice(proto));
 
         uint64 buy = proto->GetBuyPrice() / std::max<uint32>(1, proto->GetBuyCount());
         uint64 sell = uint64(proto->GetSellPrice()) * 4;

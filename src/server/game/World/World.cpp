@@ -214,6 +214,7 @@ World::World()
 
     _guidWarn = false;
     _guidAlert = false;
+    _guidAlertRestartPending = false;
     _warnDiff = 0;
     _warnShutdownTime = GameTime::GetGameTime();
 }
@@ -336,7 +337,7 @@ void World::TriggerGuidAlert()
     // Lock this only to prevent multiple maps triggering at the same time
     std::scoped_lock lock(_guidAlertLock);
 
-    DoGuidAlertRestart();
+    _guidAlertRestartPending = true;
     _guidAlert = true;
     _guidWarn = false;
 }
@@ -675,6 +676,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Instance.AhnQirajGatesOpen"sv, .DefaultValue = false, .Index = CONFIG_AQ_GATES_OPEN },
         { .Name = "Instance.BindOnEntry"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_BIND_ON_ENTRY },
         { .Name = "Instance.PersistRaidTrash"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_PERSIST_RAID_TRASH },
+        { .Name = "Instance.KeepDungeonProgress"sv, .DefaultValue = false, .Index = CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS, .Reloadable = false },
         { .Name = "Instance.MoltenCoreHoundsLinked"sv, .DefaultValue = false, .Index = CONFIG_MC_CORE_HOUNDS_LINKED },
         { .Name = "Instance.MoltenCoreSkipRunes"sv, .DefaultValue = false, .Index = CONFIG_MC_SKIP_RUNES },
         { .Name = "Instance.NefarianCapAdds"sv, .DefaultValue = false, .Index = CONFIG_BWL_NEFARIAN_CAP_ADDS },
@@ -753,6 +755,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Loot.SharedEncounterLoot"sv, .DefaultValue = true, .Index = CONFIG_LOOT_SHARED_ENCOUNTER_LOOT },
         { .Name = "Load.Locales"sv, .DefaultValue = true, .Index = CONFIG_LOAD_LOCALES },
         { .Name = "Classic.MountIndoorsRules"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_MOUNT_INDOORS_RULES },
+        { .Name = "Classic.ShapeshiftIndoorsRules"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES },
         { .Name = "Classic.SecuredBagSlotsForAll"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SECURED_BAG_SLOTS_FOR_ALL },
         { .Name = "Classic.ForeverCreatureHealth"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH },
         { .Name = "Classic.ForeverKillXp"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_FOREVER_KILL_XP },
@@ -767,6 +770,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.Hardcore"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_HARDCORE, .Reloadable = false },
         { .Name = "Classic.PetGearScaling"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_PET_GEAR_SCALING },
         { .Name = "Transmog.IgnoreLevelRequirement"sv, .DefaultValue = false, .Index = CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT },
+        { .Name = "Classic.ForeverRage"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_RAGE },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<uint32, INT_CONFIG_VALUE_COUNT> ints =
@@ -1046,6 +1050,9 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.PetGearScaling.DemonIntPct"sv, .DefaultValue = 0.3f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_INT, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DemonManaRegenPct"sv, .DefaultValue = 1.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_REGEN, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DemonHealingDonePct"sv, .DefaultValue = 0.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_HEALING, .Min = 0.0f, .Max = 1.0f },
+        // Classic.ForeverRage: rage per normal hit for each second of weapon speed (measured on live)
+        { .Name = "Classic.ForeverRage.OneHandPerSpeed"sv, .DefaultValue = 3.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND, .Min = 0.0f, .Max = 20.0f },
+        { .Name = "Classic.ForeverRage.TwoHandPerSpeed"sv, .DefaultValue = 4.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND, .Min = 0.0f, .Max = 20.0f },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<float, MAX_RATES> rates =
@@ -1362,7 +1369,11 @@ void World::LoadConfigSettings(bool reload)
         { 70, 1 }, { 242, 1 }, { 247, 1 },
         // new in the official 70338 sniffs; without them the 70338 client fails ASSERTSAFE(isRuleActive) in
         // PremadeGroupFinderStyleUtils.cpp (group finder) and crashed later in the same session
-        { 251, 1 }, { 252, 1 }, { 253, 0 } })
+        { 251, 1 }, { 252, 1 }, { 253, 0 },
+        // live 1.60.1 sends eight more (sniffs 1-2 Dec 2026, builds 71139-71346). Suspected cause of the pet tab differing from
+        // live (Baraburil, Natacha 12-14): ours shows no loyalty level after the pet's name, armor 0, damage 1-1, 0% crit and no
+        // attack power or haste lines; live shows all of them. The rules' names are not known, so all eight go in as live sends them.
+        { 249, 500 }, { 255, 1 }, { 259, 1 }, { 262, 0 }, { 265, 1 }, { 267, 3 }, { 271, 1 }, { 275, 1 } })
         _gameRules.push_back({ .Rule = ::GameRule(rule), .Value = value });
     _gameRules.push_back({ .Rule = ::GameRule(200), .Value = 0.5f });
 
@@ -1594,6 +1605,7 @@ bool World::SetInitialWorldSettings()
     // Must be called before `respawn` data
     TC_LOG_INFO("server.loading", "Loading instances...");
     sMapMgr->InitInstanceIds();
+    sInstanceLockMgr.LoadDungeonProgress(); // before Load(): its stale respawn sweep must spare the kept dungeons
     sInstanceLockMgr.Load();
 
     TC_LOG_INFO("server.loading", "Loading Localization strings...");
@@ -2663,6 +2675,9 @@ void World::Update(uint32 diff)
         m_timers[WUPDATE_GUILDSAVE].Reset();
         sGuildMgr->SaveGuilds();
     }
+
+    if (_guidAlertRestartPending.exchange(false))
+        DoGuidAlertRestart();
 
     // Check for shutdown warning
     if (_guidWarn && !_guidAlert)

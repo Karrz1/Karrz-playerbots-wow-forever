@@ -834,6 +834,11 @@ public:
     // The owner's Pull / Pull back reached this (non-pulling) bot: in a party the DPS then wait for his Attack, at most 6 s from the
     // tank's first hit (EvaluateThreatHold). 0 = never.
     void       note_owner_pull(uint32 now_ms) { owner_pull_ms_ = now_ms ? now_ms : 1u; }
+    // The leader sent this tank to pull ("pull" / "tank" with his selection, BotCommandParser): while that pull is the group's fight the
+    // tank counts as standing by the leader for the group's reach (GroupMemberSummary::sent_to_pull, GroupControl::SentPullActive).
+    // 0 = never.
+    void       note_sent_to_pull(uint32 now_ms) { sent_pull_ms_.store(now_ms ? now_ms : 1u, std::memory_order_relaxed); }
+    uint32     sent_pull_ms() const { return sent_pull_ms_.load(std::memory_order_relaxed); }
     uint32     owner_pull_ms() const { return owner_pull_ms_; }
     void       set_last_owner_name(std::string name) { last_owner_name_ = std::move(name); }
     std::string const& last_owner_name() const { return last_owner_name_; }
@@ -850,8 +855,8 @@ public:
     // handlers (world thread), read by the bot worker.
     FormationSpacing formation_spacing() const
     { return FormationSpacing(formation_spacing_.load(std::memory_order_relaxed)); }
-    // Choosing a preset drops any numeric spacing; a "distance <n>" order sets exact yards (memory only, like the
-    // preset), which then overrides the preset everywhere spacing is read.
+    // Choosing a preset drops any numeric spacing; a "distance <n>" order sets exact yards, which then overrides the
+    // preset everywhere spacing is read. Both are saved with the squad state (OwnerRegistry::SaveFormationSpacing).
     void set_formation_spacing(FormationSpacing s)
     {
         formation_spacing_.store(uint8(s), std::memory_order_relaxed);
@@ -2527,11 +2532,28 @@ public:
     // between path segments / mob kills / snapshot ticks.
     uint32 last_moving_ms() const { return last_moving_ms_; }
     void   set_last_moving_ms(uint32 ms) { last_moving_ms_ = ms; }
+    // Playerbot.World.MountLongWalks: when this bot last mounted (or took a travel form) for a long walk; the next such mount waits
+    // kLongWalkMountGapMs (VendorRules.cpp ChunkedWalkToward).
+    // GrindMoveOn (idle:grind_roam): which of the grind spots near it the bot works now (a salt for the pick) and since when it has
+    // stood at that spot with nothing of its level left in reach.
+    uint32 grind_spot_salt() const { return grind_spot_salt_; }
+    void   next_grind_spot() { ++grind_spot_salt_; grind_spot_idle_since_ms_ = 0; }
+    uint32 grind_spot_idle_since_ms() const { return grind_spot_idle_since_ms_; }
+    void   set_grind_spot_idle_since_ms(uint32 ms) { grind_spot_idle_since_ms_ = ms; }
+    uint32 last_long_walk_mount_ms() const { return last_long_walk_mount_ms_; }
+    void   set_last_long_walk_mount_ms(uint32 ms) { last_long_walk_mount_ms_ = ms ? ms : 1u; }
     // Playerbot.World.LiveIdle: the standstill (its last_moving_ms) idle:ambient_sit last rolled sit / lie down / stand for.
     uint32 live_settle_rolled_for_ms() const { return live_settle_rolled_for_ms_; }
     uint32 live_still_since_ms() const { return live_still_since_ms_; }
     void   set_live_still_since_ms(uint32 ms) { live_still_since_ms_ = ms; }
     void   set_live_settle_rolled_for_ms(uint32 ms) { live_settle_rolled_for_ms_ = ms; }
+    // Playerbot.World.LiveIdle craft batch (idle:live_craft): the recipe, casts left, when the next batch is due, when this one began,
+    // and whether its reagents were stocked.
+    struct LiveCraft { uint32 spell = 0; uint32 left = 0; uint32 next_due_ms = 0; uint32 started_ms = 0; uint32 last_cast_ms = 0; bool stocked = false; ObjectGuid last_item; };
+    LiveCraft&       live_craft()       { return live_craft_; }
+    uint32 live_fish_due_ms() const { return live_fish_due_ms_; }   // idle:live_fish_walk: when this bot's next capital fishing trip is due
+    void   set_live_fish_due_ms(uint32 ms) { live_fish_due_ms_ = ms; }
+    LiveCraft const& live_craft() const { return live_craft_; }
 
     // Throttle stamp for the `[quest_no_offers]` diagnostic in
     // BotSnapshotBuilder — we want one log line per bot per ~5s, not
@@ -3026,6 +3048,8 @@ public:
         OpenContainer   = 63,  // target = the item's guid_low (bit 62 set: the Pick Lock cast on it). idle:open_container: one try per
                                // item per 5 min default, so a lock the bot can't pick or an item the server won't open is not retried
                                // every tick.
+        QuestAreaTrigger = 64, // target = the AreaTrigger id. idle:quest_areatrigger:in: the bot inside an exploration trigger says so as a
+                               // client does (CMSG_AREA_TRIGGER), once per trigger per 5 s while the objective stays open.
     };
     static constexpr uint32 kActionRetryLockoutMs = 5u * 60u * 1000u;
     // Per-kind cooldown override — most actions use the 5 min default, but
@@ -3223,6 +3247,10 @@ public:
                 // 5s lets the retry land once the bot gains LoS; once durability
                 // recovers the critical_repair gate stops firing entirely, so a
                 // no-op RepairAll on already-full gear never spams.
+                return 5u * 1000u;
+            case ActionKind::QuestAreaTrigger:
+                // 5 s: the credit shows in the next snapshot and the rule moves on; a send the server did not credit (the bot at the
+                // volume's edge, a condition not met yet) is tried again soon, not after 5 min.
                 return 5u * 1000u;
             case ActionKind::DungeonHandDoor:
                 // 5 s, not the 5 min default: the click has no feedback to the rule, and a door the click did not open stays shut
@@ -3707,6 +3735,8 @@ private:
     bool   was_resting_ = false;
     uint32 rest_stood_ms_ = 0;
     uint32 last_resting_ms_ = 0;
+    uint32 rest_walk_off_ms_ = 0;   // the anchor first moved during this rest (0: not yet / not resting), Classic::LedRestKeepsSeat
+    bool   rest_follow_dropped_ = false;   // the rest leash dropped the FOLLOW generator for this rest
     std::vector<std::pair<ObjectGuid, uint32>> chase_unreachable_;   // target, until (ms)
     int32  rest_aura_left_ms_ = -1;
     std::atomic<bool> stay_return_set_{false};
@@ -3925,6 +3955,7 @@ private:
     std::atomic<SelfControl::Mask> self_features_{SelfControl::kAll};   // self_features(): SelfControl::Feature bits
     uint32         owner_attack_ms_       = 0;
     uint32         owner_pull_ms_         = 0;
+    std::atomic<uint32> sent_pull_ms_{0};
     std::string    last_owner_name_;
     uint8          formation_slot_        = 0;
     FormationType  formation_type_        = FormationType::Free;
@@ -4711,8 +4742,13 @@ private:
     uint32 last_quest_diag_ms_ = 0;
     uint32 last_accept_stall_diag_ms_ = 0;
     uint32 last_moving_ms_     = 0;     // for idle:ambient_sit sustained-idle gate
+    uint32 last_long_walk_mount_ms_ = 0;   // MountLongWalks: last mount for a long walk (0 = never)
+    uint32 grind_spot_salt_ = 0;           // GrindMoveOn: the spot pick's salt (bumped to move on)
+    uint32 grind_spot_idle_since_ms_ = 0;  // GrindMoveOn: at the spot with nothing to fight since (0 = not)
     uint32 live_settle_rolled_for_ms_ = 0;   // Playerbot.World.LiveIdle: one sit roll per standstill
     uint32 live_still_since_ms_ = 0;         // Playerbot.World.LiveIdle: idle:live_sit's own standstill clock
+    LiveCraft live_craft_;                   // Playerbot.World.LiveIdle: idle:live_craft's batch
+    uint32 live_fish_due_ms_ = 0;            // Playerbot.World.LiveIdle: idle:live_fish_walk's clock
     // Throttle for the `[wander_reason]` diagnostic — 1 line per bot
     // per 60s. Wander fires ~1000+/min fleet-wide.
     uint32 last_wander_diag_ms_ = 0;
@@ -6173,6 +6209,31 @@ public:
     uint32 since_rest_broken_ms(uint32 now_ms) const
     {
         return rest_stood_ms_ != 0 && now_ms >= rest_stood_ms_ ? now_ms - rest_stood_ms_ : ~0u;
+    }
+    // The rest leash (Classic::LedRestKeepsSeat): since the follow anchor first moved during the bot's current rest (0: it has not, or the
+    // bot is not resting). Noted by the follow every tick; a rest that ends clears it.
+    uint32 rest_walk_off_ms(bool resting, bool anchor_moving, uint32 now_ms)
+    {
+        if (!resting)
+        {
+            rest_walk_off_ms_ = 0;
+            rest_follow_dropped_ = false;
+            return 0;
+        }
+        if (rest_walk_off_ms_ == 0 && anchor_moving)
+            rest_walk_off_ms_ = now_ms ? now_ms : 1u;
+        if (rest_walk_off_ms_ == 0 || now_ms < rest_walk_off_ms_)
+            return 0;
+        return now_ms - rest_walk_off_ms_ ? now_ms - rest_walk_off_ms_ : 1u;
+    }
+    // Once per rest: true the first time it is asked. The FOLLOW generator a bot sat down with survives StopMoving and re-splines the bot
+    // toward the anchor once he leaves its range, which stands it up whatever the rules decide; the leash drops it once (Clear + MoveIdle).
+    bool take_rest_follow_drop()
+    {
+        if (rest_follow_dropped_)
+            return false;
+        rest_follow_dropped_ = true;
+        return true;
     }
     // Since the bot was last seen eating / drinking (~0u: never). The "drinking" line is said once per rest (Classic::SayDrinkingIfDue).
     uint32 since_resting_ms(uint32 now_ms) const

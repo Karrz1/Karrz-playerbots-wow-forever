@@ -44,6 +44,7 @@ import math
 import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -1500,8 +1501,18 @@ def main():
         time.sleep(POLL_S)
 
 
+def _stop_on_sigterm(signum, frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    # In a container this runs as PID 1, and the kernel drops a signal PID 1 has no handler for: the SIGTERM a stop sends was
+    # ignored, so every container or service stop waited out its whole grace period for the SIGKILL. SIGTERM now stops it
+    # like Ctrl-C, and the exit does not wait for the worker pool's in-flight model calls (their answers have nowhere to go).
+    signal.signal(signal.SIGTERM, _stop_on_sigterm)
     try:
         main()
     except KeyboardInterrupt:
         pass
+    sys.stdout.flush()
+    os._exit(0)

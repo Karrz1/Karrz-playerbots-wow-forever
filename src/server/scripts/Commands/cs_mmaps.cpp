@@ -287,6 +287,14 @@ public:
         handler->PSendSysMessage("StartPosition     (%.3f, %.3f, %.3f)", start.x, start.y, start.z);
         handler->PSendSysMessage("EndPosition       (%.3f, %.3f, %.3f)", end.x, end.y, end.z);
         handler->PSendSysMessage("ActualEndPosition (%.3f, %.3f, %.3f)", actualEnd.x, actualEnd.y, actualEnd.z);
+        if (!path.IncompleteReason().empty())
+            handler->PSendSysMessage("Incomplete: %s", path.IncompleteReason().c_str());
+        if (!path.DiveRefusal().empty())
+            handler->PSendSysMessage("No swim down: %s", path.DiveRefusal().c_str());
+        if (!path.SwimNote().empty())
+            handler->PSendSysMessage("Swim: %s", path.SwimNote().c_str());
+        for (uint32 i = 0; i < pointPath.size(); ++i)
+            handler->PSendSysMessage("  point %u (%.2f, %.2f, %.2f)", i, pointPath[i].x, pointPath[i].y, pointPath[i].z);
 
         if (!player->IsGameMaster())
             handler->PSendSysMessage("Enable GM mode to see the path points.");

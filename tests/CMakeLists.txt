@@ -101,6 +101,13 @@ if(BUILD_PLAYERBOT_V2)
   target_link_libraries(tests PRIVATE playerbot-v2)
 endif()
 
+# The Register Panel module's rules (src/modules/RegisterPanel) are only tested in a build with the module.
+if(BUILD_REGISTER_PANEL)
+  target_link_libraries(tests PRIVATE register-panel)
+else()
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/game/RegisterPanelRules.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
+endif()
+
 # game.lib uses extractor_common (Road corridors) when the tools are built; it reaches the test link line through game.
 # Tests that use it directly (tests/tools) have their own executable below.
 

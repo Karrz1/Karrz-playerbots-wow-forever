@@ -1090,7 +1090,7 @@ std::uint32_t WizardOilEnchant()
             continue;
         if (SpellInfo const* si = sSpellMgr->GetSpellInfo(std::uint32_t(eff->SpellID), DIFFICULTY_NONE))
             for (SpellEffectInfo const& e : si->GetEffects())
-                if (e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY))
+                if (e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) || e.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2))
                     return std::uint32_t(e.MiscValue);
     }
     return 0;

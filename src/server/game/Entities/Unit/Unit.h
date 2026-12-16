@@ -1115,7 +1115,9 @@ class TC_GAME_API Unit : public WorldObject
         bool HasBreakableByDamageAuraType(AuraType type, uint32 excludeAura = 0) const;
         bool HasBreakableByDamageCrowdControlAura(Unit const* excludeCasterChannel = nullptr) const;
 
-        bool HasStealthAura()      const { return HasAuraType(SPELL_AURA_MOD_STEALTH); }
+        // stealthed by a positive SPELL_AURA_MOD_STEALTH (the only thing that sets a unit's stealth flags); a stealth
+        // penalty such as Touch of Zanzil (-50) does not count
+        bool HasStealthAura()      const { return m_stealth.GetFlags() != 0; }
         bool HasInvisibilityAura() const { return HasAuraType(SPELL_AURA_MOD_INVISIBILITY); }
         bool IsFeared()  const { return HasAuraType(SPELL_AURA_MOD_FEAR); }
         bool HasRootAura() const { return HasAuraType(SPELL_AURA_MOD_ROOT) || HasAuraType(SPELL_AURA_MOD_ROOT_2) || HasAuraType(SPELL_AURA_MOD_ROOT_DISABLE_GRAVITY); }
@@ -1154,7 +1156,10 @@ class TC_GAME_API Unit : public WorldObject
 
         void DeMorph();
 
-        void SendAttackStateUpdate(CalcDamageInfo* damageInfo);
+        // sendSwingLandedLog = false: the caller deals the damage first and then sends SendAttackSwingLandedLog itself, so the log reads
+        // the victim's real health after the swing
+        void SendAttackStateUpdate(CalcDamageInfo* damageInfo, bool sendSwingLandedLog = true);
+        void SendAttackSwingLandedLog(CalcDamageInfo const* damageInfo, int32 overDamage);
         void SendAttackStateUpdate(uint32 HitInfo, Unit* target, uint8 SwingType, SpellSchoolMask damageSchoolMask, uint32 Damage, uint32 AbsorbDamage, uint32 Resist, VictimState TargetState, uint32 BlockedAmount, uint32 RageGained);
         void SendSpellNonMeleeDamageLog(SpellNonMeleeDamage const* log);
         void SendPeriodicAuraLog(SpellPeriodicAuraLogInfo* pInfo);

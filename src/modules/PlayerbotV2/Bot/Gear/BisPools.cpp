@@ -34,6 +34,10 @@ constexpr PoolEntry kHunter[] = {
     { Kind::Back,    3, "Cloak of the Fallen God" },
     { Kind::Ring,    3, "Ring of the Cryptstalker" },
     { Kind::Ring,    3, "Band of Reanimation" },
+    { Kind::Ranged,  1, "Striker's Mark" },
+    { Kind::Ranged,  1, "Blastershot Launcher" },
+    { Kind::Ranged,  2, "Ashjre'thul, Crossbow of Smiting" },
+    { Kind::Ranged,  3, "Nerubian Slavemaker" },
 };
 
 // Casters: mage, warlock, shadow priest, balance druid.
@@ -52,13 +56,17 @@ constexpr PoolEntry kCaster[] = {
     { Kind::Ring,    3, "Ring of the Eternal Flame" },
     { Kind::Ring,    3, "Ring of the Fallen God" },
     { Kind::Ring,    3, "Band of the Inevitable" },
-    // Off hand and wand, from the items this client has (itemsparse-decoded.tsv 2026-10-22): the vanilla caster weapons by name (Staff of the Shadow
-    // Flame, Hand of Edward the Odd, Sapphiron's Eyes, Wand of Qiraji Nobility) are not in its item table. Kris of Unspoken Names stays the main hand.
+    // Off hand and wand. The client of 10-22 lacked the vanilla Naxxramas pieces; later builds have them (bots wore Wand of Qiraji Nobility and
+    // Dragon's Touch on b47, 12-15). A name the data lacks is logged as "[bis] unresolved" and skipped; the role score still decides.
     { Kind::Offhand, 1, "Therazane's Touch" },
     { Kind::Offhand, 2, "Master Dragonslayer's Orb" },
     { Kind::Offhand, 3, "Royal Scepter of Vek'lor" },
+    { Kind::Offhand, 3, "Sapphiron's Right Eye" },
     { Kind::Ranged,  1, "Greater Eternal Wand" },
     { Kind::Ranged,  1, "Brilliant Wand" },
+    { Kind::Ranged,  2, "Dragon's Touch" },
+    { Kind::Ranged,  3, "Wand of Qiraji Nobility" },
+    { Kind::Ranged,  3, "Doomfinger" },
 };
 
 // Healers: priest, druid, paladin, shaman.
@@ -79,6 +87,18 @@ constexpr PoolEntry kHealer[] = {
     { Kind::Ring,    3, "Ring of the Martyr" },
     { Kind::Ring,    3, "Ring of Redemption" },
     { Kind::Ring,    3, "Ring of the Earthshatterer" },
+    // Off hand (held item or a healer's shield), wand, and the class relics (librams, idols, totems; the generator keeps each to its class).
+    { Kind::Offhand, 2, "Malistar's Defender" },
+    { Kind::Offhand, 3, "Sapphiron's Left Eye" },
+    { Kind::Ranged,  1, "Mar'li's Touch" },
+    { Kind::Ranged,  3, "Wand of the Whispering Dead" },
+    { Kind::Ranged,  3, "Wand of Fates" },
+    { Kind::Ranged,  1, "Idol of Health" },
+    { Kind::Ranged,  3, "Idol of Rejuvenation" },
+    { Kind::Ranged,  3, "Libram of Light" },
+    { Kind::Ranged,  3, "Totem of Sustaining" },
+    { Kind::Ranged,  3, "Totem of Life" },
+    { Kind::Ranged,  2, "Libram of Divinity" },
 };
 
 // Tanks: protection warrior, feral druid (defensive and threat entries both; the role score decides).
@@ -99,6 +119,10 @@ constexpr PoolEntry kTank[] = {
     { Kind::Ring,    3, "Ring of Emperor Vek'lor" },
     { Kind::Ring,    3, "Ring of the Godslayer" },
     { Kind::Ring,    3, "Signet of the Fallen Defender" },
+    { Kind::Offhand, 1, "Aegis of the Blood God" },
+    { Kind::Offhand, 2, "Elementium Reinforced Bulwark" },
+    { Kind::Ranged,  1, "Idol of Brutality" },
+    { Kind::Ranged,  3, "Libram of Truth" },
 };
 
 } // namespace

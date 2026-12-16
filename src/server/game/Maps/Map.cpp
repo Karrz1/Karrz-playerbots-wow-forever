@@ -3242,6 +3242,15 @@ bool InstanceMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/)
 
     BindPlayerOnEntry(player);
 
+    // Instance.KeepDungeonProgress: remember the dungeon copy this player is in, so that after a restart they (and their group) get it back
+    if (KeepsDungeonProgress() && !player->GetSession()->IsBot())
+    {
+        bool const firstPlayer = !sInstanceLockMgr.IsKeptDungeonInstance(GetId(), GetInstanceId());
+        sInstanceLockMgr.SetDungeonProgressOwner(player->GetGUID(), GetId(), GetInstanceId());
+        if (firstPlayer && i_data)
+            sInstanceLockMgr.SaveDungeonProgress(GetInstanceId(), GetId(), GetDifficultyID(), i_data->GetSaveData(), false);
+    }
+
     return true;
 }
 
@@ -3273,10 +3282,35 @@ void InstanceMap::BindPlayerOnEntry(Player* player)
 
 bool InstanceMap::PersistsRespawnTimes() const
 {
+    // Instance.KeepDungeonProgress: killed creatures of a kept dungeon stay dead over a restart (until their normal respawn time)
+    if (KeepsDungeonProgress())
+        return true;
+
     if (!IsRaid() || !sWorld->getBoolConfig(CONFIG_INSTANCE_PERSIST_RAID_TRASH) || !i_instanceLock || i_instanceLock->IsExpired())
         return false;
 
     return i_respawnsPersisted || !i_instanceLock->IsNew();
+}
+
+bool InstanceMap::KeepsDungeonProgress() const
+{
+    if (!sWorld->getBoolConfig(CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS) || IsBattlegroundOrArena())
+        return false;
+
+    MapDifficultyEntry const* mapDifficulty = GetMapDifficulty();
+    return mapDifficulty && !mapDifficulty->HasResetSchedule();
+}
+
+void InstanceMap::SaveDungeonProgress(bool synchronous /*= false*/)
+{
+    if (!KeepsDungeonProgress() || !i_data)
+        return;
+
+    // only instances a real player has been in are kept (AddPlayerToMap); a copy only bots or a script ever loaded has nothing to keep
+    if (!sInstanceLockMgr.IsKeptDungeonInstance(GetId(), GetInstanceId()))
+        return;
+
+    sInstanceLockMgr.SaveDungeonProgress(GetInstanceId(), GetId(), GetDifficultyID(), i_data->GetSaveData(), synchronous);
 }
 
 void InstanceMap::Update(uint32 t_diff)
@@ -3336,6 +3370,26 @@ void InstanceMap::CreateInstanceData()
 
     if (!i_instanceLock || i_instanceLock->IsNew())
     {
+        // Instance.KeepDungeonProgress: this dungeon was running when the server went down; pick its state up again
+        if (KeepsDungeonProgress())
+        {
+            if (Optional<InstanceLockMgr::KeptDungeonProgress> kept = sInstanceLockMgr.GetKeptDungeonProgress(GetInstanceId(), GetId()))
+            {
+                i_dungeonProgressRestored = true;
+                i_savedData = kept->Data;
+                TC_LOG_INFO("maps", "Instance.KeepDungeonProgress: map {} ({}) instance {} restored from kept progress \"{}\"",
+                    GetId(), GetMapName(), GetInstanceId(), i_savedData);
+                if (i_data)
+                {
+                    if (!i_savedData.empty())
+                        i_data->Load(i_savedData.c_str());
+                    else
+                        i_data->Create();
+                }
+                return;
+            }
+        }
+
         if (i_data)
             i_data->Create();
         return;
@@ -4334,7 +4388,13 @@ void Map::SendZoneDynamicInfo(uint32 zoneId, Player* player) const
 {
     auto itr = _zoneDynamicInfo.find(zoneId);
     if (itr == _zoneDynamicInfo.end())
+    {
+        // A zone with no weather of its own is clear. Live sends that on every zone change; sending nothing left the client
+        // drawing the last zone's rain or snow (Discord 12-15: snow in Westfall after a snowy zone).
+        if (!player->HasAuraType(SPELL_AURA_FORCE_WEATHER))
+            Weather::SendFineWeatherUpdateToPlayer(player);
         return;
+    }
 
     if (uint32 music = itr->second.MusicId)
         player->SendDirectMessage(WorldPackets::Misc::PlayMusic(music).Write());

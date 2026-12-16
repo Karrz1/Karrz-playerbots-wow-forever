@@ -1276,8 +1276,25 @@ void GroupFinderListings::OnGroupChanged(Group const* group)
     if (!group)
         return;
     auto itr = LfgListings.find(group->GetLeaderGUID());
-    if (itr != LfgListings.end())
+    if (itr == LfgListings.end())
+        return;
+    if (!group->IsFull())
+    {
         LogLfgListing("updated", itr->first, itr->second);
+        return;
+    }
+    // A full group is no longer looking for members: the listing comes down the way a delist by the leader does, and
+    // posting it again is the leader's call (a member who leaves does not put it back up).
+    LfgListing const listing = std::move(itr->second);
+    ObjectGuid const leaderGuid = itr->first;
+    LfgListings.erase(itr);
+    LogLfgListing("delisted", leaderGuid, listing);
+    Player* leader = ObjectAccessor::FindConnectedPlayer(leaderGuid);
+    if (!leader)
+        return;
+    if (WorldSession* session = leader->GetSession())
+        SendLfgListStatus(session, listing, false);
+    sScriptMgr->OnPlayerGroupFinderListing(leader, listing.CategoryId, listing.Activities, false);
 }
 
 void GroupFinderListings::OnLogout(Player const* player)

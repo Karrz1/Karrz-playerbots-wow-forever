@@ -35,6 +35,7 @@
 // (has_actionable_quest). Town presence and destinations come from
 // TownNpcIndex (world spawn data, vanilla service flags only).
 
+#include "Bot/WorldMountPace.h"
 #include "Bot/IdleRule.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
@@ -475,11 +476,12 @@ bool DriveTrip(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, char
         return false;
     }
     if (!s.is_mounted() && !s.is_indoors() && d > 150.0f
-        && (st.last_mount_ms == 0 || now_ms - st.last_mount_ms > 30000u))
+        && (st.last_mount_ms == 0 || now_ms - st.last_mount_ms > 30000u) && ::Playerbot::V2::WorldMountPace::Ok(s, ai, now_ms))
     {
         st.last_mount_ms = now_ms;
         if (emit.mount_appropriate())
         {
+            ::Playerbot::V2::WorldMountPace::Note(s, ai, now_ms, ::Playerbot::V2::WorldMountPace::RpgTrip);
             ai.set_last_rule_fired(tag);
             return true;
         }

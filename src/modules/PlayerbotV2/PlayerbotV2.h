@@ -108,6 +108,7 @@ public:
     void OnRaidSubgroupChanged(Group* group, ObjectGuid member, uint8 subgroup);
     // A player set a bot's party role in the role menu (CMSG_SET_ROLE): the bot takes it as its declared role.
     void OnMemberRoleSet(Group* group, ObjectGuid setter, ObjectGuid member, uint8 newRole);
+    void OnGroupDisband(Group* group);
     void OnGroupMemberRemoved(Group* group, ObjectGuid member, uint8 method, ObjectGuid kicker);
     // SC-P2b: a new guild member joined — one online bot guildmate welcomes.
     void OnGuildMemberAdded(uint64 guild_id, ObjectGuid joiner_guid, std::string const& joiner_name);
@@ -466,5 +467,10 @@ private:
     std::unordered_map<void const*, uint32> map_worker_slot_;
     uint32 next_worker_slot_ = 0;
 };
+
+// Answers a headless bot's pending teleport (near or far) the way a client does, with the ack. The world update drives it for every
+// registered bot; the scenario runner drives it for its stand-in, which it takes off the registry to play like a player.
+// World thread only.
+void DriveTeleportAck(Player* p);
 
 } // namespace Playerbot::V2

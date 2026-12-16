@@ -199,6 +199,7 @@ bool FollowMovementGenerator::Initialize(Unit* owner)
     _targetVelocityX = _targetVelocityY = _targetVelocityZ = 0.0f;
     _predictedRepathDist = 0.0f;
     _stopCorrectionDone = false;
+    _heelBlocked = false;
     _settleFacingDone = false;
     // Pets and guardians of a player are throttled too: the stock rule re-launches on ANY leader movement, and each relaunch used
     // to arrive as a stop packet plus new spline on a player-owned pet (Karrz, Ironforge 2026-10-26: a bot hunter's wolf). Pet
@@ -297,7 +298,13 @@ bool FollowMovementGenerator::Update(Unit* owner, uint32 diff)
         !_settleFacingDone && PositionOkay(owner, target, range, _angle) &&
         GameTime::GetGameTimeMS() - _petRestMs >= 300)
     {
-        owner->SetFacingTo(target->GetOrientation());    // settled pets take the leader's facing, as on live
+        // Only when the pet does not already face that way. The face is an immediate generator: it deactivates this follow, and
+        // the reactivation (Reset -> Initialize) clears _settleFacingDone, so a settled pet faced again on the next update, and
+        // again - a zero-length facing spline every server tick to everyone in sight for as long as the leader stood (gpufix-b
+        // capture 14 Dec: a bot hunter's boar beside its owner, 11,958 of them in 10 minutes, all at the same spot and angle).
+        if (std::fabs(Position::NormalizeOrientation(owner->GetOrientation() - target->GetOrientation())) > 0.02f &&
+            std::fabs(Position::NormalizeOrientation(target->GetOrientation() - owner->GetOrientation())) > 0.02f)
+            owner->SetFacingTo(target->GetOrientation());    // settled pets take the leader's facing, as on live
         _settleFacingDone = true;
     }
 
@@ -380,8 +387,14 @@ bool FollowMovementGenerator::Update(Unit* owner, uint32 diff)
     // formation pet that is out of position while the leader stands still - follow began off-slot, a
     // pathing fallback left it short, anything. Trigger on its own; PositionOkay inside the launch
     // path does the actual out-of-position test, and the repath throttle owns the cadence.
+    // The heel also needs somewhere to go. When the slot cannot be reached (a wall, a tree, a ledge), the path ends where
+    // the pet already stands: the launch is a zero-length spline that finalizes on the next update, and the heel fired
+    // again every server tick - ~30 move packets a second per pet to every nearby client, for as long as the leader
+    // stood still. A heel that gains nothing waits for the leader to move or turn.
+    if (targetShifted)
+        _heelBlocked = false;
     bool const stationaryHeel = !targetShifted && IsExactFormationFollower(owner, target) && !target->isMoving() &&
-        _lastTargetPosition;
+        _lastTargetPosition && !_heelBlocked;
 
     if (targetShifted || stationaryHeel || stopCorrection)
     {
@@ -508,6 +521,20 @@ bool FollowMovementGenerator::Update(Unit* owner, uint32 diff)
             {
                 owner->StopMoving();
                 return true;
+            }
+
+            // A path that ends where the follower already stands gains nothing while the leader stands still. Launching it
+            // anyway sent a zero-length spline that finalized on the next update, which re-armed the follow (the cut-short
+            // relaunch above, or the stationary heel) - a new move packet every server tick until the leader moved.
+            if (!target->isMoving() && !stopCorrection)
+            {
+                G3D::Vector3 const& end = _path->GetActualEndPosition();
+                if (owner->GetExactDist2dSq(end.x, end.y) < FORMATION_ARRIVE_DIST * FORMATION_ARRIVE_DIST)
+                {
+                    _heelBlocked = true;
+                    _lastTargetPosition = target->GetPosition();
+                    return true;
+                }
             }
 
             owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);

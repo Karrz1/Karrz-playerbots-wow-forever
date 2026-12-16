@@ -174,6 +174,11 @@ public:
         // The owner's standing orders (kOwnerOrder* bits): read with the squad state, written by SaveOwnerOrders only, so a SaveSquadState
         // from a freshly built SquadState never clears them.
         uint8 owner_orders   = 0;
+        // The owner's spacing order (migration 0083): the preset ("spacing tight|close|spread", a FormationSpacing, Close = 1) and
+        // the exact yards of a "distance <n>" order (0 = the preset's yards). Written by SaveFormationSpacing only, for the same
+        // reason as owner_orders.
+        uint8 formation_spacing = 1;
+        float spacing_yards     = 0.f;
     };
     // playerbot_v2_character.owner_orders bits (migration 0060).
     static constexpr uint8 kOwnerOrderLootAll = 0x01;   // "loot all": rolls on everything, greys included
@@ -188,14 +193,18 @@ public:
     // The owner's standing orders ("loot all", "gather on", the stance), kept across relog, `.bot call` and restart (Alex Black Cat, RU general
     // 11-21: an alt's gather and loot all were gone after every relog). kOwnerOrder* bits.
     void SaveOwnerOrders(BotId bot, uint8 orders) const;
+    // The owner's spacing order (preset + "distance <n>" yards, SquadState::formation_spacing / spacing_yards), kept across relog,
+    // `.bot call` and restart like the follow distance (scourn 12-13: the spacing was memory only, back to the default after a relog
+    // unless the /fb add-on re-sent it).
+    void SaveFormationSpacing(BotId bot, uint8 preset, float yards) const;
 
     // Column list LoadSquadState selects, in the order SquadStateFromFields
     // reads them. A caller that already reads the bot's playerbot_v2_character
     // row (the bot-login path) selects these alongside its own columns and
     // parses them with SquadStateFromFields instead of a second round trip.
     static constexpr char const* kSquadStateColumns =
-        "formation_type, formation_slot, follow_distance_yd, owner_verbose, owner_orders";
-    static constexpr uint32 kSquadStateFieldCount = 5;
+        "formation_type, formation_slot, follow_distance_yd, owner_verbose, owner_orders, formation_spacing, spacing_yd";
+    static constexpr uint32 kSquadStateFieldCount = 7;
     // Parse the kSquadStateFieldCount kSquadStateColumns fields starting at `f`.
     static SquadState SquadStateFromFields(Field const* f);
 

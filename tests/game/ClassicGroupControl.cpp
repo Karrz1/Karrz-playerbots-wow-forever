@@ -137,3 +137,22 @@ TEST_CASE("GroupControl: a bot fighting the group's fight is not walked back to 
     CHECK_FALSE(FightOwnsMovement(false, true, true, true, 10.f, 10.f));
     CHECK_FALSE(FightOwnsMovement(true, true, true, true, 10.f, kFightMoveLeashYd));
 }
+
+TEST_CASE("GroupControl: the tank the leader sent to pull fights for the group however far it stands", "[groupcontrol]")
+{
+    using namespace Playerbot::GroupControl;
+    uint32_t const sent = 100000;
+    // Walking to the pull: counts for kSentPullWalkMs, in combat or not.
+    CHECK(SentPullActive(sent, sent, false));
+    CHECK(SentPullActive(sent, sent + kSentPullWalkMs, false));
+    CHECK_FALSE(SentPullActive(sent, sent + kSentPullWalkMs + 1, false));
+    // raidbots-1214 run6: the tank met a Fel Pollutant on the way and fought it for 216 s, 50 y from the leader: still the group's.
+    CHECK(SentPullActive(sent, sent + 216000, true));
+    CHECK_FALSE(SentPullActive(sent, sent + kSentPullFightMs + 1, true));
+    // Never sent, or a stamp from the future (clock wrap): no.
+    CHECK_FALSE(SentPullActive(0, sent, true));
+    CHECK_FALSE(SentPullActive(sent, sent - 1, true));
+    // The join with the sent tank standing for the leader (member_to_leader 0): the mob 52 y from the leader, 3 y from the tank.
+    CHECK(LeaderFightMayJoin(false, 52.0f, 0.0f, 3.0f));
+    CHECK_FALSE(LeaderFightMayJoin(false, 52.0f, 50.0f, 3.0f));
+}

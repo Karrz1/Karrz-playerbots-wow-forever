@@ -347,19 +347,50 @@ void BotSetupPipeline::EnsureBags(Player* bot)
         {
             Bag* eb = existing->ToBag();
             if (!eb || eb->GetBagSize() >= kTargetBagSlots) continue;   // already adequate
+            // Only a plain bag is swapped. A quiver or ammo pouch (its own item class), a soul, herb, enchanting or mining bag is
+            // kept as it is, as a player keeps one: the quiver's ranged haste and the bag family are what it was chosen for.
+            ItemTemplate const* etpl = existing->GetTemplate();
+            if (!etpl || etpl->GetClass() != ITEM_CLASS_CONTAINER || etpl->GetSubClass() != ITEM_SUBCLASS_CONTAINER)
+                continue;
             // Drain the undersized bag into general inventory before destroying
             // it; abort (keep the small bag) if anything can't be moved, so we
-            // never data-lose items.
+            // never data-lose items. Each item's place is looked for in the
+            // backpack and the OTHER bags only: with NULL_BAG the core may pick a
+            // slot of this same bag (one emptied a moment ago, or a partial stack
+            // of the same item here), and the item then went with the bag into
+            // DestroyItem (Barrow Deeps raid run8 2026-12-15: a hired hunter's
+            // 800 arrows gone, no shot in the whole boss fight).
+            auto place_outside = [&](Item* item, ItemPosCountVec& dst) -> bool
+            {
+                dst.clear();
+                if (bot->CanStoreItem(INVENTORY_SLOT_BAG_0, NULL_SLOT, dst, item, false) == EQUIP_ERR_OK)
+                    return true;
+                for (uint8 other = INVENTORY_SLOT_BAG_START; other < INVENTORY_SLOT_BAG_END; ++other)
+                {
+                    if (other == slot || !bot->GetBagByPos(other))
+                        continue;
+                    dst.clear();
+                    if (bot->CanStoreItem(other, NULL_SLOT, dst, item, false) == EQUIP_ERR_OK)
+                        return true;
+                }
+                return false;
+            };
             bool drain_ok = true;
             for (uint32 i = 0; i < eb->GetBagSize(); ++i)
             {
                 Item* contained = bot->GetItemByPos(slot, uint8(i));
                 if (!contained) continue;
                 ItemPosCountVec dst;
-                if (bot->CanStoreItem(NULL_BAG, NULL_SLOT, dst, contained, false) != EQUIP_ERR_OK)
+                if (!place_outside(contained, dst))
                 { drain_ok = false; break; }
                 bot->RemoveItem(slot, uint8(i), true);
                 bot->StoreItem(dst, contained, true);
+            }
+            // Never destroy a bag that still holds anything.
+            if (drain_ok && !eb->IsEmpty())
+            {
+                TC_LOG_WARN("playerbot.v2", "[bags] {}: bag in slot {} still holds items after the drain, kept", bot->GetName(), uint32(slot));
+                drain_ok = false;
             }
             if (!drain_ok) continue;
             bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
@@ -461,7 +492,7 @@ bool BotSetupPipeline::DoGenerateGear(Player* bot)
         ItemPosCountVec dest;
         InventoryResult res = bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, g.item_entry, 1);
         if (res != EQUIP_ERR_OK) { ++store_fail; continue; }
-        Item* it = bot->StoreNewItem(dest, g.item_entry, true);
+        Item* it = bot->StoreNewItem(dest, g.item_entry, true, Gear::BotSuffixFor(bot, g.item_entry));
         if (!it) { ++store_fail; continue; }
         // Equip via Player::SwapItem — NOT the old RemoveItem+EquipItem pair.
         // CRITICAL (2026-06-17): when the target equip slot already holds the

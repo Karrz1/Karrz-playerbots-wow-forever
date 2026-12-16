@@ -498,7 +498,7 @@ The module logs nothing unless `Logger.playerbot.v2=3` is set. Grep the server l
 | `[quest]` | A quest order the parser handed to `QuestOrders` (`[owner_order] [quest] ...`). |
 | `[InstanceCap]` | Group larger than the map holds. |
 | `[say_reply]` | A world bot's answer to a player's /say. |
-| `[lazykey]` | Every press of the lazy key (not the warlock's, that is `[lazy]`): the spell, the rule that chose it, the server's answer, role, tree and resources. |
+| `module.lazykey` | Every lazy-key press (the LazyKey module, also for `.playerbot lazy`): the spell, the rule that chose it, the server's answer. Turn it on with `Logger.module.lazykey=2,Server`. |
 | `[world]` | Spawner status line every 60 s. |
 | `[death-recovery]`, `[raid_pull]`, `[raid_tank]`, `[solo_flee]`, `[bg_queue]`, `[cast_speed]`, `[GroupRelogin]` | Corpse runs, raid pulls and tanking, fleeing, battleground queues, cast pacing, bots re-joining after your login. |
 

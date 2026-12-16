@@ -28,6 +28,7 @@
 #include "Random.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -156,6 +157,9 @@ bool AuctionBotSeller::Initialize()
         if (includeItems.count(itemId))
         {
             _itemPool[prototype->GetQuality()][prototype->GetClass()].push_back(itemId);
+            // and kept listed (AddCraftedStock): the random fill picks a class by its weight, so a forced item of a class
+            // weighted 0 was never listed at all (Okra 732, a quest-class item with AuctionHouseBot.Class.Quest = 0)
+            _forcedStock.push_back(itemId);
             ++itemsAdded;
             continue;
         }
@@ -376,6 +380,11 @@ bool AuctionBotSeller::Initialize()
         _itemPool[prototype->GetQuality()][prototype->GetClass()].push_back(itemId);
         if (craftedItems.count(itemId))
             _craftedStock.push_back(itemId);
+        if ((prototype->GetClass() == ITEM_CLASS_TRADE_GOODS || prototype->GetClass() == ITEM_CLASS_REAGENT)
+            && prototype->GetMaxStackSize() > 1 && AuctionBotVanilla::MarketUnitPrice(prototype))
+            _commodityStock.push_back(itemId);
+        else if (AuctionBotVanilla::MarketUnitPrice(prototype))
+            _marketStock.push_back(itemId);
         ++itemsAdded;
     }
 
@@ -391,6 +400,10 @@ bool AuctionBotSeller::Initialize()
     TC_LOG_DEBUG("ahbot", "AuctionHouseBot seller will use {} items to fill auction house (according your config choices)", itemsAdded);
     if (uint32 minStock = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_CRAFTED_MIN_STOCK))
         TC_LOG_INFO("ahbot", "AHBot: {} crafted items are kept listed at least {} times each", _craftedStock.size(), minStock);
+    if (uint32 minUnits = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_COMMODITY_MIN_UNITS))
+        TC_LOG_INFO("ahbot", "AHBot: {} stackable items with a market price are kept at {} units or more each", _commodityStock.size(), minUnits);
+    if (uint32 minListings = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_MARKET_MIN_LISTINGS))
+        TC_LOG_INFO("ahbot", "AHBot: {} other items with a market price are kept listed at least {} times each", _marketStock.size(), minListings);
 
     LoadConfig();
 
@@ -696,7 +709,11 @@ void AuctionBotSeller::SetPricesOfItem(ItemTemplate const* itemProto, SellerConf
     if (AuctionBotVanilla::MarketUnitPrice(itemProto))
     {
         uint32 const vendorFloor = itemProto->GetSellPrice() * stackCount;
-        buyout = std::max<uint32>({ static_cast<uint32>(frand(basePriceFloat - range, basePriceFloat + range) + 0.5f), vendorFloor, 1 });
+        // AuctionHouseBot.Vanilla.LiveLadder: a ladder of prices over the market price, as live listings stand
+        float const priced = AuctionBotVanilla::LiveLadder()
+            ? basePriceFloat * AuctionBotVanilla::LadderFactor(itemProto->GetMaxStackSize() > 1, float(rand_norm()))
+            : frand(basePriceFloat - range, basePriceFloat + range);
+        buyout = std::max<uint32>({ static_cast<uint32>(std::min(priced, float(std::numeric_limits<uint32>::max() / 2)) + 0.5f), vendorFloor, 1 });
         bid = std::max<uint32>({ static_cast<uint32>(bidPercentage * buyout), vendorFloor, 1 });
         bid = std::min(bid, buyout);
         return;
@@ -891,7 +908,8 @@ void AuctionBotSeller::SetItemsAmountForQuality(AuctionQuality quality, uint32 v
 }
 
 // Creates one listing of itemId in auctionHouse (stack size, random bonus list, price and duration from config).
-bool AuctionBotSeller::PostAuction(SellerConfiguration& config, AuctionHouseObject* auctionHouse, uint32 itemId, CharacterDatabaseTransaction trans)
+bool AuctionBotSeller::PostAuction(SellerConfiguration& config, AuctionHouseObject* auctionHouse, uint32 itemId, CharacterDatabaseTransaction trans,
+    uint32 stackCountWanted /*= 0*/)
 {
     if (!itemId)
     {
@@ -906,7 +924,7 @@ bool AuctionBotSeller::PostAuction(SellerConfiguration& config, AuctionHouseObje
         return false;
     }
 
-    uint32 stackCount = GetStackSizeForItem(prototype, config);
+    uint32 stackCount = stackCountWanted ? std::min<uint32>(stackCountWanted, std::max<uint32>(prototype->GetMaxStackSize(), 1)) : GetStackSizeForItem(prototype, config);
 
     Item* item = Item::CreateItem(itemId, stackCount, ItemContext::NONE);
     if (!item)
@@ -935,7 +953,8 @@ bool AuctionBotSeller::PostAuction(SellerConfiguration& config, AuctionHouseObje
     // SetPricesOfItem prices the whole stack, a stackable listing stores the price per item
     auction.BuyoutOrUnitPrice = auction.IsCommodity() ? std::max<uint32>(buyoutPrice / std::max<uint32>(stackCount, 1), 1) : buyoutPrice;
     auction.StartTime = GameTime::GetSystemTime();
-    auction.EndTime = auction.StartTime + Hours(urand(config.GetMinTime(), config.GetMaxTime()));
+    auction.EndTime = auction.StartTime + Hours(AuctionBotVanilla::LiveLadder() ? AuctionBotVanilla::LiveDurationHours(float(rand_norm()))
+        : urand(config.GetMinTime(), config.GetMaxTime()));
 
     // save the item like a player listing does, otherwise the next start finds no item and deletes the auction
     item->SaveToDB(trans);
@@ -945,10 +964,12 @@ bool AuctionBotSeller::PostAuction(SellerConfiguration& config, AuctionHouseObje
 
 // AuctionHouseBot.Items.Crafted.MinStock: the random fill only adds items when listings run out, and a few wands among
 // hundreds of green weapons can then stay away for days. Every crafted item of the pool is kept listed this many times.
+// Every item of AuctionHouseBot.forceIncludeItems is kept listed at least once (that many times when it is crafted too).
 void AuctionBotSeller::AddCraftedStock(SellerConfiguration& config, AuctionHouseObject* auctionHouse, CharacterDatabaseTransaction trans, uint32& budget, uint32& count)
 {
     uint32 const minStock = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_CRAFTED_MIN_STOCK);
-    if (!minStock || _craftedStock.empty())
+    bool const crafted = minStock && !_craftedStock.empty();
+    if (!crafted && _forcedStock.empty())
         return;
 
     std::unordered_map<uint32, uint32> listed;
@@ -959,16 +980,126 @@ void AuctionBotSeller::AddCraftedStock(SellerConfiguration& config, AuctionHouse
             ++listed[posting.Items[0]->GetEntry()];
     }
 
-    // a random start, so a small budget does not always go to the same items first
-    std::size_t const start = urand(0, uint32(_craftedStock.size() - 1));
-    for (std::size_t i = 0; i < _craftedStock.size() && budget > 0; ++i)
+    auto keep = [&](ItemPool const& stock, uint32 want)
     {
-        uint32 const itemId = _craftedStock[(start + i) % _craftedStock.size()];
-        for (uint32 have = listed[itemId]; have < minStock && budget > 0; ++have)
+        if (stock.empty() || !want)
+            return;
+        // a random start, so a small budget does not always go to the same items first
+        std::size_t const start = urand(0, uint32(stock.size() - 1));
+        for (std::size_t i = 0; i < stock.size() && budget > 0; ++i)
         {
-            --budget;
-            if (PostAuction(config, auctionHouse, itemId, trans))
+            uint32 const itemId = stock[(start + i) % stock.size()];
+            uint32& have = listed[itemId];
+            for (; have < want && budget > 0; ++have)
+            {
+                --budget;
+                if (PostAuction(config, auctionHouse, itemId, trans))
+                    ++count;
+            }
+        }
+    };
+    keep(_forcedStock, 1);
+    if (crafted)
+        keep(_craftedStock, minStock);
+}
+
+// AuctionHouseBot.Items.Commodity.MinUnits: the random fill tops up a (quality, class) share with any item of it, so a trade good
+// bought out (two stacks of Linen Cloth) came back only by chance, one in hundreds per post, and stayed away for days, where on a
+// live realm the staple goods are never out. Every stackable trade good and reagent of the pool with a market price is kept at this
+// many units or more, in stacks of up to 20, at the market price; items that are gone are refilled first. At most
+// Commodity.PerCycle posts per seller pass.
+void AuctionBotSeller::AddCommodityStock(SellerConfiguration& config, AuctionHouseObject* auctionHouse, CharacterDatabaseTransaction trans, uint32& count)
+{
+    uint32 const minUnits = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_COMMODITY_MIN_UNITS);
+    if (!minUnits || _commodityStock.empty())
+        return;
+
+    std::unordered_map<uint32, uint32> units;
+    for (auto itr = auctionHouse->GetAuctionsBegin(); itr != auctionHouse->GetAuctionsEnd(); ++itr)
+    {
+        AuctionPosting const& posting = itr->second;
+        if ((posting.Owner.IsEmpty() || sAuctionBotConfig->IsBotChar(posting.Owner)) && !posting.Items.empty())
+            units[posting.Items[0]->GetEntry()] += posting.GetTotalItemCount();
+    }
+
+    uint32 budget = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_COMMODITY_PER_CYCLE);
+    std::size_t const start = urand(0, uint32(_commodityStock.size() - 1));
+    // pass 0: the items with nothing on sale, pass 1: the rest under the minimum
+    for (int pass = 0; pass < 2 && budget > 0; ++pass)
+    {
+        for (std::size_t i = 0; i < _commodityStock.size() && budget > 0; ++i)
+        {
+            uint32 const itemId = _commodityStock[(start + i) % _commodityStock.size()];
+            uint32& have = units[itemId];
+            if (pass == 0 ? have != 0 : have >= minUnits)
+                continue;
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+            if (!proto)
+                continue;
+            uint32 const stack = std::min<uint32>({ std::max<uint32>(proto->GetMaxStackSize(), 1), 20u, minUnits });
+            // pass 0 puts one stack up for each item that is gone, so all come back before any is filled to the minimum
+            do
+            {
+                --budget;
+                if (!PostAuction(config, auctionHouse, itemId, trans, stack))
+                    break;
                 ++count;
+                have += stack;
+            } while (pass == 1 && have < minUnits && budget > 0);
+        }
+    }
+}
+
+// AuctionHouseBot.Items.Market.MinListings: a live house has every item players trade on sale at once (a full scan finds each of
+// them), where the random fill, a few thousand listings over the same thousands of items, leaves a good share of them missing at
+// any time, and a piece bought out comes back only by chance. Every other pool item with a market price (gear, recipes,
+// consumables...) is kept listed at least this many times, the ones with nothing on sale first, at most Market.PerCycle posts a pass.
+// Also writes, every 10 minutes, how many of the pool's market-priced items are on sale.
+void AuctionBotSeller::AddMarketStock(SellerConfiguration& config, AuctionHouseObject* auctionHouse, CharacterDatabaseTransaction trans, uint32& count)
+{
+    uint32 const minListings = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_MARKET_MIN_LISTINGS);
+    uint32 const now = uint32(GameTime::GetGameTime());
+    bool const report = now - _coverageLogAt >= 600u;
+    if ((!minListings && !report) || (_marketStock.empty() && _commodityStock.empty()))
+        return;
+
+    std::unordered_map<uint32, uint32> listed;
+    for (auto itr = auctionHouse->GetAuctionsBegin(); itr != auctionHouse->GetAuctionsEnd(); ++itr)
+    {
+        AuctionPosting const& posting = itr->second;
+        if (!posting.Items.empty())
+            ++listed[posting.Items[0]->GetEntry()];   // any seller: a player's listing is on sale too
+    }
+
+    if (report)
+    {
+        _coverageLogAt = now;
+        auto onSale = [&listed](ItemPool const& pool) { return uint32(std::count_if(pool.begin(), pool.end(), [&listed](uint32 id) { return listed.contains(id); })); };
+        TC_LOG_INFO("ahbot", "AHBot: {} house: market-priced items on sale: other items {} of {}, stackable goods {} of {}",
+            AuctionBotConfig::GetHouseTypeName(config.GetHouseType()), onSale(_marketStock), _marketStock.size(), onSale(_commodityStock), _commodityStock.size());
+    }
+    if (!minListings || _marketStock.empty())
+        return;
+
+    uint32 budget = sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_MARKET_PER_CYCLE);
+    std::size_t const start = urand(0, uint32(_marketStock.size() - 1));
+    // pass 0: the items with nothing on sale, pass 1: the rest under the minimum
+    for (int pass = 0; pass < 2 && budget > 0; ++pass)
+    {
+        for (std::size_t i = 0; i < _marketStock.size() && budget > 0; ++i)
+        {
+            uint32 const itemId = _marketStock[(start + i) % _marketStock.size()];
+            uint32& have = listed[itemId];
+            if (pass == 0 ? have != 0 : have >= minListings)
+                continue;
+            do
+            {
+                --budget;
+                if (!PostAuction(config, auctionHouse, itemId, trans))
+                    break;
+                ++count;
+                ++have;
+            } while (pass == 1 && have < minListings && budget > 0);
         }
     }
 }
@@ -996,6 +1127,8 @@ void AuctionBotSeller::AddNewAuctions(SellerConfiguration& config)
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
     AddCraftedStock(config, auctionHouse, trans, items, count);
+    AddCommodityStock(config, auctionHouse, trans, count);
+    AddMarketStock(config, auctionHouse, trans, count);
 
     // Main loop
     // getRandomArray will give what categories of items should be added (return true if there is at least 1 items missed)
@@ -1025,7 +1158,10 @@ bool AuctionBotSeller::Update(AuctionHouseType houseType)
     {
         TC_LOG_DEBUG("ahbot", "AHBot: {} selling ...", AuctionBotConfig::GetHouseTypeName(houseType));
         // the crafted minimum stock is checked even when the house is otherwise full
-        if (SetStat(_houseConfig[houseType]) || (sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_CRAFTED_MIN_STOCK) && !_craftedStock.empty()))
+        if (SetStat(_houseConfig[houseType]) || (sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_CRAFTED_MIN_STOCK) && !_craftedStock.empty())
+            || !_forcedStock.empty()
+            || (sAuctionBotConfig->GetConfig(CONFIG_AHBOT_ITEMS_COMMODITY_MIN_UNITS) && !_commodityStock.empty())
+            || !_marketStock.empty() || !_commodityStock.empty())   // Items.Market.MinListings and the 10-minute on-sale line
             AddNewAuctions(_houseConfig[houseType]);
         return true;
     }

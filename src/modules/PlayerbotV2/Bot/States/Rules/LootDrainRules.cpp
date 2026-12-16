@@ -170,9 +170,27 @@ bool LootDrainFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&
                         emit.emit(LootIntent{c->GetGUID(), true});
                     // Say so when it is a quest drop of the bot's that it leaves to the player (row 308): the corpse is dropped from the
                     // queue without a walk or a loot call, so nothing else in the log shows the bot had a share in it.
+                    // It waits at the back of the queue while the bot still needs that drop too: once the player has enough (or has
+                    // taken it) the corpse is the bot's again. Dropped from the queue here, the bot never came back to it, and a
+                    // player who had finished saw his bots walk past the corpses with their own share still on them (twinwtf, Discord
+                    // 2026-12-11, Collecting Kelp 112: the player 4/4, the bot 1/4). A corpse that despawns leaves the queue above.
                     if (uint32 const left = QuestLootLeftForPlayer(p, c->GetLootForPlayer(p)))
+                    {
+                        if (p->HasQuestForItem(left))
+                        {
+                            TC_LOG_DEBUG("playerbot.v2", "[loot_quest] {} corpse={} waits: item {} is the player's while he needs it",
+                                         s.name(), c->GetGUID().GetCounter(), left);
+                            if (rotate_sentinel == c->GetGUID())
+                                return;             // came full circle this tick
+                            if (rotate_sentinel.IsEmpty())
+                                rotate_sentinel = c->GetGUID();
+                            q.push_back(q.front());
+                            q.pop_front();
+                            continue;
+                        }
                         TC_LOG_INFO("playerbot.v2", "[loot_quest] {} corpse={} leaves item {} for the player (one for the group, he needs it)",
                                     s.name(), c->GetGUID().GetCounter(), left);
+                    }
                     q.pop_front();
                     continue;
                 }

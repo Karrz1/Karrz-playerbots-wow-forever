@@ -809,8 +809,8 @@ void ReportRaidRoster(Player* sender, Player* bot)
 // Owner "distance <n>" / "follow distance <n>" (Playerbot.Behavior.DistanceOrder; the /fb Distance stepper): pins the bot's
 // follow distance (BotAI::follow_distance, persisted with the squad state) and the formation spacing yards together, so
 // the plain follow, the formation slots and the recall slack all agree. Clamped to 2..20 yards; the group's lowest-guid
-// bot whispers the confirmation. The spacing yards are memory only (as the spacing presets are); the addon re-sends
-// the value on login. World thread. `rest` is the text after the verb.
+// bot whispers the confirmation. The spacing yards are saved with the spacing preset (OwnerRegistry::SaveFormationSpacing)
+// and given back at login. World thread. `rest` is the text after the verb.
 bool OrderDistance(Player* sender, Player* bot, std::string const& rest)
 {
     if (rest.empty() || rest.size() > 6 ||
@@ -830,6 +830,7 @@ bool OrderDistance(Player* sender, Player* bot, std::string const& rest)
     st.follow_distance = yd;
     st.owner_verbose   = ai->verbose_logging();
     Services::Owners().SaveSquadState(bot->GetGUID().GetCounter(), st);
+    Services::Owners().SaveFormationSpacing(bot->GetGUID().GetCounter(), uint8(ai->formation_spacing()), yd);
     uint64 lowest = bot->GetGUID().GetCounter();
     if (Group* grp = bot->GetGroup())
         for (GroupReference const& itr : grp->GetMembers())
@@ -854,6 +855,7 @@ bool OrderFormation(Player* sender, Player* bot, bool is_spacing, std::string co
         if (!ParseFormationSpacing(rest.c_str(), sp)) return false;
         ai->set_formation_spacing(sp);
         ai->note_formation_changed();
+        Services::Owners().SaveFormationSpacing(bot->GetGUID().GetCounter(), uint8(sp), 0.f);   // a preset drops the exact yards
         TC_LOG_INFO("playerbot.v2", "[owner_order] {} from {}: spacing {} ({:.1f} y)", bot->GetName(), sender->GetName(),
                     FormationSpacingName(sp), FormationSpacingYards(sp));
         return true;
@@ -3387,39 +3389,16 @@ static bool OrderEnchant(Player* sender, Player* bot, std::string const& n)
         return true;
     }
     std::string const name = piece->GetTemplate()->GetName(DEFAULT_LOCALE);
-    // As "trade me" (BotBridge RunTrade): a window already open between the two of them is used, the trade handler makes the rest of
-    // the checks (faction, logging out, already trading).
-    TradeData* const open = bot->GetTradeData();
-    bool const same_window = open && open->GetTrader() == sender;
-    if (open && !same_window)
+    switch (::Playerbot::TradeShop::BeginEnchant(bot, sender, piece))
     {
-        say("i'm trading with someone else right now");
-        return true;
-    }
-    if (!same_window && sender->GetTradeData())
-    {
-        say("you're already trading with someone");
-        return true;
-    }
-    if (sender->GetMap() != bot->GetMap() || !bot->IsWithinDistInMap(sender, TRADE_DISTANCE - 1.0f))
-    {
-        say("come closer so we can trade");
-        return true;
-    }
-    if (!same_window)
-    {
-        WorldPacket packet(CMSG_INITIATE_TRADE);
-        WorldPackets::Trade::InitiateTrade init(std::move(packet));
-        init.Guid = sender->GetGUID();
-        bot->GetSession()->HandleInitiateTradeOpcode(init);
+        case ::Playerbot::TradeShop::EnchantStart::Ok:           break;
+        case ::Playerbot::TradeShop::EnchantStart::BotTrading:   say("i'm trading with someone else right now"); return true;
+        case ::Playerbot::TradeShop::EnchantStart::OwnerTrading: say("you're already trading with someone"); return true;
+        case ::Playerbot::TradeShop::EnchantStart::TooFar:       say("come closer so we can trade"); return true;
+        case ::Playerbot::TradeShop::EnchantStart::BadPiece:     say("i can't find that, not worn and not in my bags"); return true;
+        default:                                                 say("the trade did not open"); return true;
     }
     TradeData* const window = bot->GetTradeData();
-    if (!window || window->GetTrader() != sender)
-    {
-        say("the trade did not open");
-        return true;
-    }
-    ::Playerbot::TradeShop::StoreEnchantJob(bot, sender->GetGUID(), piece->GetGUID(), window->GetSerial());
     say(name + " goes in the bottom slot of the trade: put your enchant on it and accept");
     TC_LOG_INFO("playerbot.v2", "[owner_order] [enchant] {} <- {}: \"{}\" -> {} ({}) in the not-traded slot, window {}", bot->GetName(),
         sender->GetName(), n, name, piece->IsEquipped() ? "worn" : "bags", window->GetSerial());
@@ -4278,7 +4257,9 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         const uint32 changed = ForEachGroupBot(bot, [&](Player const* p)
         {
             BotAI* ai = Services::Registry().ai(p->GetGUID().GetCounter());
-            if (ai) ai->set_follow_distance(d);
+            if (!ai) return;
+            ai->set_follow_distance(d);
+            PersistSquadState(p, *ai);   // kept over a relog like the single-bot /follow_distance
         });
         Push(bot, WhisperIntent{sender->GetName(),
             d > 0.f ? fmt::format("Follow_distance_all: {:.1f}yd on {} bot(s).", d, changed)
@@ -6170,6 +6151,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
                              GameTime::GetGameTimeMS());
             ai->set_last_owner_name(sender->GetName());
             ai->release_owner_lead(false);
+            ai->note_sent_to_pull(GameTime::GetGameTimeMS());
         }
         Push(bot, WhisperIntent{sender->GetName(),
             fmt::format("Tank: pulling {}.", target->GetName())});

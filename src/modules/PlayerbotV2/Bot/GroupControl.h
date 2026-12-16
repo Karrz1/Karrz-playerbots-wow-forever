@@ -49,6 +49,21 @@ inline bool PassiveHolds(bool passive_stance, bool leader_human, bool leader_ali
 // him there). Never a fight elsewhere on the map: UBRS 2026-10-26, passive bots ran across the instance after a companion tank that
 // was in combat with unreachable Urok adds far from the player. Distances are 2D yards; a negative distance means unknown.
 constexpr float kFightJoinYd = 40.0f;
+
+// A tank the human leader sent to pull ("pull" with his selection) fights for the group wherever it stands: the leader of a raid who
+// calls the pull from 45 y back is not out of his own fight. raidbots-1214 run6 (Barrow Deeps, 12-14): the leader stood 47 y from
+// Chillhowl, the tank met a Fel Pollutant on the way, fought it 50 y from him, and the eight other bots stood by him for 216 s because
+// the tank was out of the 40 y reach. The sent tank counts as standing by the leader for that reach (member_to_leader 0) while it walks
+// to the pull (kSentPullWalkMs) and while it is in combat after it (kSentPullFightMs at most); the fight it then has is the group's.
+constexpr uint32_t kSentPullWalkMs  = 20000;
+constexpr uint32_t kSentPullFightMs = 15u * 60u * 1000u;
+inline bool SentPullActive(uint32_t sent_ms, uint32_t now_ms, bool in_combat)
+{
+    if (!sent_ms || now_ms < sent_ms)
+        return false;
+    uint32_t const age = now_ms - sent_ms;
+    return age <= kSentPullWalkMs || (in_combat && age <= kSentPullFightMs);
+}
 inline bool LeaderFightMayJoin(bool leader_target, float mob_to_leader, float member_to_leader, float mob_to_member)
 {
     if (leader_target)

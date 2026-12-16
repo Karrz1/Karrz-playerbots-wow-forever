@@ -481,6 +481,9 @@ bool InstanceScript::SetBossState(uint32 id, EncounterState state)
             bossInfo->state = state;
             if (dungeonEncounter)
                 instance->UpdateInstanceLock({ dungeonEncounter, id, state });
+
+            // Instance.KeepDungeonProgress: Classic bosses often have no DungeonEncounter (no lock update above), save every change
+            instance->SaveDungeonProgress();
         }
 
         for (GuidSet const& doorSet : bossInfo->door)
@@ -1069,6 +1072,7 @@ PersistentInstanceScriptValueBase::~PersistentInstanceScriptValueBase() = defaul
 void PersistentInstanceScriptValueBase::NotifyValueChanged()
 {
     _instance.instance->UpdateInstanceLock(CreateEvent());
+    _instance.instance->SaveDungeonProgress(); // Instance.KeepDungeonProgress
 }
 
 bool InstanceHasScript(WorldObject const* obj, char const* scriptName)

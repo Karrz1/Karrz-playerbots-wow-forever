@@ -720,6 +720,53 @@ bool BotIntentEmitter::start_attack(ObjectGuid target, std::source_location wher
         }
         return false;
     }
+    // A mob the bot's chase found no path to (BotAI::chase_unreachable, two NoPath builds in a row, kept 10 s) is no target for any
+    // rule, as the group fight pick already treats it: the tank's threat rules (pick up a loose mob, Taunt) took it straight back, the
+    // pick left it for a mob it could reach on the next tick, and the tank swung at the two in turn five times a second.
+    // rookery r3 (13 Dec): a whelp on a raised nest and a Rage Talon Flamescale beside the tank, 15 s of flip-flop, the whelp left at
+    // 9 hp and evaded. A mob within melee reach is hitting the bot there and is fought: no walk is needed.
+    if (ai_ && school_snap_ && ai_->chase_unreachable(target, school_snap_->published_at_ms))
+    {
+        constexpr float kNoPathMeleeYd = 5.0f;
+        NearbyUnit const* tu = nullptr;
+        for (NearbyUnit const& u : school_snap_->combat.attackers)
+            if (u.guid == target) { tu = &u; break; }
+        if (!tu)
+            for (NearbyUnit const& u : school_snap_->combat.nearby_enemies)
+                if (u.guid == target) { tu = &u; break; }
+        float const dx = tu ? tu->x - school_snap_->position.x : 0.f, dy = tu ? tu->y - school_snap_->position.y : 0.f;
+        float const dz = tu ? tu->z - school_snap_->position.z : 0.f;
+        float const reach = kNoPathMeleeYd + (tu ? tu->combat_reach : 0.f);
+        if (!tu || dx * dx + dy * dy + dz * dz > reach * reach)
+        {
+            static std::mutex sNoPathLogMutex;
+            static std::unordered_map<uint64_t, uint32_t> sNoPathLog;
+            uint32_t const now = school_snap_->published_at_ms;
+            uint64_t const key = (school_snap_->guid.GetCounter() << 24) ^ target.GetCounter();
+            bool log_now = false;
+            {
+                std::lock_guard<std::mutex> lock(sNoPathLogMutex);
+                if (sNoPathLog.size() > 4096)
+                    sNoPathLog.clear();
+                uint32_t& last = sNoPathLog[key];
+                if (!last || now - last > 5000u)
+                {
+                    last = now ? now : 1u;
+                    log_now = true;
+                }
+            }
+            if (log_now)
+            {
+                std::string_view file = where.file_name();
+                if (size_t const slash = file.find_last_of("/\\"); slash != std::string_view::npos)
+                    file.remove_prefix(slash + 1);
+                TC_LOG_INFO("playerbot.v2", "[chase_nopath] {} does not open on {}: its chase found no path there (from {}:{}, last rule {})",
+                            school_snap_->identity.name, target.ToString(), file, where.line(),
+                            ai_->last_rule_fired() ? ai_->last_rule_fired() : "?");
+            }
+            return false;
+        }
+    }
     uint8 avoid = 0;
     if (school_snap_)
         if (PveOrder::SchoolHint const* h = school_snap_->pve_order.school_hint_for(target))

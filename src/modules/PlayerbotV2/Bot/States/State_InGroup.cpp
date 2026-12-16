@@ -22,6 +22,7 @@
 #include "SharedDefines.h"
 #include "Bot/ThreatDiscipline.h"   // ThreatOpeningLead (passive, tank first)
 #include "Bot/ClassicUpkeep.h"      // IsEating / IsDrinking (stand to defend)
+#include "Bot/RecoverRules.h"       // Classic::LedRestKeepsSeat (the rest leash)
 #include "Log.h"
 #include "GameTime.h"
 #include <cmath>
@@ -813,7 +814,7 @@ void DispatchInGroup(BotAI& ai,
     for (auto const& m : *members)
     {
         if (!m.online || !m.is_alive || !m.in_combat || m.map_id != snapshot.map_id() || m.guid == snapshot.raw().guid) continue;
-        if (std::hypot(m.x - leader_member->x, m.y - leader_member->y) <= GroupControl::kFightJoinYd) { group_fighting = true; break; }
+        if (m.sent_to_pull || std::hypot(m.x - leader_member->x, m.y - leader_member->y) <= GroupControl::kFightJoinYd) { group_fighting = true; break; }
     }
     const bool owner_passive = GroupControl::PassiveHolds(owner_passive_stance, !leader_member->is_bot, leader_member->is_alive,
                                                           leader_member->in_combat, group_fighting);
@@ -855,7 +856,7 @@ void DispatchInGroup(BotAI& ai,
             bool const on_pet = m.pet_alive && m.pet_guid == u->victim;
             if (!on_member && !on_pet) continue;
             float const vx = on_member ? m.x : m.pet_x, vy = on_member ? m.y : m.pet_y;
-            member_to_leader = std::hypot(vx - leader_member->x, vy - leader_member->y);
+            member_to_leader = (on_member && m.sent_to_pull) ? 0.f : std::hypot(vx - leader_member->x, vy - leader_member->y);
             mob_to_member = std::hypot(u->x - vx, u->y - vy);
             break;
         }
@@ -1404,7 +1405,7 @@ void DispatchInGroup(BotAI& ai,
                 bool const on_pet = m.pet_alive && m.pet_guid == fv->victim;
                 if (!on_member && !on_pet) continue;
                 float const vx = on_member ? m.x : m.pet_x, vy = on_member ? m.y : m.pet_y;
-                member_to_leader = DistanceXY(vx, vy, leader_member->x, leader_member->y);
+                member_to_leader = (on_member && m.sent_to_pull) ? 0.f : DistanceXY(vx, vy, leader_member->x, leader_member->y);
                 mob_to_member = DistanceXY(fv->x, fv->y, vx, vy);
                 break;
             }
@@ -1483,9 +1484,34 @@ void DispatchInGroup(BotAI& ai,
     }
     // The one answer to "does another layer own this bot's movement right now": the follow, the slot move and the recall all stand
     // down for it (a rooted bot cannot follow either).
+    // The rest leash: a player's bot sitting with food or a drink keeps its seat for a while after he walks on (Classic::LedRestKeepsSeat).
+    // Only for a player's bots out of a fight ("lead on" in a raid keeps the pull gate's pace, as LedRest in OocConsumableRules.cpp).
+    bool rest_leash_holds = false;
+    {
+        uint32 const leash_now = snapshot.published_at_ms();
+        bool const resting = snapshot.is_alive() && !snapshot.in_combat() &&
+                             (Classic::IsEating(snapshot) || Classic::IsDrinking(snapshot)) &&
+                             snapshot.in_group() && snapshot.is_led_by_player() && (!ai.tank_leads_here(snapshot) || !snapshot.is_in_raid());
+        uint32 const walk_off = ai.rest_walk_off_ms(resting, ai.since_anchor_moved_ms(leash_now) < 1000u, leash_now);
+        if (resting)
+        {
+            Classic::LedRestLeashInputs li;
+            li.resting = true;
+            li.anchor_dist_yd = dist;
+            li.since_walk_off_ms = walk_off;
+            li.mana_pct = snapshot.max_power(POWER_MANA) > 0 ? int(snapshot.power_pct(POWER_MANA)) : -1;
+            li.hp_pct = int(snapshot.hp_pct());
+            rest_leash_holds = Classic::LedRestKeepsSeat(li);
+            // The follow generator the bot sat down with would walk it off on its own; drop it once, while the bot is still.
+            if (rest_leash_holds && !snapshot.is_moving() && ai.take_rest_follow_drop())
+                emit.stop_movement(/*clear_generators*/ true);
+            if (rest_leash_holds && walk_off != 0)
+                ai.set_last_rule_fired("ingroup:rest_leash");
+        }
+    }
     bool const movement_owned_elsewhere =
         in_active_bg || dungeon_run_owns_movement || detour_leased || holding_position || order_owns_movement || raid_formation_owns ||
-        fight_owns_movement || snapshot.is_rooted();
+        fight_owns_movement || snapshot.is_rooted() || rest_leash_holds;
     bool const refollow = ai.take_formation_refollow();
     // Owner formation: the bot's goal is its SLOT, recomputed every tick from the owner's live position and facing,
     // not "within the recall slack of the owner" (a slot ring wider than the slack, or any spot inside the ring,

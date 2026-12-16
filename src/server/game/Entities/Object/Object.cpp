@@ -1758,7 +1758,9 @@ SpellEffectValue WorldObject::ApplyEffectModifiers(SpellInfo const* spellInfo, u
 int32 WorldObject::CalcSpellDuration(SpellInfo const* spellInfo, std::vector<SpellPowerCost> const* powerCosts) const
 {
     int32 minduration = spellInfo->GetDuration();
-    if (minduration <= 0)
+    // A base duration of 0 can still grow with combo points: Kidney Shot rank 1 (408, SpellDuration 187: 0 + 1 s per point,
+    // up to 5 s). Only a permanent (negative) duration is final here; 0 with no growth comes back as 0 below.
+    if (minduration < 0)
         return minduration;
 
     int32 maxduration = spellInfo->GetMaxDuration();

@@ -943,6 +943,13 @@ class TC_GAME_API InstanceMap : public Map
         TransferAbortParams CannotEnter(Player* player) override;
         bool PersistsRespawnTimes() const override;
 
+        // Instance.KeepDungeonProgress: a dungeon without a reset schedule (Classic 5-man) whose state survives a shutdown or restart
+        bool KeepsDungeonProgress() const;
+        // writes the instance state (boss states, script values) for a kept dungeon; no-op otherwise. synchronous at shutdown
+        void SaveDungeonProgress(bool synchronous = false);
+        // this instance was rebuilt from progress kept over a restart (players who logged out inside stay where they were)
+        bool IsDungeonProgressRestored() const { return i_dungeonProgressRestored; }
+
         // The map's own player count from the client data (MapDifficulty, then Map). It names the instance's size, so achievements,
         // encounter packets and scripts (ICC 10/25) read it; it is not changed by config. How many players may enter: GetPlayerCapacity.
         uint32 GetMaxPlayers() const;
@@ -964,6 +971,7 @@ class TC_GAME_API InstanceMap : public Map
 
         Optional<SystemTimePoint> i_instanceExpireEvent;
         bool i_respawnsPersisted = false; // a real player is bound to this raid instance, dead creatures stay dead until the lockout resets
+        bool i_dungeonProgressRestored = false; // Instance.KeepDungeonProgress, see IsDungeonProgressRestored
         InstanceScript* i_data;
         std::string i_savedData; // instance save payload handed to the load hook, emptied once the hook ran
         uint32 i_script_id;

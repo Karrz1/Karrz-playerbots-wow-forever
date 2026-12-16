@@ -657,6 +657,7 @@ public:
     uint64                     bridge_route_goal_key() const { return s_->quest_log.bridge_route_goal_key; }
     BotSnapshot::QuestObjectivePoi const& current_objective_poi() const { return s_->quest_log.current_objective_poi; }
     BotSnapshot::QuestAreaTrigger const& current_objective_areatrigger() const { return s_->quest_log.current_objective_areatrigger; }
+    uint32 inside_quest_areatrigger() const { return s_->quest_log.inside_quest_areatrigger; }
     BotSnapshot::QuestTool const& current_objective_tool() const { return s_->quest_log.current_objective_tool; }
     uint16 riding_skill() const { return s_->travel.riding_skill; }
     uint32 best_mount_spell() const { return s_->travel.best_mount_spell; }

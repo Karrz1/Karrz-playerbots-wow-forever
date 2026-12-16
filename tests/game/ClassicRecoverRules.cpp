@@ -39,7 +39,7 @@ TEST_CASE("RecoverRules: a player's bot sits only when the group has stopped, an
     CHECK(LedMaySitDown(in));                          // never stood up, the player has not moved
     in.since_anchor_moved_ms = 500;                     // the player walks on: no sitting
     CHECK_FALSE(LedMaySitDown(in));
-    in.since_anchor_moved_ms = kLedAnchorStillMs;       // he has stood 3 s: the group has stopped
+    in.since_anchor_moved_ms = kLedAnchorStillMs;       // he has stood 1.5 s: the group has stopped
     CHECK(LedMaySitDown(in));
     in.since_stood_ms = 4000;                           // the follow got it up 4 s ago (UBRS RC5: Harmony re-drank every stop)
     CHECK_FALSE(LedMaySitDown(in));
@@ -52,6 +52,30 @@ TEST_CASE("RecoverRules: a player's bot sits only when the group has stopped, an
     // Only the bots that need it: a drink well under the old 90 % dungeon-healer mark, food only when properly hurt.
     CHECK(kLedDrinkBelowManaPct <= 60);
     CHECK(kLedEatBelowHpPct <= 60);
+}
+
+// TheOlz, Discord 2026-12-15: a player's bots broke their drink as soon as he moved. A seated bot keeps its seat for a while after he walks
+// on (the rest leash) and catches up once he is far off or the leash time has run out.
+TEST_CASE("RecoverRules: the rest leash keeps a drinking bot down while the player is close, for a while", "[ClassicRecoverRules]")
+{
+    using namespace Playerbot::Classic;
+    LedRestLeashInputs in;
+    in.resting = true;
+    in.mana_pct = 30;
+    in.hp_pct = 100;
+    in.anchor_dist_yd = 3.f;
+    CHECK(LedRestKeepsSeat(in));                        // he has not moved since the bot sat
+    in.since_walk_off_ms = 2000;
+    in.anchor_dist_yd = 12.f;                           // he walked on 12 y two seconds ago: still drinking
+    CHECK(LedRestKeepsSeat(in));
+    in.anchor_dist_yd = kLedRestLeashYd + 1.f;          // out of the leash: up and after him
+    CHECK_FALSE(LedRestKeepsSeat(in));
+    in.anchor_dist_yd = 12.f;
+    in.since_walk_off_ms = kLedRestLeashMs;             // the leash time is over
+    CHECK_FALSE(LedRestKeepsSeat(in));
+    in.resting = false;                                 // not sitting: nothing to keep
+    in.since_walk_off_ms = 0;
+    CHECK_FALSE(LedRestKeepsSeat(in));
 }
 
 // Violet Hold 2026-11-08: Askara sat down to drink while her owner walked on (the follow's anchor tracker had not looked at him for
