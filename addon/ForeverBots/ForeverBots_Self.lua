@@ -112,7 +112,8 @@ end
 local events = CreateFrame("Frame")
 events:RegisterEvent("CHAT_MSG_SYSTEM")
 events:SetScript("OnEvent", function(_, _, msg)
-    if type(msg) ~= "string" or not msg:find("^Self%-bot") then return end
+    -- The client hands some system lines over as secret values (battlegrounds); they cannot be parsed.
+    if type(msg) ~= "string" or (issecretvalue and issecretvalue(msg)) or not msg:find("^Self%-bot") then return end
     local attached, questing, guide, announce, limits = msg:match("^Self%-bot questing: attached=(%a+) questing=(%a+) guide=(%a+) announce=(%a+) limits=(.*)$")
     if attached then
         state.attached, state.questing, state.guide, state.announce, state.limits = attached, questing, guide, announce, limits

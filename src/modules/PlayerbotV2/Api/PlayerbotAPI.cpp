@@ -5739,6 +5739,23 @@ Result API::reclaim_corpse()
         TC_LOG_DEBUG("playerbot.api", "[API::reclaim_corpse] {} no corpse Ã¢Â€Â” Locked", p_->GetName());
         return Result::Locked;
     }
+    // The release's teleport to the graveyard waits for its ack (state WaitingForTeleportAck): until it lands the ghost still stands on
+    // its corpse, and a reclaim now stood it up in the fight that killed it two seconds after the release (deadspot-1216, b64: Niselle
+    // died 11 times in 33 min among the Bristlebacks, each time "reached its corpse (0y)"). The ghost lands at the graveyard first and
+    // walks back, as a player's does.
+    if (p_->IsBeingTeleported())
+    {
+        // One line in the first seconds, then one every 10 s: a teleport that never lands shows as a growing ghost time.
+        int64 const ghost_s = int64(GameTime::GetGameTime() - corpse->GetGhostTime());
+        Position const dest(p_->GetTeleportDest().Location);
+        if (ghost_s < 3 || ghost_s % 10 == 0)
+            TC_LOG_INFO("playerbot.v2", "[release] {} corpse reclaim held: the ghost's teleport has not landed (state {}, {} s a ghost) at "
+                "({:.1f},{:.1f},{:.1f}) map {}, bound for ({:.1f},{:.1f},{:.1f}) map {}",
+                p_->GetName(), uint32(p_->GetTeleportState()), ghost_s,
+                p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ(), p_->GetMapId(),
+                dest.GetPositionX(), dest.GetPositionY(), dest.GetPositionZ(), p_->GetTeleportDest().Location.GetMapId());
+        return Result::NotReady;
+    }
     const bool pvp = corpse->GetType() == CORPSE_RESURRECTABLE_PVP;
     if (time_t(corpse->GetGhostTime() + p_->GetCorpseReclaimDelay(pvp)) > time_t(GameTime::GetGameTime()))
     {
@@ -5765,6 +5782,29 @@ Result API::reclaim_corpse()
         TC_LOG_DEBUG("playerbot.api", "[API::reclaim_corpse] {} corpse too far ({:.1f}y > {}y) Ã¢Â€Â” OutOfRange",
             p_->GetName(), d, CORPSE_RECLAIM_RADIUS);
         return Result::OutOfRange;
+    }
+    // A ghost on its corpse sooner than it could have run back from the graveyard the release sent it to never got there: the
+    // release's teleport did not move it (deadspot-1216 r2, b66: 151 bots "reached its corpse (0y)" 2-5 s after a release with no
+    // teleport pending, and stood up in the fight that killed them). It is sent to the graveyard again instead of standing up, and the
+    // line says where it was and where it is sent, so the lost teleport can be traced.
+    {
+        int64 const ghost_s = std::max<int64>(0, int64(GameTime::GetGameTime() - corpse->GetGhostTime()));
+        if (WorldSafeLocsEntry const* grave = sObjectMgr->GetClosestGraveyard(*corpse, p_->GetTeam(), p_))
+        {
+            if (grave->Loc.GetMapId() == corpse->GetMapId())
+            {
+                constexpr float kGhostRunYps = 14.0f;   // ghost run speed with every speed bonus, rounded up
+                float const grave_dist = corpse->GetExactDist2d(grave->Loc.GetPositionX(), grave->Loc.GetPositionY());
+                if (grave_dist > 2.0f * CORPSE_RECLAIM_RADIUS && float(ghost_s) * kGhostRunYps < grave_dist - CORPSE_RECLAIM_RADIUS)
+                {
+                    TC_LOG_INFO("playerbot.v2", "[release] {} is on its corpse at ({:.1f},{:.1f},{:.1f}) map {} {} s after release, too soon to have "
+                        "run back {:.0f} y from graveyard {}: the release teleport did not land; sending the ghost to the graveyard again",
+                        p_->GetName(), p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ(), p_->GetMapId(), ghost_s, grave_dist, grave->ID);
+                    p_->RepopAtGraveyard();
+                    return Result::NotReady;
+                }
+            }
+        }
     }
     TC_LOG_DEBUG("playerbot.api", "[API::reclaim_corpse] {} reclaiming at ({:.1f},{:.1f},{:.1f})",
         p_->GetName(), p_->GetPositionX(), p_->GetPositionY(), p_->GetPositionZ());
@@ -9949,7 +9989,7 @@ static Result ApplyTalentCode(Player* p, UF::TraitConfig const& active, std::str
         for (::Playerbot::Classic::TalentSlot const& slot : tab)
             slots.push_back({ uint8(std::clamp<int32>(slot.MaxRanks, 0, 9)), slot.row });
     }
-    TCode::Check const check = TCode::Validate(parsed, layout);
+    TCode::Check const check = TCode::Validate(parsed, layout, ::Playerbot::Classic::GetTalentPointCap());
     if (!check.ok())
         return Result::InvalidTarget;
 

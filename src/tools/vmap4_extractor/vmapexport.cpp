@@ -39,10 +39,15 @@
 #include <CascLib.h>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <cstdio>
+
+#if defined(_WIN32) && defined(_M_X64)
+#include <Windows.h>
+#endif
 
 //-----------------------------------------------------------------------------
 
@@ -73,6 +78,7 @@ struct MapEntry
 std::unordered_map<uint32, LiquidMaterialEntry> LiquidMaterials;
 std::unordered_map<uint32, LiquidTypeEntry> LiquidTypes;
 std::vector<MapEntry> map_ids;
+std::set<uint32> OnlyMaps;   // --maps <id,id,...>: only these maps' spawns are extracted (their parent maps' WDTs are still read)
 boost::filesystem::path input_path;
 bool preciseVectorData = false;
 
@@ -377,9 +383,20 @@ void ParsMapFiles()
 {
     std::unordered_map<uint32, WDTFile> wdts;
     std::map<uint32, std::vector<MapEntry const*>> steps;
+    // --maps: the maps asked for, plus every parent they read missing tiles from
+    std::set<uint32> needed = OnlyMaps;
+    for (uint32 id : OnlyMaps)
+    {
+        auto itr = std::ranges::find(map_ids, id, &MapEntry::Id);
+        while (itr != map_ids.end() && itr->ParentMapID >= 0 && needed.insert(uint32(itr->ParentMapID)).second)
+            itr = std::ranges::find(map_ids, uint32(itr->ParentMapID), &MapEntry::Id);
+    }
     for (MapEntry const& mapEntry : map_ids)
     {
-        steps[mapEntry.ChildDepth].push_back(&mapEntry);
+        if (!OnlyMaps.empty() && !needed.contains(mapEntry.Id))
+            continue;
+        if (OnlyMaps.empty() || OnlyMaps.contains(mapEntry.Id))
+            steps[mapEntry.ChildDepth].push_back(&mapEntry);
 
         // preload WDTs
         std::string description = Trinity::StringFormat("WDT for map {} - {} (FileDataID {})", mapEntry.Id, mapEntry.Name, mapEntry.WdtFileDataId);
@@ -637,6 +654,21 @@ bool processArgv(int argc, char ** argv, const char *versionString)
             else
                 result = false;
         }
+        else if (strcmp("--maps", argv[i]) == 0)
+        {
+            if (i + 1 < argc && strlen(argv[i + 1]))
+            {
+                for (std::string_view token : Trinity::Tokenize(argv[++i], ',', false))
+                {
+                    if (Optional<uint32> id = Trinity::StringTo<uint32>(token))
+                        OnlyMaps.insert(*id);
+                    else
+                        result = false;
+                }
+            }
+            else
+                result = false;
+        }
         else if (strcmp("--listfile", argv[i]) == 0 || strcmp("-L", argv[i]) == 0)
         {
             // Road-aware mmaps Phase 2: optional FileDataID → path listfile
@@ -667,6 +699,7 @@ bool processArgv(int argc, char ** argv, const char *versionString)
         printf("   -r  set remote casc region - standard: eu\n");
         printf("   -dl dbc locale\n");
         printf("   --threads <N> number of threads to use, default: all cpu cores\n");
+        printf("   --maps <id,id,...> extract the spawns of these maps only (game object models are always extracted)\n");
         printf("   -? : This message.\n");
     }
 
@@ -705,8 +738,42 @@ static bool RetardCheck()
     return true;
 }
 
+#if defined(_WIN32) && defined(_M_X64)
+// Prints where the extractor crashed as offsets into this exe, so that a player's install log is enough to look the crash up in the pdb
+static LONG WINAPI PrintCrashLocation(EXCEPTION_POINTERS* exception)
+{
+    DWORD64 const base = reinterpret_cast<DWORD64>(GetModuleHandleW(nullptr));
+    CONTEXT context = *exception->ContextRecord;
+    printf("\nCRASH 0x%08lX at exe+0x%llX, please report these lines:\n", exception->ExceptionRecord->ExceptionCode, context.Rip - base);
+    for (int32 frame = 0; frame < 32 && context.Rip; ++frame)
+    {
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+        printf("  %s+0x%llX\n", imageBase == base ? "exe" : "other", context.Rip - (imageBase ? imageBase : base));
+        if (function)
+        {
+            PVOID handlerData = nullptr;
+            DWORD64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisherFrame, nullptr);
+        }
+        else
+        {
+            // a leaf function: the return address is on top of the stack
+            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+            context.Rsp += 8;
+        }
+    }
+    fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 int main(int argc, char ** argv)
 {
+#if defined(_WIN32) && defined(_M_X64)
+    SetUnhandledExceptionFilter(&PrintCrashLocation);
+#endif
+
     Trinity::VerifyOsVersion();
 
     Trinity::Locale::Init();

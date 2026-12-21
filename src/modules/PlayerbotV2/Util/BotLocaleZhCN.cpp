@@ -296,7 +296,7 @@ std::vector<Catalog::Entry> const& SimplifiedChineseEntries()
         { "Talents: that code has more talent trees than my class.", "天赋：这个代码的天赋树比我职业的多。" },
         { "Talents: that code has more talents in a tree than my class has, is it from the Forever calculator?", "天赋：这个代码某棵树的天赋比我职业的多，是Forever模拟器的吗？" },
         { "Talents: that code puts more points in a talent than it has ranks, is it from the Forever calculator?", "天赋：这个代码某个天赋的点数超过了等级上限，是Forever模拟器的吗？" },
-        { "Talents: that build spends more than 51 points.", "天赋：这个方案超过了51点。" },
+        { "Talents: that build spends more points than a level 60 character has.", "天赋：这个方案用的点数超过了60级角色拥有的点数。" },
         { "Talents: that build puts points in a row that isn't open yet (5 points per row above it).", "天赋：这个方案在还没解锁的一排加了点（每排需要上面5点）。" },
         { "Pet: hunter and warlock only.", "宠物：只限猎人和术士。" },
         { "Pet: on, I call it again when we rest.", "宠物：开启，休息时再召唤。" },

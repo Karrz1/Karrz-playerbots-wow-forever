@@ -5431,6 +5431,9 @@ bool Player::CanJoinConstantChannelInZone(ChatChannelsEntry const* channel, Area
     if (channel->GetFlags().HasFlag(ChatChannelFlags::ZoneBased) && zone->GetFlags().HasFlag(AreaFlags::NoChatChannels))
         return false;
 
+    if (channel->GetFlags().HasFlag(ChatChannelFlags::ZoneAttackAlerts) && zone->GetFlags().HasFlag(AreaFlags::NoLocalDefenseChannel))
+        return false;
+
     if (channel->GetFlags().HasFlag(ChatChannelFlags::OnlyInCities) && !zone->GetFlags().HasFlag(AreaFlags::AllowTradeChannel))
         return false;
 
@@ -11806,7 +11809,9 @@ InventoryResult Player::CanStoreItem(uint8 bag, uint8 slot, ItemPosCountVec &des
         if (Optional<InventoryResult> res2 = tryHandleInvStoreResult(res))
             return *res2;
 
-        // Existing items keep the normal merge-first behavior. New items with a dedicated bag type try it first.
+        // Stacks already in the bags always fill up first, wherever they are (as on live: a looted reagent tops up the stack in
+        // the backpack instead of starting a new one in the reagent bag). New items with a dedicated bag type only check that
+        // bag's stacks first; free slots in it are preferred further down.
         if (!preferDedicatedBag)
             if (Optional<InventoryResult> res2 = tryMergeBackpack())
                 return *res2;
@@ -11822,13 +11827,16 @@ InventoryResult Player::CanStoreItem(uint8 bag, uint8 slot, ItemPosCountVec &des
             }
         }
 
-        if (!preferDedicatedBag && pProto->IsCraftingReagent())
+        if (pProto->IsCraftingReagent())
             if (Optional<InventoryResult> res2 = tryMergeReagentBag())
                 return *res2;
 
-        if (!preferDedicatedBag)
-            if (Optional<InventoryResult> res2 = tryMergeGeneralBags())
+        if (preferDedicatedBag)
+            if (Optional<InventoryResult> res2 = tryMergeBackpack())
                 return *res2;
+
+        if (Optional<InventoryResult> res2 = tryMergeGeneralBags())
+            return *res2;
     }
 
     // search free slot - key ring case (keys go on the key ring before any bag, like the client's own sorting)
@@ -11852,24 +11860,12 @@ InventoryResult Player::CanStoreItem(uint8 bag, uint8 slot, ItemPosCountVec &des
 
     if (pProto->IsCraftingReagent())
     {
-        if (preferDedicatedBag && pProto->GetMaxStackSize() != 1)
-            if (Optional<InventoryResult> res2 = tryMergeReagentBag())
-                return *res2;
-
         for (uint32 i = REAGENT_BAG_SLOT_START; i < REAGENT_BAG_SLOT_END; i++)
         {
             res = CanStoreItem_InBag(i, dest, pProto, count, false, true, pItem, bag, slot);
             if (Optional<InventoryResult> res2 = tryHandleBagStoreResult(res))
                 return *res2;
         }
-    }
-
-    if (preferDedicatedBag && pProto->GetMaxStackSize() != 1)
-    {
-        if (Optional<InventoryResult> res2 = tryMergeBackpack())
-            return *res2;
-        if (Optional<InventoryResult> res2 = tryMergeGeneralBags())
-            return *res2;
     }
 
     if (pItem && pItem->IsNotEmptyBag())
@@ -15701,7 +15697,9 @@ void Player::PrepareGossipMenu(WorldObject* source, uint32 menuId, bool showQues
     }
 
     // Classic 1.60: the client opens trainers and vendors only through a gossip option. NPCs whose menu (vanilla data, sniffed
-    // menus) lacks the option for a service they have get it added here.
+    // menus) lacks the option for a service they have get it added here. A menu that has the option in its data, shown or hidden by
+    // its conditions, gets none: a hidden one is the NPC's own gate (Georgio Bolero 1346's "Train me" needs tailoring 125), and an
+    // added option would open the service anyway.
     if (Creature* creature = source->ToCreature())
     {
         GossipMenu& menu = PlayerTalkClass->GetGossipMenu();
@@ -15709,6 +15707,9 @@ void Player::PrepareGossipMenu(WorldObject* source, uint32 menuId, bool showQues
         {
             for (GossipMenuItem const& item : menu.GetMenuItems())
                 if (item.OptionNpc == optionNpc)
+                    return true;
+            for (auto const& [_, dataItem] : menuItemBounds)
+                if (dataItem.OptionNpc == optionNpc)
                     return true;
             return false;
         };
@@ -19258,7 +19259,7 @@ void Player::SendQuestReward(Quest const* quest, Creature const* questGiver, uin
         if (questGiver->IsGossip())
             packet.LaunchGossip = quest->HasFlag(QUEST_FLAGS_LAUNCH_GOSSIP_COMPLETE);
 
-        if (questGiver->IsQuestGiver())
+        if (questGiver->IsQuestGiver() && !quest->HasFlagEx(QUEST_FLAGS_EX_SUPPRESS_GOSSIP_COMPLETE))
             packet.LaunchQuest = (GetQuestDialogStatus(questGiver) & ~QuestGiverStatusFutureMask) != QuestGiverStatus::None;
 
         if (!quest->HasFlag(QUEST_FLAGS_AUTO_COMPLETE))
@@ -22127,7 +22128,8 @@ bool Player::Satisfy(AccessRequirement const* ar, uint32 target_map, TransferAbo
 
             if (report)
             {
-                if (missingQuest && !ar->questFailedText.empty())
+                // A missing key item with no level shortfall uses the entrance text too: the level-and-item string would read "level 0".
+                if ((missingQuest || (missingItem && !LevelMin)) && !ar->questFailedText.empty())
                     ChatHandler(GetSession()).PSendSysMessage("%s", ar->questFailedText.c_str());
                 else if (mapDiff->Message[sWorld->GetDefaultDbcLocale()][0] != '\0' || failedMapDifficultyXCondition) // if (missingAchievement) covered by this case
                 {
@@ -25261,6 +25263,10 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
 
     if (HasUnitFlag(UNIT_FLAG_REMOVE_CLIENT_CONTROL))
         return false;
+
+    if (SpellShapeshiftFormEntry const* shapeshift = sSpellShapeshiftFormStore.LookupEntry(GetShapeshiftForm()))
+        if (shapeshift->GetFlags().HasFlag(SpellShapeshiftFormFlags::StanceCancelsAtFlightmaster))
+            RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
 
     // taximaster case
     if (npc)
@@ -33948,6 +33954,22 @@ static bool ForEachEquipmentSlot(InventoryType inventoryType, bool canDualWield,
     }
 }
 
+// Classic 1.60 (WoW Forever) average item level, as the game shows it on the character sheet: head, neck, shoulders, back, chest,
+// wrists, hands, waist, legs, feet, two rings, two trinkets, main hand, off hand and ranged = 17 slots; a two-hander without Titan's
+// Grip fills both hands and counts once, so the divisor is 16, as it is with both hands empty (warcraft.wiki.gg API_GetAverageItemLevel,
+// Forever 1.60.1). The retail rule this core had (shirt and tabard counted, ranged slot added, two-hander counted twice, always / 16)
+// put every Classic character about 4 item levels above live with the same gear.
+static float ClassicAverageItemLevelDivisor(InventoryType mainHandType, bool hasMainHand, bool hasOffHand, bool canTitanGrip)
+{
+    if (!hasMainHand && !hasOffHand)
+        return 16.0f;
+
+    if (hasMainHand && !hasOffHand && mainHandType == INVTYPE_2HWEAPON && !canTitanGrip)
+        return 16.0f;
+
+    return 17.0f;
+}
+
 void Player::UpdateAverageItemLevelTotal()
 {
     std::array<std::tuple<InventoryType, uint32, ObjectGuid>, EQUIPMENT_SLOT_END> bestItemLevels = { };
@@ -33996,12 +34018,14 @@ void Player::UpdateAverageItemLevelTotal()
         return ItemSearchCallbackResult::Continue;
     });
 
-    // If main hand is a 2h weapon, count it twice
-    std::tuple<InventoryType, uint32, ObjectGuid> const& mainHand = bestItemLevels[EQUIPMENT_SLOT_MAINHAND];
-    if (!m_canTitanGrip && std::get<0>(mainHand) == INVTYPE_2HWEAPON)
-        sum += std::get<1>(mainHand);
+    // Classic 1.60 (WoW Forever): the shirt and tabard count as 0, the ranged slot counts, and the sum is divided by 17 slots, or by
+    // 16 when a two-hander fills both hands (counted once) or both hands are empty. See ClassicAverageItemLevelDivisor.
+    sum -= std::get<1>(bestItemLevels[EQUIPMENT_SLOT_BODY]);
+    sum -= std::get<1>(bestItemLevels[EQUIPMENT_SLOT_TABARD]);
 
-    sum /= 16.0f;
+    std::tuple<InventoryType, uint32, ObjectGuid> const& mainHand = bestItemLevels[EQUIPMENT_SLOT_MAINHAND];
+    std::tuple<InventoryType, uint32, ObjectGuid> const& offHand = bestItemLevels[EQUIPMENT_SLOT_OFFHAND];
+    sum /= ClassicAverageItemLevelDivisor(std::get<0>(mainHand), std::get<1>(mainHand) != 0, std::get<1>(offHand) != 0, m_canTitanGrip);
     SetAverageItemLevel(sum, AvgItemLevelCategory::Base);
 }
 
@@ -34022,18 +34046,21 @@ void Player::UpdateAverageItemLevelEquipped()
             uint32 itemLevelEffective = Item::GetItemLevel(pItem->GetTemplate(), *pItem->GetBonus(), GetEffectiveLevel(), pItem->GetModifier(ITEM_MODIFIER_TIMEWALKER_LEVEL),
                 m_unitData->MinItemLevel, m_unitData->MinItemLevelCutoff, IsUsingPvpItemLevels() && pItem->GetTemplate()->HasFlag(ITEM_FLAG3_IGNORE_ITEM_LEVEL_CAP_IN_PVP) ? 0 : m_unitData->MaxItemLevel,
                 IsUsingPvpItemLevels(), azeriteLevel, 0);
+            // Classic 1.60: the shirt and tabard count as 0
+            if (i == EQUIPMENT_SLOT_BODY || i == EQUIPMENT_SLOT_TABARD)
+                continue;
+
             totalItemLevel += itemLevel;
             totalItemLevelEffective += itemLevelEffective;
-            if (!m_canTitanGrip && i == EQUIPMENT_SLOT_MAINHAND && pItem->GetTemplate()->GetInventoryType() == INVTYPE_2HWEAPON) // 2h weapon counts twice
-            {
-                totalItemLevel += itemLevel;
-                totalItemLevelEffective += itemLevelEffective;
-            }
         }
     }
 
-    totalItemLevel /= 16.0;
-    totalItemLevelEffective /= 16.0;
+    Item const* mainHand = GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    Item const* offHand = GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+    float const divisor = ClassicAverageItemLevelDivisor(mainHand ? mainHand->GetTemplate()->GetInventoryType() : INVTYPE_NON_EQUIP,
+        mainHand != nullptr, offHand != nullptr, m_canTitanGrip);
+    totalItemLevel /= divisor;
+    totalItemLevelEffective /= divisor;
     SetAverageItemLevel(totalItemLevel, AvgItemLevelCategory::EquippedBase);
     SetAverageItemLevel(totalItemLevelEffective, AvgItemLevelCategory::EquippedEffective);
 }

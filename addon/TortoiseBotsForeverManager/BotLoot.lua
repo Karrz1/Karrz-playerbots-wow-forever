@@ -3,10 +3,11 @@
 -- companions, and dungeon finder / random bots) looted or rolled in this session.
 --
 -- History is per character, kept in SavedVariables (newest first, at most
--- 2000 rows), and survives relogs. On login the addon asks the server for
--- the last 24 hours of rows, starting from the last synced cursor, with no
--- duplicates. The server only ever reports bots that were in the player's
--- group at the time of the event.
+-- 2000 rows), and survives relogs. When the server advertises loot-log (or
+-- when the Loot view opens with no rows) the addon asks for the last 24 hours
+-- of rows, starting from the last synced cursor, with no duplicates. The
+-- server only ever reports bots that were in the player's group at the time
+-- of the event.
 --
 -- The server advertises "loot-log" in TBM:CAPS. No capability: no tab, no
 -- sends. Every CAPS line replaces the set, so the gate is re-checked on each
@@ -361,15 +362,26 @@ function TB.NoteLootLogin()
     return TB.RequestLootPage(TB.GetLootCursor())
 end
 
--- Lose the capability (a restart that drops the feature): forget the
--- in-flight page and hide the tab again via the shared tab updater.
+-- The capability can arrive after PLAYER_ENTERING_WORLD (the handshake
+-- answers later), so the first catch-up runs here too once loot-log is known.
 function TB.NoteLootCaps()
     if TB.UpdateRaidTab then TB.UpdateRaidTab() end
     if not TB.HasLootCapability() then
         receiving = nil
         loginSynced = false
+    elseif not loginSynced then
+        TB.NoteLootLogin()
     end
     if TB.RefreshLootView then TB.RefreshLootView() end
+end
+
+-- Opening the Loot view with nothing stored asks for the catch-up again
+-- (for example after Clear, or when the login request was missed).
+function TB.NoteLootViewOpened()
+    if not TB.HasLootCapability() then return false end
+    if #(TB.GetLootHistory and TB.GetLootHistory() or {}) > 0 then return false end
+    loginSynced = true
+    return TB.RequestLootPage(TB.GetLootCursor())
 end
 
 -- ACTION_ERR routing for the lootlog intent (called from ParseActionMessage):
@@ -379,9 +391,9 @@ function TB.OnLootError(packet)
     if not packet or packet.intent ~= "lootlog" then return false end
     if packet.code == "expired" then
         setCursor(nil)
-        if TB.SetStatus then TB.SetStatus("Loot history: the saved page is gone, starting over.", "warn") end
         TB.RequestLootPage(nil)
-        return true
+        receiving = nil
+        return false
     end
     receiving = nil
     return false
@@ -574,30 +586,31 @@ local function rowText(row)
 end
 TB.LootRowText = rowText
 
-local LOOT_ROW_H = 18
-local LOOT_ROW_N = 14
+local LOOT_ROW_H = 20
+local LOOT_ROW_N = 16
 
 local COLS = {
-    time   = { x = 4,   w = 36,  label = "Time",   justify = "LEFT" },
-    bot    = { x = 42,  w = 66,  label = "Bot",    justify = "LEFT" },
-    item   = { x = 110, w = 128, label = "Item",   justify = "LEFT" },
-    result = { x = 242, w = 48,  label = "Result", justify = "CENTER" },
-    reason = { x = 296, w = 66,  label = "Reason", justify = "LEFT" },
-    source = { x = 366, w = 90,  label = "Source", justify = "LEFT" },
+    time   = { x = 4,   w = 32,  label = "Time",   justify = "LEFT" },
+    bot    = { x = 40,  w = 64,  label = "Bot",    justify = "LEFT" },
+    item   = { x = 108, w = 140, label = "Item",   justify = "LEFT" },
+    result = { x = 252, w = 52,  label = "Result", justify = "CENTER" },
+    reason = { x = 308, w = 54,  label = "Reason", justify = "LEFT" },
+    source = { x = 364, w = 124, label = "Source", justify = "LEFT" },
 }
 
 function TB.CreateLootTab(parent)
     tab = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     tab:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    local tw = (C.PANEL_W or 500) - (C.PAD or 10) * 2
-    tab:SetWidth(tw); tab:SetHeight(325)
+    local tw = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 516
+    local th = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_H) or 434
+    tab:SetWidth(tw); tab:SetHeight(th)
 
     if TB.UI and TB.UI.CreateHeading then
         TB.UI.CreateHeading(tab, "Loot history", "What the bots in your group looted or rolled")
     end
 
     local clearBtn = TB.StyleButton(CreateFrame("Button", nil, tab, "UIPanelButtonTemplate"), "mode")
-    clearBtn:SetWidth(56); clearBtn:SetHeight(18)
+    clearBtn:SetWidth(60); clearBtn:SetHeight(20)
     clearBtn:SetPoint("TOPRIGHT", tab, "TOPRIGHT", 0, 2)
     clearBtn:SetText("Clear")
     if TB.UI and TB.UI.SetTooltip then
@@ -614,8 +627,8 @@ function TB.CreateLootTab(parent)
     -- steppers. Every filter combines with the others.
     local function searchBox(name, x, width, key, tip, hint)
         local box = CreateFrame("EditBox", name, tab, "InputBoxTemplate")
-        box:SetWidth(width); box:SetHeight(20)
-        box:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -32)
+        box:SetWidth(width); box:SetHeight(22)
+        box:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -38)
         box:SetAutoFocus(false)
         box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
         box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
@@ -626,28 +639,28 @@ function TB.CreateLootTab(parent)
         if TB.StyleEditBox then TB.StyleEditBox(box, hint) end
         return box
     end
-    tab.botSearch = searchBox("TortoiseBotsManagerLootBotSearch", 0, 82, "bot", "Show only this bot", "Bot")
-    tab.itemSearch = searchBox("TortoiseBotsManagerLootItemSearch", 86, 112, "item", "Show only items with this name", "Item")
-    tab.sourceSearch = searchBox("TortoiseBotsManagerLootSourceSearch", 202, 84, "source", "Show only this source", "Source")
+    tab.botSearch = searchBox("TortoiseBotsManagerLootBotSearch", 0, 88, "bot", "Show only this bot", "Bot")
+    tab.itemSearch = searchBox("TortoiseBotsManagerLootItemSearch", 92, 122, "item", "Show only items with this name", "Item")
+    tab.sourceSearch = searchBox("TortoiseBotsManagerLootSourceSearch", 218, 90, "source", "Show only this source", "Source")
 
     local function stepperLabel(x, width, text)
         local fs = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        fs:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -19)
+        fs:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -25)
         fs:SetWidth(width); fs:SetJustifyH("CENTER")
         fs:SetText(text)
         TB.SetTextColor(fs, color("muted"))
         return fs
     end
-    tab.qualityLabel = stepperLabel(290, 100, "Quality")
-    tab.typeLabel = stepperLabel(404, 76, "Type")
+    tab.qualityLabel = stepperLabel(314, 108, "Quality")
+    tab.typeLabel = stepperLabel(428, 88, "Type")
 
     local function stepper(x, width, label, set, tip)
         local row = CreateFrame("Frame", nil, tab, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        row:SetWidth(width); row:SetHeight(18)
-        row:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -34)
+        row:SetWidth(width); row:SetHeight(20)
+        row:SetPoint("TOPLEFT", tab, "TOPLEFT", x, -39)
         row:EnableMouse(true)
         local minus = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"), "mode")
-        minus:SetWidth(20); minus:SetHeight(18)
+        minus:SetWidth(20); minus:SetHeight(20)
         minus:SetPoint("LEFT", row, "LEFT", 0, 0)
         minus:SetText("-")
         local text = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -655,7 +668,7 @@ function TB.CreateLootTab(parent)
         text:SetWidth(width - 44)
         text:SetJustifyH("CENTER")
         local plus = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"), "mode")
-        plus:SetWidth(20); plus:SetHeight(18)
+        plus:SetWidth(20); plus:SetHeight(20)
         plus:SetPoint("RIGHT", row, "RIGHT", 0, 0)
         plus:SetText("+")
         local function paint() text:SetText(label() or "") end
@@ -669,7 +682,7 @@ function TB.CreateLootTab(parent)
         paint()
         return row
     end
-    tab.qualityStep = stepper(290, 100, function()
+    tab.qualityStep = stepper(314, 108, function()
         local q = TB.GetLootFilters and TB.GetLootFilters().quality or -1
         if q < 0 then return "Any" end
         return qualityName(q) or "Any"
@@ -680,7 +693,7 @@ function TB.CreateLootTab(parent)
         if q > 6 then q = -1 end
         if TB.SetLootFilter then TB.SetLootFilter("quality", q) end
     end, "Item quality")
-    tab.typeStep = stepper(404, 76, function()
+    tab.typeStep = stepper(428, 88, function()
         local t = (TB.GetLootFilters and TB.GetLootFilters().rowType) or "all"
         if t == "items" then return "Items" end
         if t == "rolls" then return "Rolls" end
@@ -695,11 +708,13 @@ function TB.CreateLootTab(parent)
         if TB.SetLootFilter then TB.SetLootFilter("rowType", ROW_TYPES[idx]) end
     end, "Row type: items, rolls, or all")
 
-    local rowW = tw - 22
+    local rowW = tw - 24
+    tab.fullW = tw
+    tab.rowW = rowW
     local header = CreateFrame("Frame", nil, tab, BackdropTemplateMixin and "BackdropTemplate" or nil)
     header:SetWidth(rowW)
     header:SetHeight(16)
-    header:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, -56)
+    header:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, -64)
     local hbg = header:CreateTexture(nil, "BACKGROUND")
     hbg:SetAllPoints(header)
     TB.SetColorTexture(hbg, 1, 1, 1, 0.05)
@@ -720,7 +735,7 @@ function TB.CreateLootTab(parent)
     tab.headerRow = header
 
     local scroll = CreateFrame("ScrollFrame", "TortoiseBotsManagerLootScroll", tab, "FauxScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, -73)
+    scroll:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, -82)
     scroll:SetWidth(rowW)
     scroll:SetHeight(LOOT_ROW_N * LOOT_ROW_H + 4)
     scroll:SetScript("OnVerticalScroll", function(self, offset)
@@ -832,6 +847,15 @@ function TB.RefreshLootView()
     if not TB.lootScroll or not TB.lootRows then return end
     local list = TB.GetFilteredLoot and TB.GetFilteredLoot() or {}
     local total = #list
+    if tab and tab.fullW and tab.rowW then
+        local w = total <= LOOT_ROW_N and tab.fullW or tab.rowW
+        if tab.currentRowW ~= w then
+            tab.currentRowW = w
+            if tab.headerRow then tab.headerRow:SetWidth(w) end
+            TB.lootScroll:SetWidth(w)
+            for _, row in ipairs(TB.lootRows) do row:SetWidth(w) end
+        end
+    end
     FauxScrollFrame_Update(TB.lootScroll, total, LOOT_ROW_N, LOOT_ROW_H)
     local offset = (FauxScrollFrame_GetOffset and FauxScrollFrame_GetOffset(TB.lootScroll)) or 0
     for i = 1, LOOT_ROW_N do
@@ -844,7 +868,7 @@ function TB.RefreshLootView()
             local classId = botClassId(entry.bot)
             local botCol = (classId and C.CLASS_COLORS and C.CLASS_COLORS[classId]) or color("text")
             TB.SetTextColor(row.botText, botCol)
-            row.botText:SetText(truncate(entry.bot or "?", 12))
+            row.botText:SetText(truncate(entry.bot or "?", 11))
 
             if entry.event == "LootMoney" then
                 row.itemIcon:SetTexture(COIN_ICON)
@@ -861,7 +885,7 @@ function TB.RefreshLootView()
                 row.itemIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 local q = entry.quality or itemQuality
                 local name = entry.item or ("item #" .. tostring(entry.itemId or "?"))
-                row.itemText:SetText(qualityHex(q) .. truncate(name, 18) .. "|r")
+                row.itemText:SetText(qualityHex(q) .. truncate(name, 22) .. "|r")
             end
 
             local badge = rowBadge(entry)
@@ -869,8 +893,8 @@ function TB.RefreshLootView()
             row.resultText:SetText(badge.label)
             TB.SetTextColor(row.resultText, badge.text)
 
-            row.sourceText:SetText(truncate(entry.source or "", 15))
-            row.reasonText:SetText(truncate(rowShortReason(entry), 11))
+            row.sourceText:SetText(truncate(entry.source or "", 21))
+            row.reasonText:SetText(truncate(rowShortReason(entry), 10))
             row:Show()
         else
             row.entry = nil

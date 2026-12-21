@@ -2610,7 +2610,15 @@ void Unit::AttackerStateUpdate(Unit* victim, WeaponAttackType attType, bool extr
                     // Classic.ForeverRage (row 558): rage from the weapon's speed, not the damage; a dodge or parry gives none on live
                     bool twoHand = false;
                     float speedSec = float(GetBaseAttackTime(damageInfo.AttackType)) / 1000.0f;
-                    if (Player const* player = ToPlayer())
+                    SpellShapeshiftFormEntry const* form = IsInFeralForm() ? sSpellShapeshiftFormStore.LookupEntry(GetShapeshiftForm()) : nullptr;
+                    if (form && form->CombatRoundTime > 0)
+                    {
+                        // Bear form (row 832): live gives a flat 11.25 rage a hit (22.5 on a crit) at every level, whatever the weapon
+                        // and the haste: the form's own swing time (2.5 s) at the two-hand rate
+                        twoHand = true;
+                        speedSec = float(form->CombatRoundTime) / 1000.0f;
+                    }
+                    else if (Player const* player = ToPlayer())
                         if (Item const* weapon = player->GetWeaponForAttack(damageInfo.AttackType, true))
                         {
                             twoHand = weapon->GetTemplate()->GetInventoryType() == INVTYPE_2HWEAPON;
@@ -6180,7 +6188,18 @@ void Unit::SendPeriodicAuraLog(SpellPeriodicAuraLogInfo* info)
     spellLogEffect.Amount = info->damage;
     spellLogEffect.OriginalDamage = info->originalDamage;
     spellLogEffect.OverHealOrKill = info->overDamage;
-    spellLogEffect.SchoolMaskOrPower = aura->GetSpellInfo()->GetSchoolMask();
+    switch (aura->GetAuraType())
+    {
+        // the client reads the power type here for these auras; a school mask (64 = arcane) makes it read past its power table and crash
+        case SPELL_AURA_OBS_MOD_POWER:
+        case SPELL_AURA_PERIODIC_ENERGIZE:
+        case SPELL_AURA_PERIODIC_MANA_LEECH:
+            spellLogEffect.SchoolMaskOrPower = aura->GetMiscValue();
+            break;
+        default:
+            spellLogEffect.SchoolMaskOrPower = aura->GetSpellInfo()->GetSchoolMask();
+            break;
+    }
     spellLogEffect.AbsorbedOrAmplitude = info->absorb;
     spellLogEffect.Resisted = info->resist;
     spellLogEffect.Crit = info->critical;

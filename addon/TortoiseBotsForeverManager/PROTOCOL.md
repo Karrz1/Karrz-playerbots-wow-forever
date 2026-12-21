@@ -15,14 +15,26 @@ Direction follows the player: **C→S** is the addon asking, **S→C** is the mo
 | | |
 |---|---|
 | Addon-message prefix | `TBM` (`C.ADDON_PREFIX`) |
-| Addon channel | `PARTY` (`C.ADDON_TRANSPORT`), after the server advertises it |
-| Chat fallback | `.bot <verb> [args]` via `SendChatMessage`, until the server advertises the addon channel |
+| Addon channel | `PARTY` (`C.ADDON_TRANSPORT`) after `TBM:TRANSPORT\|party`, or `WHISPER` to the player's own name after `TBM:TRANSPORT\|whisper` |
+| Chat fallback | `.bot <verb> [args]` via `SendChatMessage`, until the server advertises the addon channel (or when it answers `none`) |
 | Addon-message payload | the command **without** the `.bot ` prefix: `<verb> [args]` |
 
-- The client asks `roster`; the module answers with `TBM:TRANSPORT|party`. From then on
-  commands travel as addon messages on `PARTY` and the module mirrors its chat replies
-  onto the same addon channel. A `TBM:TRANSPORT|<other>` switches the addon back to chat
-  (`.bot …`).
+- The client asks for the handshake with a `roster` request as a `TBM` addon-message **whisper to the
+  player's own name** (solo or grouped); the module answers that. The module also answers with
+  `TBM:TRANSPORT|party` (a non-battleground group) or `TBM:TRANSPORT|whisper` (solo or a battleground
+  with no pre-battleground group). From then on commands travel as addon messages on `PARTY`, or as
+  `WHISPER` addon messages to `UnitName("player")` on the whisper transport, while the module mirrors
+  its chat replies onto the same addon channel. Both transports carry every addon verb, including
+  `inv`/`inventory`/`item`, `professions`, `order` and `lootlog`. A `TBM:TRANSPORT|none` (or another
+  channel) switches the addon back to chat (`.bot …`).
+- The addon sends the handshake on load/login, on `PLAYER_ENTERING_WORLD` (including loading
+  screens), on debounced `GROUP_ROSTER_UPDATE`, and when `TBM:VERSION` or `TBM:PROTO` changes.
+  Unanswered requests retry after 2 s, 5 s, 15 s, then every 60 s until `TBM:VERBS` and
+  `TBM:CAPS` commit; a commit stops the retries. A VERSION/PROTO change or an unanswered
+  periodic roster check restarts the cycle. The status line shows "Connecting to server…",
+  then "Server not answering" after the 15 s step; `/tbfm sync` (or the Sync button)
+  re-runs the handshake and `/tbfm debug handshake` shows the last request, reply, counts
+  and state.
 - Replies that arrive as addon messages are parsed exactly like the system-chat lines:
   `<prefix>`, `<text>`, `<channel>`, `<sender>` → `OnAddonMessage`. On modern clients the
   event is `CHAT_MSG_ADDON` with `(prefix, text, channel, senderName, senderGUID, isPing, isZone)`.
@@ -43,24 +55,26 @@ Direction follows the player: **C→S** is the addon asking, **S→C** is the mo
   spaces but never `|`.
 - Numbers are decimal; ids are the game's entry ids.
 - A stream (`*_BEGIN … *_END`) is committed only when its promised count matches; a
-  mismatch is reported and the stream discarded. Extra trailing fields are ignored, so a
-  newer module can append fields without breaking older addons.
+  mismatch is reported and the stream discarded. A mismatched `TBM:VERBS` stream is logged
+  in the addon's debug output and the handshake retries. Extra trailing fields are ignored,
+  so a newer module can append fields without breaking older addons.
 
 ## 3. Handshake and capability lines
 
 | S→C line | Fields | Meaning |
 |---|---|---|
-| `TBM:TRANSPORT|<channel>` | `party`, or another channel name | Use addon messages from now on / go back to chat |
+| `TBM:TRANSPORT|<channel>` | `party`, `whisper`, `none` or another channel name | Use addon messages on `PARTY` / on a `WHISPER` to self / go back to chat |
 | `TBM:PROTO|<protocol>|<minAddonProtocol>` | int, int | Module protocol level and the oldest addon protocol it accepts |
 | `TBM:VERSION|<version>` | e.g. `v2.4.1`, or a dated build id | Module version (semantic = shown in the header) |
 | `TBM:CAPS|<cap>[,<cap>]…` | capability tokens | Features the module offers; each line replaces the whole set |
+| `TBM:VERBS_BEGIN|<n>` / `TBM:VERBS|<tok>,…` / `TBM:VERBS_END` | token count, chunks | Native verbs the module answers; committed on END when the count matches |
 | `TBM:LATEST|<moduleVersion>\|<addonVersion>` | versions or `-` | Newest releases known to the module; drives the update hint |
 
 Capability tokens the addon gates on: `pull-seconds`, `engage`, `flee`, `inventory`, `claimed-roster`,
 `guild-orders`, `guild-order-farm`, `guild-order-farm-nodes`, `guild-order-nobuy`, `guild-order-steps`, `dungeon-run`, `loot-log`, `downtime`, `choice`,
 `focus-mark`, `blessing`, `blessing-player`, `professions`, `armory`, `use-object`, `hiring`, `hire-anywhere`,
-`hire-raid` (`behavior` is advertised but not gated on). Farm orders are offered only while the server sends `guild-order-farm`; with `guild-order-farm-nodes` as well, the Farm window offers only the Herbs and Ore filters. An unknown token is ignored. The first `TBM:CAPS` line also switches
-the bridge mode off.
+`hire-raid`, `dungeon-teleport` (`behavior` is advertised but not gated on). Farm orders are offered only while the server sends `guild-order-farm`; with `guild-order-farm-nodes` as well, the Farm window offers only the Herbs and Ore filters. An unknown token is ignored. Once `TBM:CAPS` and `TBM:VERBS` commit, each control follows the server's advertised verbs; the legacy `.tb`
+GM bridge is only available to an explicit GM (the server advertises the `tb-gm` cap only to a GM; the Classic client has no API for it) and, after the handshake, only when `TBM:CAPS` includes `tb-gm`.
 
 ## 4. Commands (C→S)
 
@@ -70,7 +84,7 @@ are listed with each command; `ACK`/`ERR` mean `TBM:ACTION_ACK|…` / `TBM:ACTIO
 ### Lifecycle / roster
 | Command | Reply |
 |---|---|
-| `roster`, `list` | `TBM:TRANSPORT`, `PROTO`, `VERSION`, `CAPS`, roster stream, `TBM:BOTSTATE_*` trailer |
+| `roster`, `list` | `TBM:TRANSPORT`, `PROTO`, `VERSION`, `VERBS_*`, `CAPS`, roster stream, `TBM:BOTSTATE_*` trailer |
 | `alts` | `TBM:ALTSUM|…` lines + `TBM:ALTSUM_END|<count>` |
 | `invite <Bot>` | `ACK invite …` and/or the stock "Invitation sent" chat line |
 | `summon <Bot>` | `ACK summon …` / the stock "Summoning …" line |
@@ -98,6 +112,17 @@ are listed with each command; `ACK`/`ERR` mean `TBM:ACTION_ACK|…` / `TBM:ACTIO
 | `hire raid stop` | Stops the running raid hire queue and emits the final `TBM:HIRE_RAID|partial|...` line |
 | `repair`, `sell`, `learn`, `rest`, `ready`, `rebuff`, `release`, `downtime`, `autogear <Bot>`, `maintenance <Bot>` | `ACK`/`ERR` (buttons; same words as the server commands) |
 
+### Dungeon teleport
+Requires a group of at least 5 online members (party or raid) with 1 tank, 1 healer and 3 damage dealers;
+GMs are exempt. The server advertises `dungeon-teleport` in `TBM:CAPS` and its `features` row, and the Party tab's
+**Dungeon** button opens the cached list (hidden while the feature is off; disabled with a reason in combat,
+dead, on a taxi, or below 5 group members).
+
+| Command | Reply |
+|---|---|
+| `dungeon list` | one line per dungeon: `TortoiseBots: dungeon list: <key> <minLevel> <maxLevel> <kind> <dest> <Name>`, then `TortoiseBots: dungeon: ok <n> dungeons` |
+| `dungeon <key>` | `TortoiseBots: dungeon <key>: ok started; <Name>, <n> bot(s) follow` (more text may follow), or `TortoiseBots: dungeon: refused <code>: <text>` |
+
 ### Bot panel
 | Command | Reply |
 |---|---|
@@ -119,13 +144,24 @@ are listed with each command; `ACK`/`ERR` mean `TBM:ACTION_ACK|…` / `TBM:ACTIO
 | `order access` / `order rank <i>` / `order reassign <sub> <new>` | `ACK order …` + `TBM:ORDER_ACCESS|…` |
 | `order <Bot> meet` | `ACK order|bot:<Bot>|1|meet coming\|meet later\|meet gathering` |
 
+### Dungeon teleport replies
+```
+TortoiseBots: dungeon list: <key> <minLevel> <maxLevel> <dungeon|raid> <stone|entrance> <Name with spaces>
+TortoiseBots: dungeon: ok <n> dungeons
+TortoiseBots: dungeon <key>: ok started; <Name>, <n> bot(s) follow
+TortoiseBots: dungeon: refused <code>: <text>
+```
+Refusal codes include `usage`, `unknown-dungeon`, `disabled`, `in-combat`, `dead`, `in-flight`,
+`teleporting`, `in-battleground`, `in-instance`, `on-cooldown`, `no-destination`, `teleport-refused`,
+`group-too-small` and `group-roles`; the addon shows `<text>` in the status line.
+
 ### Loot history, run leader, server info
 | Command | Reply |
 |---|---|
 | `lootlog` / `lootlog <cursor>` | `TBM:LOOT_BEGIN|<n>|<nextCursor>`, `TBM:LOOT|…`, `TBM:LOOT_END|<nextCursor>` |
 | `run list` | `Dungeon plans: …` chat line + `ACK run list|plans|<n>|-` |
 | `run start …`, `run pause`, `run resume`, `run skip`, `run stop [reason]`, `run here`, `run status` | `TBM:RUN|…`, `ACK`/`ERR run …` |
-| `commander bind <lead> [<bot> …] inparty`, `commander unbind`, `commander status`, `cmd enter near` | `ACK`/`ERR commander …`, `TBM:RAID_LAYOUT|…` |
+| `commander bind party <lead>`, `commander bind <lead> raid`, `commander unbind`, `commander status`, `cmd enter near` | `ACK`/`ERR commander …`, `TBM:RAID_LAYOUT|…` |
 | `features` | `Server features: …` chat line + one `TBM:FEATURE|<key>|<value>|<label>` per switch |
 | `features all <text>` | `Config: N keys match …` + `TBM:CONFIG_BEGIN|<matches>`, `TBM:CONFIG|<key>|<value>`, `TBM:CONFIG_END|<shown>|<matches>` |
 
@@ -221,10 +257,18 @@ TBM:LATEST|<moduleVersion|->|<addonVersion|->
 ```
 TBM:ACTION_ACK|<intent>|<scope>|<count>|<detail>
 TBM:ACTION_ERR|<intent>|<code>|<message>
+TBM:ORDER_FAIL|<bot>|<verb>|<code>|<text>
 ```
 `<scope>` is `party`, `raid` or `bot:<Name>`; `<count>` is the number of bots the order
 reached; `<detail>` is verb-specific (`on`/`off`/`mixed`, a stance, a CC mark, a meet
 state, `-` for none). Unknown intents are shown in the status line, never crash.
+
+`ORDER_FAIL` reports that the server could not carry out `<verb>` for `<bot>`:
+`<code>` is a stable machine token (e.g. `rest-in-combat`) and `<text>` is a complete
+English sentence for the player. Fields never contain `|`, `-` means empty, and
+unknown extra fields are ignored. The server also sends `<text>` as a chat system message; the addon shows it on screen at
+most once per 8 seconds for the same bot+verb+code, keeps the last reason per bot,
+and clears it when a later `ACTION_ACK` for the same bot and verb succeeds.
 
 ## 6. Compatibility rules for the Forever module
 
@@ -233,4 +277,4 @@ state, `-` for none). Unknown intents are shown in the status line, never crash.
 3. A stream's `BEGIN` count is authoritative; send `END` only after the promised rows.
 4. Keep replies on the transport that carried the request (addon message ↔ chat).
 5. Do not reuse a state/reason token with a new meaning; unknown tokens are displayed raw.
-6. `TBM:TRANSPORT|party` must be sent before the addon-message channel is expected.
+6. `TBM:TRANSPORT|party` or `TBM:TRANSPORT|whisper` must be sent before the addon-message transport is expected.

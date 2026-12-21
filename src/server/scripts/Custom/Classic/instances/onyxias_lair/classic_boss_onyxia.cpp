@@ -38,6 +38,8 @@
 namespace
 {
 constexpr uint32 ONY_BERSERK_AFTER_MS = 12 * MINUTE * IN_MILLISECONDS;
+constexpr uint32 ONY_LAIR_GUARD_FIRST_MS = 30 * IN_MILLISECONDS;     // after she takes off (INFERRED)
+constexpr uint32 ONY_LAIR_GUARD_REPEAT_MS = 100 * IN_MILLISECONDS;   // INFERRED from the live count per Fireball
 
 enum ClassicOnyxia : uint32
 {
@@ -148,6 +150,8 @@ struct classic_boss_onyxia : public ScriptedAI
     bool   m_bIsSummoningWhelps = false;
 
     uint32 m_uiBellowingRoarTimer = 0;
+    uint32 m_uiLairGuardTimer = 0;          // 0 = none due (phase 2 only)
+    uint8  m_uiLairGuardSide = 0;
     uint32 m_uiBerserkTimer = 0;            // 0 = not running (Forever enrage, see JustEngagedWith)
 
     uint32 m_uiAggroRadiusTimer = 0;
@@ -164,10 +168,13 @@ struct classic_boss_onyxia : public ScriptedAI
         m_uiTransTimer         = 0;
         m_uiTransCount         = 0;
 
-        m_uiFlameBreathTimer   = urand(10000, 20000);
-        m_uiCleaveTimer        = urand(2000, 5000);
-        m_uiWingBuffetTimer    = urand(10000, 20000);
-        m_uiKnockAwayTimer     = urand(15000, 25000);
+        // WoW Forever timers from 40 live kills (wowsims EV-0294, MIT): first use and gap p5-p95, Flame Breath 11.0-20.3 / 13.35-23.0 s,
+        // Wing Buffet 11.7-20.7 / 17.0-31.6 s, Cleave 4.1-6.5 / 6.5-12.0 s (6 s cooldown). Knock Away is not in those logs: about 0.27 per
+        // Flame Breath in the EG Link logs (71346/71427), so a gap of about 72 s (INFERRED)
+        m_uiFlameBreathTimer   = urand(11000, 20000);
+        m_uiCleaveTimer        = urand(4000, 6500);
+        m_uiWingBuffetTimer    = urand(12000, 21000);
+        m_uiKnockAwayTimer     = urand(30000, 45000);
         m_uiTailSweepTimer     = 5000;
 
         m_uiFireballTimer      = 3000;
@@ -186,6 +193,9 @@ struct classic_boss_onyxia : public ScriptedAI
         m_bIsSummoningWhelps   = false;
 
         m_uiBellowingRoarTimer = 10000;
+
+        m_uiLairGuardTimer     = 0;
+        m_uiLairGuardSide      = 0;
 
         m_uiAggroRadiusTimer   = 5000;
         m_uiLeashCheckTimer    = 5000;
@@ -331,6 +341,11 @@ struct classic_boss_onyxia : public ScriptedAI
         for (Creature* whelp : whelpList)
             whelp->DespawnOrUnsummon();
 
+        std::list<Creature*> guardList;
+        me->GetCreatureListWithEntryInGrid(guardList, CLASSIC_OL_NPC_LAIR_GUARD, 200.0f);
+        for (Creature* guard : guardList)
+            guard->DespawnOrUnsummon();
+
         ScriptedAI::EnterEvadeMode(why);
     }
 
@@ -339,7 +354,9 @@ struct classic_boss_onyxia : public ScriptedAI
         if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
             summoned->AI()->AttackStart(target);
 
-        ++m_uiSummonCount;
+        // only the whelps count towards a whelp wave
+        if (summoned->GetEntry() == CLASSIC_OL_NPC_ONYXIAN_WHELP)
+            ++m_uiSummonCount;
     }
 
     void KilledUnit(Unit* victim) override
@@ -377,7 +394,7 @@ struct classic_boss_onyxia : public ScriptedAI
             if (DoCastVictim(SPELL_ONY_FLAMEBREATH) == SPELL_CAST_OK)
             {
                 DelayCastEvents(2000); // 2 sec cast
-                m_uiFlameBreathTimer = urand(10000, 20000);
+                m_uiFlameBreathTimer = urand(13000, 23000);
             }
         }
         else
@@ -386,7 +403,7 @@ struct classic_boss_onyxia : public ScriptedAI
         if (m_uiCleaveTimer < uiDiff)
         {
             if (DoCastVictim(SPELL_ONY_CLEAVE) == SPELL_CAST_OK)
-                m_uiCleaveTimer = urand(2000, 5000);
+                m_uiCleaveTimer = urand(6000, 10000);
         }
         else
             m_uiCleaveTimer -= uiDiff;
@@ -398,7 +415,7 @@ struct classic_boss_onyxia : public ScriptedAI
                 if (DoCastVictim(SPELL_ONY_WINGBUFFET) == SPELL_CAST_OK)
                 {
                     DelayCastEvents(1500);
-                    m_uiWingBuffetTimer = urand(15000, 30000);
+                    m_uiWingBuffetTimer = urand(17000, 32000);
                 }
             }
         }
@@ -417,7 +434,7 @@ struct classic_boss_onyxia : public ScriptedAI
                             me->GetThreatManager().ModifyThreatByPercent(victim, -25);
 
                         DelayCastEvents(1500);
-                        m_uiKnockAwayTimer = urand(15000, 30000);
+                        m_uiKnockAwayTimer = urand(55000, 90000);
                     }
                 }
             }
@@ -489,6 +506,21 @@ struct classic_boss_onyxia : public ScriptedAI
         }
         else
             m_uiFireballTimer -= uiDiff;
+
+        // WoW Forever: Onyxian Lair Guards join in phase 2 (EG Link 71346/71427: 8 in 4 pulls, about one per 32 Fireballs; first one
+        // and the interval INFERRED), out of the whelp caves, one side after the other
+        if (m_uiLairGuardTimer)
+        {
+            if (m_uiLairGuardTimer <= uiDiff)
+            {
+                float const* loc = ClassicOnyxWhelpSpawnLocations[m_uiLairGuardSide];
+                me->SummonCreature(CLASSIC_OL_NPC_LAIR_GUARD, loc[0], loc[1], loc[2], 0.0f, TEMPSUMMON_CORPSE_TIMED_DESPAWN, 10s);
+                m_uiLairGuardSide = (m_uiLairGuardSide + 1) % 2;
+                m_uiLairGuardTimer = ONY_LAIR_GUARD_REPEAT_MS;
+            }
+            else
+                m_uiLairGuardTimer -= uiDiff;
+        }
 
         if (m_bIsSummoningWhelps)
         {
@@ -630,6 +662,7 @@ struct classic_boss_onyxia : public ScriptedAI
                 me->CastSpell(me, SPELL_ONY_HOVER, true); /** Start flying */
                 m_bTransition = false;
                 m_uiTransTimer = 0;
+                m_uiLairGuardTimer = ONY_LAIR_GUARD_FIRST_MS;
 
                 m_pPointData = GetMoveData();
                 if (m_pPointData)
@@ -678,9 +711,9 @@ struct classic_boss_onyxia : public ScriptedAI
 
                 m_uiFlameBreathTimer   = urand(10000, 15000);
                 m_uiTailSweepTimer     = 5000;
-                m_uiCleaveTimer        = urand(2000, 5000);
-                m_uiWingBuffetTimer    = urand(10000, 20000);
-                m_uiKnockAwayTimer     = urand(10000, 20000);
+                m_uiCleaveTimer        = urand(4000, 6500);
+                m_uiWingBuffetTimer    = urand(12000, 21000);
+                m_uiKnockAwayTimer     = urand(30000, 45000);
             }
         }
 
@@ -785,6 +818,7 @@ struct classic_boss_onyxia : public ScriptedAI
         {
             TC_LOG_INFO("scripts.classic", "Onyxia lands for phase 3 at {:.1f}% (spline moving {})", me->GetHealthPct(), IsSplineMoving());
             m_uiPhase = ONY_PHASE_THREE;
+            m_uiLairGuardTimer = 0;
             m_bTransition = true;
             PhaseTransition(0, true);
             return;

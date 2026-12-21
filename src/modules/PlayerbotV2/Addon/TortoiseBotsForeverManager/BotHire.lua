@@ -47,32 +47,36 @@ local CLASS_WORDS = {
     [7] = "shaman", [8] = "mage", [9] = "warlock", [11] = "druid",
 }
 
--- The classic race/class matrix, filtered again by the player's faction. A
--- server with extra races simply refuses the combination it does not have;
--- these are the choices the recruiter can offer on a stock ForeverCore.
+-- The Forever race/class pairs, filtered again by the player's faction
+-- (forever/data/forever-race-class-pairs.csv: 56 rows, 28 per faction). The
+-- two Skyborne races share the `.bot hire` word "skyborne": the server picks
+-- 95 (Alliance) or 96 (Horde) from the hirer's team.
 local RACES = {
     { id = 1,  word = "human",    name = "Human",     faction = "Alliance",
       classes = { 1, 2, 3, 4, 5, 8, 9 } },
     { id = 2,  word = "orc",      name = "Orc",       faction = "Horde",
-      classes = { 1, 3, 4, 5, 7, 9 } },
+      classes = { 1, 3, 4, 7, 8, 9 } },
     { id = 3,  word = "dwarf",    name = "Dwarf",     faction = "Alliance",
-      classes = { 1, 2, 3, 4, 5 } },
+      classes = { 1, 2, 3, 4, 5, 7 } },
     { id = 4,  word = "nightelf", name = "Night Elf", faction = "Alliance",
       classes = { 1, 3, 4, 5, 11 } },
     { id = 5,  word = "undead",   name = "Undead",    faction = "Horde",
-      classes = { 1, 3, 4, 5, 8, 9 } },
+      classes = { 1, 2, 4, 5, 8, 9 } },
     { id = 6,  word = "tauren",   name = "Tauren",    faction = "Horde",
       classes = { 1, 3, 7, 11 } },
     { id = 7,  word = "gnome",    name = "Gnome",     faction = "Alliance",
       classes = { 1, 4, 5, 8, 9 } },
     { id = 8,  word = "troll",    name = "Troll",     faction = "Horde",
-      classes = { 1, 3, 4, 5, 7, 8 } },
+      classes = { 1, 3, 4, 5, 7, 8, 9 } },
+    { id = 95, word = "skyborne", name = "Skyborne",  faction = "Alliance",
+      classes = { 1, 3, 4, 8, 11 } },
+    { id = 96, word = "skyborne", name = "Skyborne",  faction = "Horde",
+      classes = { 1, 3, 4, 7, 11 } },
 }
 
-local RACE_BY_ID, RACE_BY_WORD, CLASS_BY_TOKEN = {}, {}, {}
+local RACE_BY_ID, CLASS_BY_TOKEN = {}, {}
 for _, race in ipairs(RACES) do
     RACE_BY_ID[race.id] = race
-    RACE_BY_WORD[race.word] = race
     local set = {}
     for _, id in ipairs(race.classes) do set[id] = true end
     race.classSet = set
@@ -215,7 +219,7 @@ end
 function TB.SetHireMode(mode)
     mode = string.lower(trim(mode))
     if mode == "raid" then
-        if not TB.HasHireCapability() then return false end
+        if not TB.HasHireCapability() or not TB.HasHireRaidCapability() then return false end
         hireMode = "raid"
     elseif mode == "single" then
         hireMode = "single"
@@ -381,7 +385,19 @@ function TB.SetHireChoice(kind, value)
         state.spec = 1
         state.raceId = nil
     elseif kind == "race" then
-        local race = tonumber(value) and RACE_BY_ID[tonumber(value)] or RACE_BY_WORD[string.lower(trim(value))]
+        local race = nil
+        local id = tonumber(value)
+        if id then
+            race = RACE_BY_ID[id]
+        else
+            local word = string.lower(trim(value))
+            for _, candidate in ipairs(RACES) do
+                if candidate.word == word and candidate.faction == faction() then
+                    race = candidate
+                    break
+                end
+            end
+        end
         if not race then return false end
         local ok = false
         for _, available in ipairs(TB.HireRaces(state.classId)) do
@@ -548,8 +564,14 @@ TB.HireTiersUsable = tiersUsable
 local function setTooltip(button, title, text)
     button:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title)
-        GameTooltip:AddLine(text, 0.9, 0.9, 0.9, 1)
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            if text then GameTooltip:AddLine(text, 0.65, 0.65, 0.65, 1) end
+        else
+            GameTooltip:SetText(title)
+            if text then GameTooltip:AddLine(text, 0.9, 0.9, 0.9, 1) end
+        end
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -565,21 +587,25 @@ local function fieldButton(card, kind, title, tip, width, x, y)
 end
 
 function TB.CreateHireTab(parent)
+    local cw = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552
+    local ch = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_H) or 434
     local page = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     page:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    page:SetWidth(480)
-    page:SetHeight(360)
+    page:SetWidth(cw)
+    page:SetHeight(ch)
     frame = page
 
-    page.heading = TB.UI.CreateHeading(page, "Hire a companion", "from anywhere on this server")
+    local heading, headingNote = TB.UI.CreateHeading(page, "Hire a companion", "from anywhere on this server")
+    page.heading = heading
+    page.headingNote = headingNote
 
-    page.singleModeBtn = TB.UI.CreateTogglePill(page, "Single", 52, 20, {
-        point = "TOPRIGHT", relTo = page, relPoint = "TOPRIGHT", x = -52, y = -1,
+    page.singleModeBtn = TB.UI.CreateTogglePill(page, "Single", 56, 20, {
+        point = "TOPRIGHT", relTo = page, relPoint = "TOPRIGHT", x = -58, y = -1,
         tip = "Hire one companion at a time.",
         tipTitle = "Single hire",
         onClick = function() TB.SetHireMode("single") end,
     })
-    page.raidModeBtn = TB.UI.CreateTogglePill(page, "Raid", 52, 20, {
+    page.raidModeBtn = TB.UI.CreateTogglePill(page, "Raid", 56, 20, {
         point = "TOPRIGHT", relTo = page, relPoint = "TOPRIGHT", x = 0, y = -1,
         tip = "Build or pick a 20- or 40-player raid setup and hire all free seats in one command.",
         tipTitle = "Raid hire",
@@ -587,34 +613,39 @@ function TB.CreateHireTab(parent)
     })
 
     local singleView = CreateFrame("Frame", nil, page, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    singleView:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -24)
-    singleView:SetWidth(480)
-    singleView:SetHeight(336)
+    singleView:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -26)
+    singleView:SetWidth(cw)
+    singleView:SetHeight(ch - 26)
     page.singleView = singleView
 
     local hint = singleView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hint:SetPoint("TOPLEFT", singleView, "TOPLEFT", 6, 0)
-    hint:SetWidth(464)
+    hint:SetPoint("TOPLEFT", singleView, "TOPLEFT", 4, 0)
+    hint:SetWidth(cw - 8)
     hint:SetJustifyH("LEFT")
     hint:SetText("Normally companions are hired at <Mercenary Hire> NPCs in inns; this server allows hiring anywhere.")
     TB.SetTextColor(hint, color("muted"))
     page.hint = hint
 
-    local card = TB.UI.CreateCard(singleView, "COMPANION", 480, 124, { y = -20, line = true })
+    local card = TB.UI.CreateCard(singleView, "COMPANION", cw, 130, { y = -22, line = true })
+    local gap = 7
+    local w3 = math.floor((cw - 16 - gap * 2) / 3)
+    local x2 = 8 + w3 + gap
+    local x3 = 8 + (w3 + gap) * 2
+    local span2 = w3 * 2 + gap
 
     page.classBtn = fieldButton(card, "class", "Class",
-        "The companion's class. Only your faction's hireable classes are listed.", 150, 8, -26)
+        "The companion's class. Only your faction's hireable classes are listed.", w3, 8, -26)
     page.raceBtn = fieldButton(card, "race", "Race",
-        "Your faction's races that can be that class.", 150, 165, -26)
+        "Your faction's races that can be that class.", w3, x2, -26)
     page.genderBtn = fieldButton(card, "gender", "Gender",
-        "The companion's gender.", 150, 322, -26)
+        "The companion's gender.", w3, x3, -26)
     page.specBtn = fieldButton(card, "spec", "Spec",
-        "The same premade builds the recruiter offers for this class; the build also sets the role.", 300, 8, -58)
+        "The same premade builds the recruiter offers for this class; the build also sets the role.", span2, 8, -58)
     page.tierBtn = fieldButton(card, "tier", "Gear tier",
-        "Standard is the levelled kit. Higher gear tiers need level 60 and the unlock on this character; the server refuses a locked tier.", 150, 322, -58)
+        "Standard is the levelled kit. Higher gear tiers need level 60 and the unlock on this character; the server refuses a locked tier.", w3, x3, -58)
 
     page.levelStep = TB.UI.CreateStepper(card, {
-        point = "TOPLEFT", relTo = card, x = 8, y = -90, width = 112, labelWidth = 60,
+        point = "TOPLEFT", relTo = card, x = 8, y = -92, width = 120, labelWidth = 66,
         get = function() return state.level or playerLevel() end,
         set = function(value) TB.SetHireChoice("level", value) end,
         format = function(value) return "Level " .. value end,
@@ -623,43 +654,56 @@ function TB.CreateHireTab(parent)
     })
 
     local fee = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    fee:SetPoint("TOPLEFT", card, "TOPLEFT", 128, -96)
-    fee:SetWidth(190)
+    fee:SetPoint("TOPLEFT", card, "TOPLEFT", 136, -98)
+    fee:SetWidth(x3 - gap - 136)
     fee:SetJustifyH("LEFT")
     fee:SetText("Fee: quoted when the server hires.")
     TB.SetTextColor(fee, color("muted"))
     page.feeText = fee
 
-    page.hireBtn = TB.UI.CreateButton(card, "Hire", 142, 26, {
-        x = 330, y = -90,
+    page.hireBtn = TB.UI.CreateButton(card, "Hire", w3, 26, {
+        x = x3, y = -92,
         tip = "Hire this companion. The server charges its fee and answers in the status line.",
         tipTitle = "Hire",
         onClick = function() TB.SendHire() end,
     })
+    page.hireBtn.flatKind = "primary"
+    page.hireBtn.feedbackKey = "hire"
+    TB.PaintButton(page.hireBtn)
 
     local summary = singleView:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    summary:SetPoint("TOPLEFT", singleView, "TOPLEFT", 6, -152)
-    summary:SetWidth(464)
+    summary:SetPoint("TOPLEFT", singleView, "TOPLEFT", 4, -162)
+    summary:SetWidth(cw - 8)
     summary:SetJustifyH("LEFT")
     TB.SetTextColor(summary, color("text"))
     page.summary = summary
 
     local note = singleView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    note:SetPoint("TOPLEFT", singleView, "TOPLEFT", 6, -172)
-    note:SetWidth(464)
+    note:SetPoint("TOPLEFT", singleView, "TOPLEFT", 4, -182)
+    note:SetWidth(cw - 8)
     note:SetJustifyH("LEFT")
     note:SetText("The server picks the name and sets the fee; it refuses a locked tier, a full party or an empty purse in the status line.")
     TB.SetTextColor(note, color("faint"))
     page.note = note
 
-    -- Disabled state when `hiring` is enabled on the server, but `hire-anywhere` is off.
+    -- Note when `hiring` is enabled on the server, but `hire-anywhere` is off:
+    -- the anywhere controls are hidden and listed in Server features instead.
+    local recruiterNote = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    recruiterNote:SetPoint("TOPLEFT", page, "TOPLEFT", 4, -28)
+    recruiterNote:SetWidth(cw - 8)
+    recruiterNote:SetJustifyH("LEFT")
+    recruiterNote:SetText("Hiring is at <Mercenary Hire> NPCs in inns on this server.")
+    TB.SetTextColor(recruiterNote, color("muted"))
+    recruiterNote:Hide()
+    page.recruiterNote = recruiterNote
+
     local disabledView = CreateFrame("Frame", nil, page, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    disabledView:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -24)
-    disabledView:SetWidth(480)
-    disabledView:SetHeight(336)
+    disabledView:SetPoint("TOPLEFT", page, "TOPLEFT", 0, -26)
+    disabledView:SetWidth(cw)
+    disabledView:SetHeight(ch - 26)
     page.disabledView = disabledView
 
-    local disCard = TB.UI.CreateCard(disabledView, "COMPANION HIRING", 480, 158, { y = -4, line = true })
+    local disCard = TB.UI.CreateCard(disabledView, "COMPANION HIRING", cw, 162, { y = -4, line = true })
     local disBadge = disCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     disBadge:SetPoint("TOPRIGHT", disCard, "TOPRIGHT", -10, -8)
     disBadge:SetText("HIRE ANYWHERE OFF")
@@ -667,7 +711,7 @@ function TB.CreateHireTab(parent)
 
     local disText = disCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     disText:SetPoint("TOPLEFT", disCard, "TOPLEFT", 10, -26)
-    disText:SetWidth(456)
+    disText:SetWidth(cw - 20)
     disText:SetJustifyH("LEFT")
     disText:SetText("Companions are hired at <Mercenary Hire> NPCs in inns.\nHiring from anywhere, and hiring whole raids, is off on this server.")
     TB.SetTextColor(disText, color("text"))
@@ -675,12 +719,12 @@ function TB.CreateHireTab(parent)
 
     local well = CreateFrame("Frame", nil, disCard, BackdropTemplateMixin and "BackdropTemplate" or nil)
     well:SetPoint("TOPLEFT", disCard, "TOPLEFT", 10, -64)
-    well:SetWidth(456)
-    well:SetHeight(80)
+    well:SetWidth(cw - 20)
+    well:SetHeight(84)
     if TB.ApplySurface then TB.ApplySurface(well, "input") end
     local cfgText = well:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     cfgText:SetPoint("TOPLEFT", well, "TOPLEFT", 8, -8)
-    cfgText:SetWidth(440)
+    cfgText:SetWidth(cw - 36)
     cfgText:SetJustifyH("LEFT")
     TB.SetTextColor(cfgText, color("muted"))
     page.disabledConfigText = cfgText
@@ -723,38 +767,45 @@ function TB.RefreshHireTab()
 
     local hasAnywhere = TB.HasHireCapability()
     local hasRaid = TB.HasHireRaidCapability()
+    if frame.headingNote then
+        frame.headingNote:SetText(hasAnywhere and "from anywhere on this server"
+            or "at <Mercenary Hire> NPCs in inns")
+    end
     if not hasAnywhere then
         if frame.singleModeBtn then
             frame.singleModeBtn:SetActive(false)
             frame.singleModeBtn:Disable()
+            frame.singleModeBtn:Hide()
         end
         if frame.raidModeBtn then
             frame.raidModeBtn:SetActive(false)
             frame.raidModeBtn:Disable()
+            frame.raidModeBtn:Hide()
         end
         if frame.singleView then frame.singleView:Hide() end
         if frame.raidView then frame.raidView:Hide() end
-        if frame.disabledView then
-            frame.disabledView:Show()
-            local maxBots = tonumber(info.maxCompanions) or 4
-            local feeState = (info.feesEnabled == false) and "free" or "fees on"
-            frame.disabledConfigText:SetText(string.format(
-                "Server admin can enable it in aiplayerbot.conf:\n"
-                .. "AiPlayerbot.HireAnywhere = 1  (hire anywhere + raid hire)\n"
-                .. "AiPlayerbot.HireMaxBotsPerPlayer = 39  (room for 40-man; now: %d)\n"
-                .. "AiPlayerbot.HireFeesEnabled = 0  (free hiring; now: %s)",
-                maxBots, feeState))
-        end
+        if frame.disabledView then frame.disabledView:Hide() end
+        if frame.recruiterNote then frame.recruiterNote:Show() end
         frame.hireBtn:Disable()
         return
     end
 
+    if frame.recruiterNote then frame.recruiterNote:Hide() end
     if frame.disabledView then frame.disabledView:Hide() end
-    if frame.singleModeBtn then frame.singleModeBtn:Enable() end
-    if frame.raidModeBtn then
-        if hasRaid then frame.raidModeBtn:Enable() else frame.raidModeBtn:Disable() end
+    if frame.singleModeBtn then
+        frame.singleModeBtn:Enable()
+        if hasRaid then frame.singleModeBtn:Show() else frame.singleModeBtn:Hide() end
     end
-    if hireMode == "raid" and frame.raidView then
+    if frame.raidModeBtn then
+        if hasRaid then
+            frame.raidModeBtn:Enable()
+            frame.raidModeBtn:Show()
+        else
+            frame.raidModeBtn:Disable()
+            frame.raidModeBtn:Hide()
+        end
+    end
+    if hireMode == "raid" and hasRaid and frame.raidView then
         if frame.singleView then frame.singleView:Hide() end
         frame.raidView:Show()
         if frame.singleModeBtn then frame.singleModeBtn:SetActive(false) end

@@ -7,9 +7,16 @@ The in-game control panel (`/tbfm`) for [TortoiseBotsForever](https://gitlab.com
 to the WoW Forever client, driving supported panels natively over the `TBM` addon channel (`TBM:VERBS` / `TBM:CAPS`)
 with `.tb` bridge fallbacks for GM accounts.
 
-> [!WARNING]
-> **Work in progress.** Many features are still being ported on the server side; unsupported buttons stay greyed out
-> with a **Not currently available** tooltip and unlock automatically as the server advertises each capability.
+> [!NOTE]
+> The addon asks the server for its handshake automatically and retries until the server advertises its verbs and
+> capabilities. Until then order controls wait with **Waiting for server…**; afterwards a verb the server does not
+> advertise shows **Not supported by this server**, while sent orders flash amber while pending and green or red once
+> answered. The status-bar **Sync** button or `/tbfm sync` re-runs the handshake, `/tbfm debug handshake` prints its state,
+> and the main window (`700 × 520`, resizable) uses a left navigation rail grouped into **COMMAND**, **GROUP**, **ROSTER & GUILD**, and **ACTIVITIES**.
+>
+> When the server advertises `dungeon-teleport`, the Party tab's **Dungeon** button opens `.bot dungeon list` and
+> teleports you and your bots with `.bot dungeon <key>`. It needs a full party of 5 (1 tank, 1 healer, 3 damage)
+> and shows the server's refusal text in the status line.
 
 ## Install
 
@@ -26,7 +33,7 @@ with `.tb` bridge fallbacks for GM accounts.
 | **Party** | **Guild** |
 | <img src="docs/screenshots/party.png" width="400" alt="Party tab"> | <img src="docs/screenshots/guild.png" width="400" alt="Guild tab"> |
 
-<sub>Rendered offline via `tools/preview` (grey = not available yet).</sub>
+<sub>Rendered offline via `tools/preview`.</sub>
 
 ## Documentation
 

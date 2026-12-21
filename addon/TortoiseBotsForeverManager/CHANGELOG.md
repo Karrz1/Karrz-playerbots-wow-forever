@@ -2,6 +2,67 @@
 
 All notable changes to TortoiseBotsForeverManager are documented here.
 
+## v1.2.0 (2026-12-21)
+
+- Party tab: Dungeon teleport picker (TBF #34) (!38)
+
+---
+
+## v1.1.3 (2026-12-20)
+
+- Bot panel: bags full and an upgrade for you, with a Give button (!37)
+
+---
+
+## v1.1.2 (2026-12-18)
+
+- Party switches: AoE and Auto CC read ON before the server answers (TBF #1296) (!35)
+- Show why a bot order failed (TBF #1300) (!36)
+
+---
+
+## v1.1.1 (2026-12-18)
+
+- Hire tab: offer exactly the Forever race/class pairs (Skyborne included) (!34)
+
+---
+
+## v1.1.0 (2026-12-17)
+
+- Bots respond again: solo connection, order feedback, new navigation, no dead buttons (!33)
+
+---
+
+## Unreleased
+
+- Handshake: always asks the server for `TBM:VERBS`/`TBM:CAPS` with a whisper-to-self addon `roster` request (solo included), retries after 2 s, 5 s, 15 s then every 60 s, and resyncs on login/loading screens, group roster changes, server version/protocol changes and unanswered periodic checks.
+- Status line shows **Connecting to server…** and then **Server not answering**; added the **Sync** button, `/tbfm sync`, and `/tbfm debug handshake`.
+- VERBS count mismatches are logged in the debug output and retried instead of being silently kept.
+- Removed the WIP grey-out, WIP banner and WIP tooltips. Controls now wait with **Waiting for server…** before the handshake, then follow the server's advertised verbs with **Not supported by this server** for unsupported ones.
+- Non-GM players never fall back to `.tb` GM bridge commands; the bridge is used only when the server advertises `tb-gm` to this player.
+- Removed the **Positions** tab: **Formation** (Camp) is the one place to shape the group.
+- UI redesign (`docs/redesign-2026-12.md`): expanded the main panel to a fixed `700 × 520` frame (scaled via **Settings → Window size**) and replaced the cramped horizontal tab strip with a `148 px` left vertical navigation rail grouped into **COMMAND** (`Fight`, `Camp`, `Raid`), **GROUP** (`Party`, `Armory`, `Hire`), **BOTS & GUILD** (`Roster`, `Guild`), and **ACTIVITIES** (`Dungeon`, `Loot`, `Log`).
+- Unified button feedback across **Fight**, **Camp**, **Raid**, **Hire**, **MiniBar**, and **BotPanel**: every order now sets `Waiting` (amber border + corner pip + `Sending <Order>…`), `OK` (green flash), or `Error` (red flash + timeout notice) across both native addon verbs and `.tb` GM bridge replies; all reply variants clear the matching button, and disabled buttons keep their feedback and wait-state border. Pre-handshake controls use a slate wait border; a dead server shows **Server not answering — click Sync**.
+- Cleaned up duplicate/unclear labels and layouts: renamed `My pull` → `Self pull`, `Use` → `Interact`, `Bots` → `Bot switches`, Guild `Rank` → `Bot rank`, and Guild `Sync` → `Refresh`; disabled `Summon Raid` with a reason outside a raid; shared the target/party scope card with **Raid**; turned **Dungeon** into structured `LEADERSHIP MODES` and `CURRENT RUN` cards; widened **BotPanel** (`364 × 486`) and aligned Roster, Guild, Armory, Hire, and Loot to the `516 px` content area.
+- Added Lua tests for the handshake state machine (solo/party requests, retry schedule, commit, version/protocol/check restarts, VERBS mismatch, GM gating, UI state, sync and debug).
+- Transport: the addon accepts `TBM:TRANSPORT|whisper` and sends `TBM` addon messages as self-whispers to the player's own name, so `order`, `inv`/`inventory`/`item`, `professions`, `lootlog` and every other addon-only verb work solo or in battlegrounds.
+- Roster polling: a failed or timed-out queued poll clears its flag and retries through the handshake machine instead of deadlocking the first roster request.
+- Raid tab: encounter helpers and raid tactics gate on the advertised `action raid …` verbs; the unsupported Turtle custom raids controls were removed.
+- Dungeon tab: removed the refused **Enter** (`cmd enter near`) and **Bind raid** (`commander bind … raid`) controls. **Raid hire** stays hidden unless the server advertises `hire-raid`.
+- Capability gating: **Downtime**, **AutoGear** and **Upkeep** only show when the server advertises `downtime`, `autogear` and `upkeep`; the bag upgrade sweep and AutoGear now share one visible gear control. Focus mark works with the advertised `focus-mark` cap and `behavior <bot> status` state. Flag-gated features and tabs are hidden and listed in the new **Server features** panel (Info tab and Settings button), with an on/off lamp, a one-line description and the server config key (or "Ask the server admin"); context-gated controls (**attack**/pull without an enemy target, Release with no dead bot, offline Upkeep/AutoGear, healer focus mark, no-paladin Blessings, Raid tab outside a raid) stay visible, disabled, with a reason tooltip.
+- Loot history: the catch-up `lootlog` request runs when `TBM:CAPS` advertises `loot-log` and again when the Loot view opens with no rows; rows expand to the full content width when they fit, and source/bot/reason columns show full names.
+- Scope and feedback: the scope banner reads **whole party**, **this bot** or **no bots in scope**; CC Mark **Next** disables without an enemy target or a placed mark; every refused order shows the server's code and human message in the status line.
+- Duplicates consolidated: the separate Bots overview window and Party **Bot switches** button were removed (Fight owns party-wide switches, BotPanel owns per-bot switches); the Guild tab's role picker cycles the bot's combat role for guild bots outside the party; the item menu's **Send by mail** now names the player recipient (`sendmail <Player> <link>`), while the Vault remains the place to list/withdraw/take bank and mail.
+
+---
+
+## v1.0.5 (2026-12-15)
+
+- Raid ready button: invite, raid, summon, formation, ready check (#45) (!31)
+- fix(run): Bind names every bot of the party (hires too) (!32)
+
+---
+
 ## v1.0.4 (2026-12-10)
 
 - Move to GitLab: links, release CI (!30)

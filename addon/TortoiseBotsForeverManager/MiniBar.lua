@@ -36,12 +36,16 @@ local STANCE_ICON = "Interface\\Icons\\Ability_Warrior_DefensiveStance"
 
 local function color(name) return COL[name] or { 1, 1, 1 } end
 
+local function featureAllowed(def)
+    if not def or not def.cap then return true end
+    return TB.HasServerCapability and TB.HasServerCapability(def.cap) or false
+end
+
 local function defsOf(category)
     local out = {}
     for _, section in ipairs(category.sections) do
         for _, def in ipairs((C and C.ACTION_DEFINITIONS) or {}) do
-            if def.section == section and def.intent
-                and (not def.cap or not TB.HasServerCapability or TB.HasServerCapability(def.cap)) then
+            if def.section == section and def.intent and featureAllowed(def) then
                 table.insert(out, def)
             end
         end
@@ -54,6 +58,18 @@ local function defByIntent(intent)
         if def.intent == intent then return def end
     end
     return nil
+end
+
+local function commandFor(def)
+    local intent = def and def.intent or ""
+    if intent == "downtime"
+        or string.sub(intent, 1, 9) == "strategy "
+        or string.sub(intent, 1, 6) == "totem "
+        or string.sub(intent, 1, 10) == "formation "
+        or string.sub(intent, 1, 9) == "behavior " then
+        return intent
+    end
+    return "action " .. intent
 end
 
 -- Horizontal or vertical stacking of the icons. Only these two values are
@@ -159,9 +175,36 @@ local function setIcon(texture, def)
     end
 end
 
+local function disabledReason(def)
+    if not def then return nil end
+    if def.needsEnemy and not (TB.HasEnemyTarget and TB.HasEnemyTarget()) then
+        return "Select a living enemy target first."
+    end
+    local F = TB.Forever
+    if F and F.Available then
+        local ready = F.HandshakeReady and F.HandshakeReady() or F.Native()
+        if def.id == "raidReady" then
+            if not ready then return F.UnavailableReason and F.UnavailableReason() or F.WAIT_TEXT end
+            if TB.RaidReadyAvailable and not TB.RaidReadyAvailable() then
+                return F.UNSUPPORTED_TEXT or "Not supported by this server"
+            end
+        elseif not F.Available(commandFor(def)) then
+            return F.UnavailableReason and F.UnavailableReason()
+                or (not ready and (F.WAIT_TEXT or "Waiting for server…"))
+                or (F.UNSUPPORTED_TEXT or "Not supported by this server")
+        end
+    end
+    if def.toggle and TB.togglePending and TB.togglePending[def.toggle] then
+        return "Waiting for the server..."
+    end
+    return nil
+end
+
 local function tooltipFor(def)
     local title = def.label or def.intent
     local text = def.tip or (TB.ActionTooltip and TB.ActionTooltip(def.intent)) or ""
+    local reason = disabledReason(def)
+    if reason then text = reason end
     local binding = def.intent and TB.BindingText and TB.BindingText(def.intent) or nil
     if def.pull then
         local db = TortoiseBotsDB or {}
@@ -188,10 +231,8 @@ local function showTooltip(owner, def, hint, slot)
 end
 
 local function usable(def)
-    if def.needsEnemy and not (TB.HasEnemyTarget and TB.HasEnemyTarget()) then return false end
-    if def.cap and not (TB.HasServerCapability and TB.HasServerCapability(def.cap)) then return false end
-    if def.toggle and TB.togglePending and TB.togglePending[def.toggle] then return false end
-    return true
+    if not featureAllowed(def) then return false end
+    return disabledReason(def) == nil
 end
 
 local function toggleWord(def)
@@ -214,14 +255,24 @@ local function paintLamp(lamp, def)
 end
 
 -- The mini bar has no button frames to repaint: the waiting / answer state
--- tints the icon slot's frame so it reads next to the main window.
+-- tints the 2px frame around the icon and lights a top-right corner pip so
+-- button feedback matches the main window.
 local function paintFeedback(b, def)
     if not b or not b.frame then return end
-    local state = def and TB.ActionFeedbackState and TB.ActionFeedbackState(def.intent) or nil
-    if state == "waiting" then TB.SetColorTexture(b.frame, 0.72, 0.54, 0.20, 1)
-    elseif state == "ok" then TB.SetColorTexture(b.frame, 0.30, 0.90, 0.45, 1)
-    elseif state == "error" then TB.SetColorTexture(b.frame, 1.00, 0.34, 0.28, 1)
-    else TB.SetColorTexture(b.frame, 0, 0, 0, 0.9) end
+    local key = def and TB.ActionFeedbackKey and (TB.ActionFeedbackKey(def.intent) or def.intent) or nil
+    local state = key and TB.ActionFeedbackState and TB.ActionFeedbackState(key) or nil
+    local colors = state and TB.FEEDBACK_COLORS and TB.FEEDBACK_COLORS[state]
+    if colors then
+        local edge = colors.edge
+        TB.SetColorTexture(b.frame, edge[1], edge[2], edge[3], 1)
+        if b.feedbackPip then
+            TB.SetColorTexture(b.feedbackPip, edge[1], edge[2], edge[3], 1)
+            b.feedbackPip:Show()
+        end
+    else
+        TB.SetColorTexture(b.frame, 0, 0, 0, 0.9)
+        if b.feedbackPip then b.feedbackPip:Hide() end
+    end
 end
 
 -- An unusable action greys out but stays clickable: a right-click still
@@ -287,16 +338,20 @@ local function iconButton(parent, size)
     TB.SetColorTexture(frame, 0, 0, 0, 0.9)
     b.frame = frame
     b.icon = b:CreateTexture(nil, "ARTWORK")
-    b.icon:SetPoint("TOPLEFT", b, "TOPLEFT", 1, -1)
-    b.icon:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -1, 1)
+    b.icon:SetPoint("TOPLEFT", b, "TOPLEFT", 2, -2)
+    b.icon:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -2, 2)
     local hl = b:CreateTexture(nil, "HIGHLIGHT")
-    hl:SetPoint("TOPLEFT", b, "TOPLEFT", 1, -1)
-    hl:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -1, 1)
+    hl:SetPoint("TOPLEFT", b, "TOPLEFT", 2, -2)
+    hl:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -2, 2)
     TB.SetColorTexture(hl, 1, 1, 1, 0.16)
     b.lamp = b:CreateTexture(nil, "OVERLAY")
     b.lamp:SetWidth(8); b.lamp:SetHeight(8)
-    b.lamp:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -1, 1)
+    b.lamp:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -2, 2)
     b.lamp:Hide()
+    b.feedbackPip = b:CreateTexture(nil, "OVERLAY")
+    b.feedbackPip:SetWidth(6); b.feedbackPip:SetHeight(6)
+    b.feedbackPip:SetPoint("TOPRIGHT", b, "TOPRIGHT", -2, -2)
+    b.feedbackPip:Hide()
     b.key = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     b.key:SetPoint("TOPLEFT", b, "TOPLEFT", 1, 1)
     b.key:Hide()
@@ -338,12 +393,16 @@ local function createFlyout()
         TB.SetColorTexture(slot, 0, 0, 0, 0.9)
         e.frame = slot
         e.icon = e:CreateTexture(nil, "ARTWORK")
-        e.icon:SetWidth(20); e.icon:SetHeight(20)
-        e.icon:SetPoint("LEFT", e, "LEFT", 1, 0)
+        e.icon:SetWidth(18); e.icon:SetHeight(18)
+        e.icon:SetPoint("LEFT", e, "LEFT", 2, 0)
         e.lamp = e:CreateTexture(nil, "OVERLAY")
         e.lamp:SetWidth(7); e.lamp:SetHeight(7)
         e.lamp:SetPoint("BOTTOMRIGHT", e.icon, "BOTTOMRIGHT", 0, 0)
         e.lamp:Hide()
+        e.feedbackPip = e:CreateTexture(nil, "OVERLAY")
+        e.feedbackPip:SetWidth(5); e.feedbackPip:SetHeight(5)
+        e.feedbackPip:SetPoint("TOPRIGHT", slot, "TOPRIGHT", -1, -1)
+        e.feedbackPip:Hide()
         e.label = e:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         e.label:SetPoint("LEFT", e.icon, "RIGHT", 6, 0)
         e.label:SetWidth(FLY_W - 32); e.label:SetJustifyH("LEFT")
@@ -476,11 +535,19 @@ function TB.LayoutMiniBar()
         bar.divider:SetWidth(1); bar.divider:SetHeight(ICON - 4)
     end
     bar.icons = {}
+    local visible = {}
+    for favIndex, intent in ipairs(favs) do
+        local def = defByIntent(intent)
+        if def and featureAllowed(def) then
+            table.insert(visible, { def = def, favIndex = favIndex })
+        end
+    end
     local shown = 0
     for i, b in ipairs(bar.favButtons) do
-        local def = favs[i] and defByIntent(favs[i])
+        local item = visible[i]
+        local def = item and item.def or nil
         b.def = def
-        b.slot = def and i or nil
+        b.slot = item and item.favIndex or nil
         if def then
             shown = shown + 1
             setIcon(b.icon, def)
@@ -667,18 +734,17 @@ function TB.RefreshMiniBar()
             paintKey(b.key, b.slot)
             paintFeedback(b, b.def)
             if F then
-                if F.Native() then
-                    F.RestoreAvailable(b)
-                else
-                    local intent = b.def.intent or ""
-                    local cmd = (intent == "downtime" or string.sub(intent, 1, 9) == "strategy "
-                        or string.sub(intent, 1, 6) == "totem " or string.sub(intent, 1, 10) == "formation "
-                        or string.sub(intent, 1, 9) == "behavior ") and intent or ("action " .. intent)
-                    if not F.Available(cmd) then
-                        F.MarkUnavailable(b, nil, b.def.tip)
+                if b.def.id == "raidReady" then
+                    local ready = F.HandshakeReady and F.HandshakeReady() or F.Native()
+                    if not ready then
+                        F.SetUnavailable(b, F.WAIT_TEXT or "Waiting for server…", b.def.tip)
+                    elseif TB.RaidReadyAvailable and not TB.RaidReadyAvailable() then
+                        F.SetUnavailable(b, F.UNSUPPORTED_TEXT or "Not supported by this server", b.def.tip)
                     else
                         F.RestoreAvailable(b)
                     end
+                else
+                    F.GateControl(b, commandFor(b.def), nil, b.def.tip)
                 end
             end
         elseif b.key then

@@ -1709,8 +1709,13 @@ void Spell::SelectImplicitDestDestTargets(SpellEffectInfo const& spellEffectInfo
         case TARGET_DEST_DEST:
             break;
         case TARGET_DEST_DEST_GROUND:
-            dest._position.m_positionZ = m_caster->GetMapHeight(dest._position.GetPositionX(), dest._position.GetPositionY(), dest._position.GetPositionZ());
+        {
+            // keep the original height when no ground is found below the destination
+            float groundZ = m_caster->GetMapHeight(dest._position.GetPositionX(), dest._position.GetPositionY(), dest._position.GetPositionZ());
+            if (groundZ > INVALID_HEIGHT)
+                dest._position.m_positionZ = groundZ;
             break;
+        }
         case TARGET_DEST_DEST_TARGET_TOWARDS_CASTER:
         {
             float dist = spellEffectInfo.CalcRadius(m_caster, targetIndex).Max;
@@ -6978,6 +6983,10 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
                 if (target->HasSummonPending())
                     return SPELL_FAILED_SUMMON_PENDING;
+
+                for (AreaTableEntry const* area = sAreaTableStore.LookupEntry(m_caster->GetAreaId()); area; area = sAreaTableStore.LookupEntry(area->ParentAreaID))
+                    if (area->GetFlags().HasFlag(AreaFlags::NoPlayerSummoning))
+                        return SPELL_FAILED_NOT_HERE;
 
                 // check if our map is dungeon
                 if (InstanceMap const* map = m_caster->GetMap()->ToInstanceMap())

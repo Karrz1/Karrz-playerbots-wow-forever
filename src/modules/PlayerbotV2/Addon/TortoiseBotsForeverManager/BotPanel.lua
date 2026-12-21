@@ -13,10 +13,11 @@ local TB = TortoiseBots
 local C = TB.C or {}
 local COL = C.COLOR or {}
 
-local PW = 330
-local PH = 470 -- taller than the main window: paper doll + footer
+local PW = (C and C.BOT_PANEL_W) or 364
+local PH = 520 -- matches the main window height; room for the longest Behaviour view
 local SLOT = 34
 local STEP = 38
+local BAG_STEP = 43
 local BAG_COLS, BAG_ROWS = 8, 5
 local SPELL_ROWS = 12
 local EQUIPPED_BAG = 255 -- INVENTORY_SLOT_BAG_0: equipment and backpack
@@ -52,6 +53,15 @@ function TB.SetBotState(name, state)
     if not name then return end
     botStates[name] = state or {}
     TB.RefreshBotViews()
+end
+
+-- `gift=<itemId>:<bag>:<slot>` from a BOTSTATE row, or nil.
+function TB.ParseBotGift(state)
+    local raw = state and state.gift
+    if not raw then return nil end
+    local _, _, id, bag, slot = string.find(raw, "^(%d+):(%d+):(%d+)$")
+    if not id then return nil end
+    return { id = tonumber(id), bag = tonumber(bag), slot = tonumber(slot) }
 end
 
 function TB.GetBotState(name)
@@ -129,6 +139,10 @@ end
 TB.togglePending = TB.togglePending or {}
 -- Used only when the server sends no BOTSTATE (older module): the last ACK.
 TB.toggleFallback = TB.toggleFallback or {}
+-- TBF #1296: AoE and Auto CC are on by default for every party bot, so both
+-- switches read ON until the server's BOTSTATE (or an ACK) says otherwise.
+if TB.toggleFallback.aoe == nil then TB.toggleFallback.aoe = "on" end
+if TB.toggleFallback.autocc == nil then TB.toggleFallback.autocc = "on" end
 
 local toggleByIntent = {}
 for _, def in ipairs((C and C.ACTION_DEFINITIONS) or {}) do
@@ -155,6 +169,12 @@ function TB.GetPartyToggleState(key)
     return on and "on" or "off"
 end
 
+local function clearTogglePending(key)
+    TB.togglePending[key] = nil
+    if key == "aoe" then TB.aoePending = false end
+    if TB.RefreshToggleButtons then TB.RefreshToggleButtons() end
+end
+
 function TB.SendPartyToggle(key)
     local toggle
     for _, def in ipairs((C and C.ACTION_DEFINITIONS) or {}) do
@@ -165,10 +185,17 @@ function TB.SendPartyToggle(key)
     TB.togglePending[key] = true
     if key == "aoe" then TB.aoePending = true end
     if TB.RefreshToggleButtons then TB.RefreshToggleButtons() end
+    local opts = {}
+    local sent
     if toggle.send == "behavior" then
-        return TB.SendBotCommand("behavior party " .. key .. " " .. nextState)
+        sent = TB.SendBotCommand("behavior party " .. key .. " " .. nextState, opts)
+    else
+        sent = TB.SendActionIntent(toggle.intent .. " " .. nextState, opts)
     end
-    return TB.SendActionIntent(toggle.intent .. " " .. nextState)
+    -- A command that failed before queueing never gets an answer, so the
+    -- pending flag must not stay stuck on the control.
+    if not sent and not opts.queued then clearTogglePending(key) end
+    return sent
 end
 
 function TB.SendStrategy(change)
@@ -215,9 +242,13 @@ function TB.GetInventory(name)
     return name and inventories[name] or nil
 end
 
+function TB.HasInventoryCapability()
+    return TB.HasServerCapability and TB.HasServerCapability("inventory") or false
+end
+
 function TB.RequestInventory(name)
     name = norm(name)
-    if not name then return false end
+    if not name or not TB.HasInventoryCapability() then return false end
     return TB.SendBotCommand("inv " .. name)
 end
 
@@ -366,9 +397,13 @@ function TB.GetService(name)
     return name and services[name] or nil
 end
 
+function TB.HasServiceCapability()
+    return TB.HasServerCapability and TB.HasServerCapability("service") or false
+end
+
 function TB.RequestService(name)
     name = norm(name)
-    if not name then return false end
+    if not name or not TB.HasServiceCapability() then return false end
     return TB.SendBotCommand("service " .. name)
 end
 
@@ -845,8 +880,16 @@ end
 local function setTooltip(button, title, lines)
     button:SetScript("OnEnter", function(self, motion)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(self._tipTitle or title)
-        for _, line in ipairs(self._tipLines or lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            for _, line in ipairs(self._tipLines or lines or {}) do
+                GameTooltip:AddLine(line, 0.65, 0.65, 0.65, 1)
+            end
+        else
+            GameTooltip:SetText(self._tipTitle or title)
+            for _, line in ipairs(self._tipLines or lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        end
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
@@ -1014,6 +1057,12 @@ local function sendLinkOrder(verb, id)
     end
     pendingLink = nil
     if TB.SetStatus then TB.SetStatus(((C.ACTION_LABELS and C.ACTION_LABELS[verb]) or verb) .. " → " .. currentBot .. "…", "pending") end
+    if verb == "sendmail" then
+        local player = UnitName and UnitName("player") or nil
+        if player and TB.PlainString then player = TB.PlainString(player) end
+        if not player or player == "" then return false end
+        return TB.SendBotCommand("command " .. currentBot .. " sendmail " .. player .. " " .. link)
+    end
     return TB.SendBotCommand("command " .. currentBot .. " " .. verb .. " " .. link)
 end
 TB.SendLinkOrder = sendLinkOrder
@@ -1069,7 +1118,65 @@ function TB.SendBehavior(name, key)
     local nextState = st[key] == "on" and "off" or "on"
     behaviorPending[pendingKey] = true
     if TB.RefreshBotPanel then TB.RefreshBotPanel() end
-    return TB.SendBotCommand("behavior " .. name .. " " .. key .. " " .. nextState)
+    local opts = {}
+    local sent = TB.SendBotCommand("behavior " .. name .. " " .. key .. " " .. nextState, opts)
+    if not sent and not opts.queued then
+        behaviorPending[pendingKey] = nil
+        if TB.RefreshBotPanel then TB.RefreshBotPanel() end
+    end
+    return sent
+end
+
+-- Called when a waiting feedback entry expires: release any control held
+-- pending for that order so a lost reply can never lock a button.
+function TB.OnActionFeedbackTimeout(intent)
+    if not intent then return end
+    local changed = false
+    if TB.togglePending then
+        for key in pairs(TB.togglePending) do
+            local alias = TB.ActionFeedbackKey and (TB.ActionFeedbackKey(key) or key) or key
+            if key == intent or alias == intent then
+                TB.togglePending[key] = nil
+                if key == "aoe" then TB.aoePending = false end
+                changed = true
+            end
+        end
+    end
+    local bot, key = string.match(intent, "^behavior:([^:]+):(.+)$")
+    if bot and key then
+        local pendingKey = norm(bot) .. "|" .. key
+        if behaviorPending[pendingKey] then
+            behaviorPending[pendingKey] = nil
+            changed = true
+        end
+    end
+    if changed then
+        if TB.RefreshToggleButtons then TB.RefreshToggleButtons() end
+        if TB.RefreshBotPanel then TB.RefreshBotPanel() end
+        if TB.RefreshMiniBar then TB.RefreshMiniBar() end
+    end
+end
+
+local behaviorStatusAt = {}
+function TB.RequestBehaviorStatus(name)
+    name = norm(name)
+    if not name then return false end
+    local at = now()
+    if behaviorStatusAt[name] and (at - behaviorStatusAt[name]) < 5 then return false end
+    behaviorStatusAt[name] = at
+    return TB.SendBotCommand("behavior " .. name .. " status")
+end
+
+function TB.HasUpkeepCapability()
+    return TB.HasServerCapability and TB.HasServerCapability("upkeep") or false
+end
+
+function TB.HasAutogearCapability()
+    return TB.HasServerCapability and TB.HasServerCapability("autogear") or false
+end
+
+function TB.NoteBotPanelCaps()
+    if TB.RefreshBotPanel then TB.RefreshBotPanel() end
 end
 
 -- ACK routing from Comms.ParseActionMessage. Returns true when handled.
@@ -1242,7 +1349,7 @@ end
 
 local function createEquippedBagButton(parent, slotId, index)
     local b = CreateFrame("Button", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    b:SetWidth(150); b:SetHeight(28)
+    b:SetWidth(166); b:SetHeight(28)
     b:EnableMouse(true)
     b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     TB.ApplySurface(b, "row")
@@ -1257,10 +1364,10 @@ local function createEquippedBagButton(parent, slotId, index)
     b.icon:SetPoint("TOPLEFT", b, "TOPLEFT", 4, -4)
     b.nameText = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     b.nameText:SetPoint("TOPLEFT", b, "TOPLEFT", 29, -3)
-    b.nameText:SetWidth(118); b.nameText:SetHeight(12); b.nameText:SetJustifyH("LEFT")
+    b.nameText:SetWidth(134); b.nameText:SetHeight(12); b.nameText:SetJustifyH("LEFT")
     b.slotsText = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     b.slotsText:SetPoint("TOPLEFT", b, "TOPLEFT", 29, -15)
-    b.slotsText:SetWidth(118); b.slotsText:SetHeight(11); b.slotsText:SetJustifyH("LEFT")
+    b.slotsText:SetWidth(134); b.slotsText:SetHeight(11); b.slotsText:SetJustifyH("LEFT")
     TB.SetTextColor(b.slotsText, color("muted"))
     local hl = b:CreateTexture(nil, "HIGHLIGHT")
     hl:SetAllPoints(b)
@@ -1320,8 +1427,8 @@ local function createMenu(parent)
     menu.second = button("Give to me", -30, "Opens a trade with the bot and puts this item in. Accept the trade to take it.")
     menu.third = button("Use", -54, "The bot uses this item (food, drink, potion).")
     menu.fourth = button("Disenchant", -78, "The bot disenchants this item into dust or shards.")
-    menu.fifth = button("Send by mail", -102, "The bot mails this item to you.")
-    menu.sixth = button("Put to bank", -126, "The bot stores this item in its bank.")
+    menu.fifth = button("Send by mail", -102, "The bot mails this item to you. It must stand at a mailbox.")
+    menu.sixth = button("Put to bank", -126, "The bot stores this item in its bank. It must stand at a banker.")
     menu.seventh = button("|cffff5555Destroy|r", -150, "The bot destroys this item. Cannot be undone.")
     -- A panel-sized catcher closes the menu on a click outside it. It is a
     -- plain panel child (no global mouse hook), shown only with the menu, so
@@ -1507,11 +1614,11 @@ local function createPanel()
     TB.StyleCloseButton(close, -7, -7)
     close:SetScript("OnClick", function(self, button) TB.CloseBotPanel() end)
 
-    panel.tabGear = makeTab(panel, "Gear", 10, 58, "gear")
-    panel.tabBags = makeTab(panel, "Bags", 72, 58, "bags")
-    panel.tabBehavior = makeTab(panel, "Behaviour", 134, 62, "behavior")
-    panel.tabSpells = makeTab(panel, "Spells", 200, 56, "spells")
-    panel.tabProfs = makeTab(panel, "Professions", 260, 60, "profs")
+    panel.tabGear = makeTab(panel, "Gear", 12, 56, "gear")
+    panel.tabBags = makeTab(panel, "Bags", 72, 56, "bags")
+    panel.tabBehavior = makeTab(panel, "Behaviour", 132, 76, "behavior")
+    panel.tabSpells = makeTab(panel, "Spells", 212, 58, "spells")
+    panel.tabProfs = makeTab(panel, "Professions", 274, 78, "profs")
     setTooltip(panel.tabGear, "Gear", { "What the bot wears. Click a slot to unequip." })
     setTooltip(panel.tabBags, "Bags", { "Everything in the bot's bags. Click an item to equip it or take it." })
     setTooltip(panel.tabBehavior, "Behaviour", { "Per-bot combat habits, stored on the server." })
@@ -1537,6 +1644,25 @@ local function createPanel()
     upgrades:SetWidth(PW - 110)
     panel.upgradesText = upgrades
 
+    -- The bot's own "I have something for you" (BOTSTATE gift=), as a button instead of a chat line.
+    local giftButton = CreateFrame("Button", nil, gear, "UIPanelButtonTemplate")
+    giftButton:SetWidth(54); giftButton:SetHeight(18)
+    giftButton:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -14, -334)
+    giftButton:SetText("Give")
+    giftButton:SetScript("OnClick", function(self)
+        if self.bag and self.slot and TB.SendItemOrder then TB.SendItemOrder("give", self.bag, self.slot) end
+    end)
+    giftButton:SetScript("OnEnter", function(self)
+        if not self.itemId or not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetHyperlink("item:" .. self.itemId)
+        GameTooltip:AddLine("Upgrade for you in " .. (currentBot or "the bot") .. "'s bags: click to trade it to you.", 0.25, 0.75, 1, true)
+        GameTooltip:Show()
+    end)
+    giftButton:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    giftButton:Hide()
+    panel.giftButton = giftButton
+
     local missing = gear:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     missing:SetPoint("TOP", panel, "TOP", 0, -366)
     missing:SetWidth(PW - 40)
@@ -1561,11 +1687,11 @@ local function createPanel()
     for i = 1, 16 do
         local label = sheet:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         label:SetPoint("TOPLEFT", sheet, "TOPLEFT", 8, -5 - (i - 1) * 15)
-        label:SetWidth(118); label:SetJustifyH("LEFT")
+        label:SetWidth(134); label:SetJustifyH("LEFT")
         TB.SetTextColor(label, color("muted"))
         local value = sheet:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         value:SetPoint("TOPRIGHT", sheet, "TOPRIGHT", -8, -5 - (i - 1) * 15)
-        value:SetWidth(92); value:SetJustifyH("RIGHT")
+        value:SetWidth(104); value:SetJustifyH("RIGHT")
         table.insert(sheet.lines, { label = label, value = value })
     end
     panel.statsSheet = sheet
@@ -1600,14 +1726,14 @@ local function createPanel()
     panel.bags = bags
     local bagSummary = bags:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     bagSummary:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -76)
-    bagSummary:SetWidth(196); bagSummary:SetJustifyH("LEFT")
+    bagSummary:SetWidth(212); bagSummary:SetJustifyH("LEFT")
     TB.SetTextColor(bagSummary, color("muted"))
     panel.bagSummary = bagSummary
     local sweep = TB.StyleButton(CreateFrame("Button", nil, bags, "UIPanelButtonTemplate"))
-    sweep:SetWidth(110); sweep:SetHeight(20)
+    sweep:SetWidth(120); sweep:SetHeight(22)
     sweep:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -12, -72)
     sweep:SetText("Equip upgrades")
-    setTooltip(sweep, "Equip upgrades (new loot)", { "The bot scans its bags and equips everything better.", "Footer → Auto-gear does a full re-gear from bags instead." })
+    setTooltip(sweep, "Equip upgrades (new loot)", { "The bot scans its bags and equips everything better from its bags.", "Hidden while the server advertises AutoGear, which handles the full pass." })
     sweep:SetScript("OnClick", function(self, button)
         if currentBot then TB.SendBotCommand("command " .. currentBot .. " d equip upgrades") end
     end)
@@ -1617,15 +1743,15 @@ local function createPanel()
         local b = createEquippedBagButton(bags, slotId, i)
         local col = math.fmod(i - 1, 2)
         local row = math.floor((i - 1) / 2)
-        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 12 + col * 156, -96 - row * 32)
+        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 12 + col * 174, -96 - row * 32)
         table.insert(panel.equippedBagButtons, b)
     end
     panel.bagButtons = {}
-    local x0 = math.floor((PW - (BAG_COLS * STEP - 4)) / 2)
+    local x0 = 12
     for r = 1, BAG_ROWS do
         for c = 1, BAG_COLS do
             local b = createItemButton(bags)
-            b:SetPoint("TOPLEFT", panel, "TOPLEFT", x0 + (c - 1) * STEP, -162 - (r - 1) * STEP)
+            b:SetPoint("TOPLEFT", panel, "TOPLEFT", x0 + (c - 1) * BAG_STEP, -162 - (r - 1) * STEP)
             table.insert(panel.bagButtons, b)
         end
     end
@@ -1660,13 +1786,20 @@ local function createPanel()
     panel.behaviorChips = {}
     for i, def in ipairs(C.BEHAVIORS or {}) do
         local chip = TB.StyleButton(CreateFrame("Button", nil, behavior, "UIPanelButtonTemplate"))
-        chip:SetWidth(150); chip:SetHeight(24)
+        chip:SetWidth(166); chip:SetHeight(22)
         chip.def = def
         chip.lamp = chip:CreateTexture(nil, "OVERLAY")
         chip.lamp:SetWidth(8); chip.lamp:SetHeight(8)
         chip.lamp:SetPoint("RIGHT", chip, "RIGHT", -8, 0)
         chip:SetScript("OnEnter", function(self, motion)
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+            if reason then
+                GameTooltip:SetText(reason, 1, 0.82, 0)
+                GameTooltip:AddLine(self.def.tip, 0.65, 0.65, 0.65, 1)
+                GameTooltip:Show()
+                return
+            end
             GameTooltip:SetText(self.def.label)
             GameTooltip:AddLine(self.def.tip, 0.9, 0.9, 0.9, 1)
             local stateWord = self.state == "on" and "On"
@@ -1714,7 +1847,7 @@ local function createPanel()
     end
     local spellEmpty = spellsView:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     spellEmpty:SetPoint("TOPLEFT", spellsView, "TOPLEFT", 12, -195)
-    spellEmpty:SetWidth(260); spellEmpty:SetJustifyH("CENTER")
+    spellEmpty:SetWidth(PW - 24); spellEmpty:SetJustifyH("CENTER")
     spellEmpty:SetText("Click 'Ask for spellbook' below to list this bot's spells.")
     TB.SetTextColor(spellEmpty, color("muted"))
     panel.spellEmpty = spellEmpty
@@ -1728,22 +1861,22 @@ local function createPanel()
         if currentBot then TB.RequestSpells(currentBot) end
     end)
     panel.spellAsk = ask
-    local prev = TB.StyleButton(CreateFrame("Button", nil, spellsView, "UIPanelButtonTemplate"))
-    prev:SetWidth(26); prev:SetHeight(20)
-    prev:SetPoint("LEFT", ask, "RIGHT", 6, 0)
-    prev:SetText("<")
-    prev:SetScript("OnClick", function(self, button) spellPage = spellPage - 1; TB.RefreshBotPanel() end)
-    panel.spellPrev = prev
-    local pageText = spellsView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pageText:SetPoint("LEFT", prev, "RIGHT", 2, 0)
-    pageText:SetWidth(52); pageText:SetJustifyH("CENTER")
-    panel.spellPageText = pageText
     local nextBtn = TB.StyleButton(CreateFrame("Button", nil, spellsView, "UIPanelButtonTemplate"))
     nextBtn:SetWidth(26); nextBtn:SetHeight(20)
-    nextBtn:SetPoint("LEFT", pageText, "RIGHT", 2, 0)
+    nextBtn:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -12, -366)
     nextBtn:SetText(">")
     nextBtn:SetScript("OnClick", function(self, button) spellPage = spellPage + 1; TB.RefreshBotPanel() end)
     panel.spellNext = nextBtn
+    local pageText = spellsView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pageText:SetPoint("RIGHT", nextBtn, "LEFT", -2, 0)
+    pageText:SetWidth(52); pageText:SetJustifyH("CENTER")
+    panel.spellPageText = pageText
+    local prev = TB.StyleButton(CreateFrame("Button", nil, spellsView, "UIPanelButtonTemplate"))
+    prev:SetWidth(26); prev:SetHeight(20)
+    prev:SetPoint("RIGHT", pageText, "LEFT", -2, 0)
+    prev:SetText("<")
+    prev:SetScript("OnClick", function(self, button) spellPage = spellPage - 1; TB.RefreshBotPanel() end)
+    panel.spellPrev = prev
 
     -- Professions view: skills with value/max, known recipes under each,
     -- and a collapsed "Not learned yet" group per skill. One text search
@@ -1781,7 +1914,7 @@ local function createPanel()
         row.icon:SetPoint("LEFT", row, "LEFT", 2, 0)
         row.label = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         row.label:SetPoint("LEFT", row, "LEFT", 22, 0)
-        row.label:SetWidth(196); row.label:SetJustifyH("LEFT")
+        row.label:SetWidth(PW - 94); row.label:SetJustifyH("LEFT")
         row.craft = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"))
         row.craft:SetWidth(44); row.craft:SetHeight(16)
         row.craft:SetPoint("RIGHT", row, "RIGHT", 0, 0)
@@ -1814,7 +1947,7 @@ local function createPanel()
     end
     local profEmpty = profsView:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     profEmpty:SetPoint("TOPLEFT", profsView, "TOPLEFT", 12, -195)
-    profEmpty:SetWidth(260); profEmpty:SetJustifyH("CENTER")
+    profEmpty:SetWidth(PW - 24); profEmpty:SetJustifyH("CENTER")
     profEmpty:SetText("Open this view to ask the bot for its professions.")
     TB.SetTextColor(profEmpty, color("muted"))
     panel.profEmpty = profEmpty
@@ -1827,22 +1960,22 @@ local function createPanel()
         if currentBot then TB.RequestProfessions(currentBot) end
     end)
     panel.profAsk = profAsk
-    local profPrev = TB.StyleButton(CreateFrame("Button", nil, profsView, "UIPanelButtonTemplate"))
-    profPrev:SetWidth(26); profPrev:SetHeight(20)
-    profPrev:SetPoint("LEFT", profAsk, "RIGHT", 6, 0)
-    profPrev:SetText("<")
-    profPrev:SetScript("OnClick", function(self, button) profPage = profPage - 1; TB.RefreshBotPanel() end)
-    panel.profPrev = profPrev
-    local profPageText = profsView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    profPageText:SetPoint("LEFT", profPrev, "RIGHT", 2, 0)
-    profPageText:SetWidth(52); profPageText:SetJustifyH("CENTER")
-    panel.profPageText = profPageText
     local profNext = TB.StyleButton(CreateFrame("Button", nil, profsView, "UIPanelButtonTemplate"))
     profNext:SetWidth(26); profNext:SetHeight(20)
-    profNext:SetPoint("LEFT", profPageText, "RIGHT", 2, 0)
+    profNext:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -12, -366)
     profNext:SetText(">")
     profNext:SetScript("OnClick", function(self, button) profPage = profPage + 1; TB.RefreshBotPanel() end)
     panel.profNext = profNext
+    local profPageText = profsView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    profPageText:SetPoint("RIGHT", profNext, "LEFT", -2, 0)
+    profPageText:SetWidth(52); profPageText:SetJustifyH("CENTER")
+    panel.profPageText = profPageText
+    local profPrev = TB.StyleButton(CreateFrame("Button", nil, profsView, "UIPanelButtonTemplate"))
+    profPrev:SetWidth(26); profPrev:SetHeight(20)
+    profPrev:SetPoint("RIGHT", profPageText, "LEFT", -2, 0)
+    profPrev:SetText("<")
+    profPrev:SetScript("OnClick", function(self, button) profPage = profPage - 1; TB.RefreshBotPanel() end)
+    panel.profPrev = profPrev
     -- Service row: conjured goods for mages and warlocks, above the footer.
     local food = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
     food:SetWidth(88); food:SetHeight(20)
@@ -1880,7 +2013,7 @@ local function createPanel()
     panel.portalButton = portal
     -- Footer: trade, refresh, NPC errands, vault, upkeep, gear-up, every view.
     local trade = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    trade:SetWidth(44); trade:SetHeight(22)
+    trade:SetWidth(48); trade:SetHeight(22)
     trade:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 10, 28)
     trade:SetText("Trade")
     setTooltip(trade, "Trade", {
@@ -1892,8 +2025,8 @@ local function createPanel()
     panel.tradeButton = trade
 
     local refresh = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    refresh:SetWidth(56); refresh:SetHeight(22)
-    refresh:SetPoint("LEFT", trade, "RIGHT", 3, 0)
+    refresh:SetWidth(62); refresh:SetHeight(22)
+    refresh:SetPoint("LEFT", trade, "RIGHT", 4, 0)
     refresh:SetText("Refresh")
     setTooltip(refresh, "Refresh", { "Reload gear, readiness, bags, behaviour, totems, conjured goods and professions from the server." })
     refresh:SetScript("OnClick", function(self, button)
@@ -1908,8 +2041,8 @@ local function createPanel()
     panel.refreshButton = refresh
 
     local npcLink = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    npcLink:SetWidth(38); npcLink:SetHeight(22)
-    npcLink:SetPoint("LEFT", refresh, "RIGHT", 3, 0)
+    npcLink:SetWidth(44); npcLink:SetHeight(22)
+    npcLink:SetPoint("LEFT", refresh, "RIGHT", 4, 0)
     npcLink:SetText("NPC")
     setTooltip(npcLink, "NPC errands", { "Talk, bind, learn and flights for this bot." })
     npcLink:SetScript("OnClick", function(self, button)
@@ -1918,8 +2051,8 @@ local function createPanel()
     panel.npcButton = npcLink
 
     local vaultLink = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    vaultLink:SetWidth(44); vaultLink:SetHeight(22)
-    vaultLink:SetPoint("LEFT", npcLink, "RIGHT", 3, 0)
+    vaultLink:SetWidth(46); vaultLink:SetHeight(22)
+    vaultLink:SetPoint("LEFT", npcLink, "RIGHT", 4, 0)
     vaultLink:SetText("Bank")
     setTooltip(vaultLink, "Bank and mail", { "Lists what this bot keeps in its bank and mailbox." })
     vaultLink:SetScript("OnClick", function(self, button)
@@ -1928,10 +2061,10 @@ local function createPanel()
     panel.vaultButton = vaultLink
 
     local upkeep = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    upkeep:SetWidth(50); upkeep:SetHeight(22)
-    upkeep:SetPoint("LEFT", vaultLink, "RIGHT", 3, 0)
+    upkeep:SetWidth(56); upkeep:SetHeight(22)
+    upkeep:SetPoint("LEFT", vaultLink, "RIGHT", 4, 0)
     upkeep:SetText("Upkeep")
-    setTooltip(upkeep, "Upkeep", { "Restock this bot: food, drink, reagents, ammo and repairs.", "Only while the bot is online." })
+    setTooltip(upkeep, "Upkeep", { "Restock this bot: food, drink, reagents, ammo and repairs.", "Only while the bot is online and the server advertises upkeep." })
     upkeep:SetScript("OnClick", function(self, button)
         if currentBot then TB.SendBotCommand("maintenance " .. currentBot) end
         if TB.PollList then TB.PollList(true) end
@@ -1939,21 +2072,24 @@ local function createPanel()
     panel.upkeepButton = upkeep
 
     local gearup = TB.StyleButton(CreateFrame("Button", nil, panel, "UIPanelButtonTemplate"))
-    gearup:SetWidth(63); gearup:SetHeight(22)
-    gearup:SetPoint("LEFT", upkeep, "RIGHT", 3, 0)
+    gearup:SetWidth(68); gearup:SetHeight(22)
+    gearup:SetPoint("LEFT", upkeep, "RIGHT", 4, 0)
     gearup:SetText("AutoGear")
-    setTooltip(gearup, "Auto-gear (bags)", { "The bot equips the best gear it already owns in its bags.", "Bags → Equip upgrades re-scans and equips new loot instead.", "Only while the bot is online." })
+    setTooltip(gearup, "AutoGear", { "The server gears this bot from its bags and gear pool.", "Only while the bot is online and the server enables autogear." })
     gearup:SetScript("OnClick", function(self, button)
         if currentBot then TB.SendBotCommand("autogear " .. currentBot) end
         if currentBot then TB.RequestInventory(currentBot) end
     end)
     panel.gearUpButton = gearup
+    trade.baseWidth, refresh.baseWidth, npcLink.baseWidth = 48, 62, 44
+    vaultLink.baseWidth, upkeep.baseWidth, gearup.baseWidth = 46, 56, 68
 
     local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     hint:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 12, 10)
     hint:SetWidth(PW - 24); hint:SetJustifyH("LEFT")
     hint:SetText("Click an item for options. Shift-click links it in chat.")
     TB.SetTextColor(hint, color("muted"))
+    panel.hint = hint
 
     itemMenu = createMenu(panel)
     panel.itemMenu = itemMenu
@@ -1963,6 +2099,10 @@ local function createPanel()
     panel:SetScript("OnUpdate", function(self, elapsed)
         if uncachedAt and now() - uncachedAt > 1 then
             uncachedAt = nil
+            TB.RefreshBotPanel()
+        end
+        if self.orderFailAt and now() - self.orderFailAt >= 60 then
+            self.orderFailAt = nil
             TB.RefreshBotPanel()
         end
         if pendingLink and not retryingLink and pendingLink.bot == currentBot then
@@ -1981,6 +2121,18 @@ local function createPanel()
 end
 
 -- ── rendering ───────────────────────────────────────────────────────────────
+local function renderOrderFail()
+    local fail = currentBot and TB.GetLastOrderFail and TB.GetLastOrderFail(currentBot) or nil
+    if not fail then return nil end
+    local at = tonumber(fail.at) or 0
+    if now() - at >= 60 then return nil end
+    local text = fail.text
+    if not text or text == "" then
+        text = tostring(fail.verb or "order") .. " failed (" .. tostring(fail.code or "unknown") .. ")"
+    end
+    return "|cffff5050Last order failed: " .. text .. "|r", at
+end
+
 local function renderHeader(inv)
     local classId = botClassId(currentBot)
     local col = TB.GetClassColor and TB.GetClassColor(classId) or color("gold")
@@ -2008,6 +2160,9 @@ local function renderHeader(inv)
     end
     local move = TB.MovementLabel(currentBot)
     if move then table.insert(parts, move) end
+    local failText, failAt = renderOrderFail()
+    if failText then table.insert(parts, failText) end
+    panel.orderFailAt = failAt
     panel.subText:SetText(table.concat(parts, " · "))
     panel.moneyText:SetText(inv and formatMoney(inv.money) or "")
     local bagCount = inv and #inv.items or 0
@@ -2020,20 +2175,23 @@ local function renderService()
     local snapshot = currentBot and services[currentBot] or nil
     local classId = currentBot and botClassId(currentBot) or nil
     local online = TB.GetBotState(currentBot) ~= nil or botUnit(currentBot) ~= nil
-    local showFood = classId == 8 and snapshot and (snapshot.food or snapshot.water)
-    local showStone = classId == 9 and snapshot and snapshot.healthstone
-    local showPortal = classId == 8 and snapshot and #(snapshot.portals or {}) > 0
-    if panel.foodButton then
-        if showFood then panel.foodButton:Show() else panel.foodButton:Hide() end
-        if online then panel.foodButton:Enable() else panel.foodButton:Disable() end
-    end
-    if panel.healthstoneButton then
-        if showStone then panel.healthstoneButton:Show() else panel.healthstoneButton:Hide() end
-        if online then panel.healthstoneButton:Enable() else panel.healthstoneButton:Disable() end
-    end
-    if panel.portalButton then
-        if showPortal then panel.portalButton:Show() else panel.portalButton:Hide() end
-        if online then panel.portalButton:Enable() else panel.portalButton:Disable() end
+    local cap = TB.HasServiceCapability and TB.HasServiceCapability() or false
+    local showFood = cap and classId == 8 and snapshot and (snapshot.food or snapshot.water)
+    local showStone = cap and classId == 9 and snapshot and snapshot.healthstone
+    local showPortal = cap and classId == 8 and snapshot and #(snapshot.portals or {}) > 0
+    for _, entry in ipairs({ { panel.foodButton, showFood }, { panel.healthstoneButton, showStone },
+        { panel.portalButton, showPortal } }) do
+        local btn, show = entry[1], entry[2]
+        if btn then
+            if show then btn:Show() else btn:Hide() end
+            if online then
+                btn:Enable()
+                TB.SetDisabledReason(btn, nil)
+            else
+                btn:Disable()
+                TB.SetDisabledReason(btn, "The bot is offline.")
+            end
+        end
     end
 end
 
@@ -2211,6 +2369,28 @@ local function renderGear(inv)
     if upgrades > 0 then
         upgradeText = "|cff40ff40" .. upgrades .. " upgrade(s) in bags|r"
     end
+    -- Bag room and an upgrade for you, from the bot's BOTSTATE line (bags=, gift=).
+    local st = TB.GetBotState and TB.GetBotState(currentBot) or nil
+    local gift = TB.ParseBotGift and TB.ParseBotGift(st) or nil
+    local bagsFree = st and tonumber(st.bags) or nil
+    local notes = {}
+    if bagsFree and bagsFree == 0 then table.insert(notes, "|cffff4030Bags full|r") end
+    if gift then
+        local link = GetItemInfo and select(2, GetItemInfo(gift.id)) or nil
+        table.insert(notes, "|cff40c0ffFor you: |r" .. (link or ("item " .. gift.id)))
+    end
+    if #notes > 0 then
+        upgradeText = (upgradeText ~= "" and (upgradeText .. "  ") or "") .. table.concat(notes, "  ")
+    end
+    if panel.giftButton then
+        if gift then
+            panel.giftButton.itemId, panel.giftButton.bag, panel.giftButton.slot = gift.id, gift.bag, gift.slot
+            panel.giftButton:Show()
+        else
+            panel.giftButton.itemId, panel.giftButton.bag, panel.giftButton.slot = nil, nil, nil
+            panel.giftButton:Hide()
+        end
+    end
     panel.durabilityText:SetText(text)
     if panel.upgradesText then panel.upgradesText:SetText(upgradeText) end
     if not hasArmory then gearStats = false end
@@ -2332,25 +2512,36 @@ local function renderBehavior()
         else
             -- Two columns, reflowed so a hidden chip leaves no hole.
             chip:ClearAllPoints()
-            chip:SetPoint("TOPLEFT", panel, "TOPLEFT", 12 + math.fmod(shown, 2) * 156,
-                -96 - math.floor(shown / 2) * 28)
+            chip:SetPoint("TOPLEFT", panel, "TOPLEFT", 12 + math.fmod(shown, 2) * 174,
+                -96 - math.floor(shown / 2) * 26)
             shown = shown + 1
             chip:Show()
             chip.state = value
+            chip.feedbackKey = currentBot and ("behavior:" .. norm(currentBot) .. ":" .. key) or nil
             local stateText = value == "on" and "On" or (value == "off" and "Off" or "?")
             chip:SetText(chip.def.label .. ": " .. stateText)
             if value == "on" then TB.SetColorTexture(chip.lamp, 0.30, 0.90, 0.45, 1)
             elseif value == "off" then TB.SetColorTexture(chip.lamp, 0.45, 0.45, 0.45, 1)
             else TB.SetColorTexture(chip.lamp, 0.95, 0.72, 0.28, 1) end
-            if st and not pending then chip:Enable() else chip:Disable() end
+            if st and not pending then
+                chip:Enable()
+                TB.SetDisabledReason(chip, nil)
+            else
+                chip:Disable()
+                TB.SetDisabledReason(chip, pending and "Waiting for the server..."
+                    or "Waiting for the bot's state.")
+            end
+            if TB.SetButtonFeedback and TB.ActionFeedbackState and chip.feedbackKey then
+                TB.SetButtonFeedback(chip, TB.ActionFeedbackState(chip.feedbackKey))
+            end
         end
     end
     panel.behaviorHint:ClearAllPoints()
-    local hintY = -98 - math.ceil(shown / 2) * 28
+    local hintY = -98 - math.ceil(shown / 2) * 26
     panel.behaviorHint:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, hintY)
-    local choiceTop = hintY - 20
-    if TB.RenderFocusBlock then choiceTop = TB.RenderFocusBlock(currentBot, choiceTop) end
-    if TB.RenderTotemBlock then TB.RenderTotemBlock(currentBot, classId, choiceTop) end
+    local choiceTop = hintY - 16
+    if TB.RenderFocusBlock then choiceTop = TB.RenderFocusBlock(currentBot, choiceTop) or choiceTop end
+    if TB.RenderTotemBlock then choiceTop = TB.RenderTotemBlock(currentBot, classId, choiceTop) or choiceTop end
     if TB.RenderChoiceBlock then TB.RenderChoiceBlock(currentBot, classId, choiceTop) end
 end
 
@@ -2600,14 +2791,51 @@ function TB.RefreshBotPanel()
     if not panel or not panel:IsVisible() or not currentBot then return end
     local inv = TB.GetInventory(currentBot)
     renderHeader(inv)
+    local hasInventory = TB.HasInventoryCapability and TB.HasInventoryCapability() or false
+    local hasProfs = TB.HasProfessionsCapability and TB.HasProfessionsCapability() or false
+    if not hasInventory and (currentView == "bags" or currentView == "gear" or currentView == "inv") then
+        currentView = "behavior"
+    end
+    if not hasProfs and currentView == "profs" then
+        currentView = hasInventory and "gear" or "behavior"
+    end
     panel.gear:Hide(); panel.bags:Hide(); panel.behavior:Hide(); panel.spells:Hide(); panel.profs:Hide()
     panel.tabGear:Enable(); panel.tabBags:Enable(); panel.tabBehavior:Enable(); panel.tabSpells:Enable(); panel.tabProfs:Enable()
+    -- Flag-gated tabs are hidden when the server does not advertise them.
+    if hasInventory then
+        panel.tabGear:Show(); panel.tabBags:Show()
+    else
+        panel.tabGear:Hide(); panel.tabBags:Hide()
+    end
+    if hasProfs then panel.tabProfs:Show() else panel.tabProfs:Hide() end
+    -- Reflow the visible tabs left to right so hidden capability tabs never
+    -- leave a hole at the start of the strip.
+    local tabStrip = {
+        { panel.tabGear, hasInventory },
+        { panel.tabBags, hasInventory },
+        { panel.tabBehavior, true },
+        { panel.tabSpells, true },
+        { panel.tabProfs, hasProfs },
+    }
+    local tabX = 12
+    for _, entry in ipairs(tabStrip) do
+        local tabBtn, shown = entry[1], entry[2]
+        if shown then
+            tabBtn:ClearAllPoints()
+            tabBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", tabX, -46)
+            tabX = tabX + (tabBtn.width or 0) + 4
+        end
+    end
     if currentView == "bags" then
         panel.bags:Show(); panel.tabBags:Disable()
         renderBags(inv)
     elseif currentView == "behavior" then
         panel.behavior:Show(); panel.tabBehavior:Disable()
         renderBehavior()
+        local st = TB.GetBotState(currentBot)
+        if TB.HasFocusCapability and TB.HasFocusCapability() and (not st or st.focus == nil) then
+            TB.RequestBehaviorStatus(currentBot)
+        end
     elseif currentView == "spells" then
         panel.spells:Show(); panel.tabSpells:Disable()
         renderSpells()
@@ -2621,15 +2849,136 @@ function TB.RefreshBotPanel()
         panel.gear:Show(); panel.tabGear:Disable()
         renderGear(inv)
     end
+    if panel.hint then
+        local view = currentView
+        if view == "bags" or view == "gear" then
+            panel.hint:SetText("Click an item for options. Shift-click links it in chat.")
+        elseif view == "behavior" then
+            panel.hint:SetText("Click a habit to switch it for this bot.")
+        elseif view == "spells" then
+            panel.hint:SetText("Click a spell to cast it.")
+        else
+            panel.hint:SetText("Click Craft on a recipe to open a craft order.")
+        end
+    end
     renderService()
     local online = TB.GetBotState(currentBot) ~= nil or botUnit(currentBot) ~= nil
-    if online then panel.tradeButton:Enable() else panel.tradeButton:Disable() end
-    if online then panel.upkeepButton:Enable() else panel.upkeepButton:Disable() end
-    if online then panel.gearUpButton:Enable() else panel.gearUpButton:Disable() end
-    if panel.npcButton then if online then panel.npcButton:Enable() else panel.npcButton:Disable() end end
-    if panel.vaultButton then if online then panel.vaultButton:Enable() else panel.vaultButton:Disable() end end
+    local offlineReason = online and nil or "The bot is offline."
+    local hasUpkeep = TB.HasUpkeepCapability and TB.HasUpkeepCapability() or false
+    local hasAutogear = TB.HasAutogearCapability and TB.HasAutogearCapability() or false
+    if online then
+        panel.tradeButton:Enable()
+        TB.SetDisabledReason(panel.tradeButton, nil)
+    else
+        panel.tradeButton:Disable()
+        TB.SetDisabledReason(panel.tradeButton, offlineReason)
+    end
+    if panel.upkeepButton then
+        if hasUpkeep then
+            panel.upkeepButton:Show()
+            if online then
+                panel.upkeepButton:Enable()
+                TB.SetDisabledReason(panel.upkeepButton, nil)
+            else
+                panel.upkeepButton:Disable()
+                TB.SetDisabledReason(panel.upkeepButton, offlineReason)
+            end
+        else
+            panel.upkeepButton:Hide()
+            panel.upkeepButton:Disable()
+            TB.SetDisabledReason(panel.upkeepButton, nil)
+        end
+    end
+    if panel.gearUpButton then
+        if hasAutogear then
+            panel.gearUpButton:Show()
+            if online then
+                panel.gearUpButton:Enable()
+                TB.SetDisabledReason(panel.gearUpButton, nil)
+            else
+                panel.gearUpButton:Disable()
+                TB.SetDisabledReason(panel.gearUpButton, offlineReason)
+            end
+        else
+            panel.gearUpButton:Hide()
+            panel.gearUpButton:Disable()
+            TB.SetDisabledReason(panel.gearUpButton, nil)
+        end
+    end
+    if panel.npcButton then
+        if online then panel.npcButton:Enable(); TB.SetDisabledReason(panel.npcButton, nil)
+        else panel.npcButton:Disable(); TB.SetDisabledReason(panel.npcButton, offlineReason) end
+    end
+    if panel.vaultButton then
+        if online then panel.vaultButton:Enable(); TB.SetDisabledReason(panel.vaultButton, nil)
+        else panel.vaultButton:Disable(); TB.SetDisabledReason(panel.vaultButton, offlineReason) end
+    end
     if panel.sweepButton then
-        if inv then panel.sweepButton:Enable() else panel.sweepButton:Disable() end
+        panel.sweepButton.feedbackKey = currentBot and ("equip:" .. norm(currentBot)) or nil
+        if hasAutogear then
+            panel.sweepButton:Hide()
+            TB.SetDisabledReason(panel.sweepButton, nil)
+        else
+            panel.sweepButton:Show()
+            if inv then
+                panel.sweepButton:Enable()
+                TB.SetDisabledReason(panel.sweepButton, nil)
+            else
+                panel.sweepButton:Disable()
+                TB.SetDisabledReason(panel.sweepButton, "Waiting for the bot's bag snapshot.")
+            end
+        end
+    end
+    if panel.upkeepButton then
+        panel.upkeepButton.feedbackKey = currentBot and ("maintenance:" .. norm(currentBot)) or nil
+    end
+    if panel.gearUpButton then
+        panel.gearUpButton.feedbackKey = currentBot and ("autogear:" .. norm(currentBot)) or nil
+    end
+    -- Footer: only shown buttons participate in the row, and they expand
+    -- evenly so hidden capability buttons leave no hole or dead space.
+    do
+        local footer = { panel.tradeButton, panel.refreshButton, panel.npcButton,
+            panel.vaultButton, panel.upkeepButton, panel.gearUpButton }
+        local shownButtons = {}
+        for _, b in ipairs(footer) do
+            if b and b:IsVisible() then table.insert(shownButtons, b) end
+        end
+        local available = PW - 20
+        local baseTotal = 0
+        for _, b in ipairs(shownButtons) do baseTotal = baseTotal + (b.baseWidth or 48) end
+        local gaps = math.max(0, #shownButtons - 1) * 4
+        local extra = available - baseTotal - gaps
+        if extra < 0 then extra = 0 end
+        local each = #shownButtons > 0 and math.floor(extra / #shownButtons) or 0
+        local rem = #shownButtons > 0 and (extra - each * #shownButtons) or 0
+        local prev
+        for i, b in ipairs(shownButtons) do
+            b:SetWidth((b.baseWidth or 48) + each + (i <= rem and 1 or 0))
+            b:ClearAllPoints()
+            if prev then
+                b:SetPoint("LEFT", prev, "RIGHT", 4, 0)
+            else
+                b:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 10, 28)
+            end
+            prev = b
+        end
+    end
+    if TB.PaintBotPanelFeedback then TB.PaintBotPanelFeedback() end
+end
+
+function TB.PaintBotPanelFeedback(onlyKey)
+    if not panel or not panel:IsVisible() then return end
+    if not TB.SetButtonFeedback or not TB.ActionFeedbackState then return end
+    for _, btn in ipairs({ panel.sweepButton, panel.upkeepButton, panel.gearUpButton }) do
+        if btn and btn.feedbackKey and (not onlyKey or btn.feedbackKey == onlyKey) then
+            TB.SetButtonFeedback(btn, TB.ActionFeedbackState(btn.feedbackKey))
+        end
+    end
+    for _, chip in pairs(panel.behaviorChips or {}) do
+        if chip.feedbackKey and (not onlyKey or chip.feedbackKey == onlyKey) then
+            TB.SetButtonFeedback(chip, TB.ActionFeedbackState(chip.feedbackKey))
+        end
     end
 end
 

@@ -1,10 +1,10 @@
 ## Interface: 16001
 ## Title: |cffd8a657Tortoise|r|cff4ecb5aBots|r |cfffff2ccManager|r |cff8c8270Forever|r
-## Notes: WIP control panel for TortoiseBotsForever bots on a ForeverCore server. Some features are not available yet.
+## Notes: Control panel for TortoiseBotsForever bots on a ForeverCore server.
 ## Author: Sagiroth
 ## X-Website: https://gitlab.com/tortoisebots/TortoiseBotsForeverManager
 ## X-Port: TortoiseBotsForeverManager (ForeverCore); port notes in PORT-NOTES.md
-## Version: 1.0.4
+## Version: 1.2.0
 ## SavedVariables: TortoiseBotsDB
 
 Constants.lua
@@ -22,18 +22,17 @@ Roster.lua
 Comms.lua
 FakeServer.lua
 UI.lua
+DungeonTeleport.lua
 Armory.lua
 BotPanel.lua
 BotTarget.lua
 BotTotem.lua
 BotBlessing.lua
-BotOverview.lua
 BotChoice.lua
 BotFocus.lua
 BotNpc.lua
 BotVault.lua
 BotRun.lua
-BotPositions.lua
 BotLoot.lua
 BotHire.lua
 BotHireRaid.lua

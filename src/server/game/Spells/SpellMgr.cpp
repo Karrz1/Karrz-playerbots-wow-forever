@@ -4956,6 +4956,39 @@ void SpellMgr::LoadSpellInfoCorrections()
         });
     });
 
+    // Revelation (Enchant Weapon - Revelation, Classic 1.60): on live the class buff's +100% crit and its charge also reach spells
+    // the buff's class mask does not name. They spend the charge and crit on their direct hit, and their ticks keep their own
+    // chance (the charge is gone by the first tick). Live combat-log counts: wowsims/forever (MIT) EV-0149.
+    ApplySpellFix({ 1248808 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00400001; // Fireball, Pyroblast
+            spellEffectInfo->SpellClassMask[1] |= 0x00001000; // Frostfire Bolt
+        });
+    });
+    ApplySpellFix({ 1323392 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00000004; // Immolate
+        });
+    });
+    ApplySpellFix({ 1323400 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x00000042; // Moonfire, Regrowth
+        });
+    });
+    ApplySpellFix({ 1323418 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->SpellClassMask[0] |= 0x10000000; // Flame Shock
+        });
+    });
+
     ApplySpellFix({
         15538, // Gout of Flame
         42490, // Energized!

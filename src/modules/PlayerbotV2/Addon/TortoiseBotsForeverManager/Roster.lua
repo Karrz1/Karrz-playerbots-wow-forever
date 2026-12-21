@@ -180,6 +180,7 @@ local function snapshotError(code, message)
     ccReceiving = nil
     TB._pollPending = false
     TB._pollQueued = false
+    TB._pollQueuedAt = nil
     TB.rosterSnapshotError = rosterSnapshotError
     if TB.Refresh then TB.Refresh() end
 end
@@ -229,6 +230,7 @@ local function commitSnapshot(rows)
     TB.rosterSnapshotError = nil
     TB._pollPending = false
     TB._pollQueued = false
+    TB._pollQueuedAt = nil
     pollActive = false
     if TB.Refresh then TB.Refresh() end
 end
@@ -653,6 +655,9 @@ function TB.ReconcilePoll()
     if rosterSnapshotReady then return end
     if not pollGotAny then
         pollNoReplyCount = pollNoReplyCount + 1
+        if TB.Handshake and TB.Handshake.IsReady and TB.Handshake.IsReady() then
+            if TB.HandshakeStart then TB.HandshakeStart("periodic check unanswered") end
+        end
         if pollNoReplyCount >= (C.POLL_NO_REPLY_LIMIT or 2) then
             for _, st in pairs(state) do
                 if st.source == "legacy" and st.online and not st.operation then
@@ -1186,6 +1191,28 @@ function TB.GetFillRaidNames()
     return out
 end
 
+-- All owned bots in the roster (ignoring UI search/class filters), sorted by name.
+function TB.GetOwnedBots()
+    local out = {}
+    for name, st in pairs(state) do
+        if displayState(st) then
+            table.insert(out, {
+                name = name,
+                classId = st.classId,
+                st = st,
+                online = st.online == true,
+                enteredWorld = st.enteredWorld == true,
+                serverState = st.serverState,
+                location = st.location,
+                inGroup = TB.IsInGroup(name),
+                altBot = st.altBot and true or false,
+            })
+        end
+    end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
+end
+
 -- Friendly aliases for callers that describe the same contextual bottom bar.
  TB.GetEligibleSelection = TB.GetEligibleRosterNames
  TB.GetSelectedNames = TB.GetSelectedRosterNames
@@ -1216,6 +1243,9 @@ gf:SetScript("OnEvent", function(self, event, ...)
     -- Group membership decides whether the core dispatches addon commands, so
     -- drop the cached transport verdict; the next roster reply re-states it.
     if TB.InvalidateAddonTransport then TB.InvalidateAddonTransport() end
+    if event ~= "PLAYER_ENTERING_WORLD" and TB.HandshakeOnGroupRosterUpdate then
+        TB.HandshakeOnGroupRosterUpdate()
+    end
 
     for name, st in pairs(state) do
         if st.source == "snapshot" then st.group = members[name] and true or false end

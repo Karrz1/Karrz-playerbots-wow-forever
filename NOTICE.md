@@ -42,7 +42,7 @@ from others keeps its original licence, as listed here:
   follows.
 - **Forever Combat Nameplates:** the add-on `Addon/ForeverCombatNameplates` was contributed to WoW Forever with permission to
   use it as the project's own work, so it is licensed GPL-2.0-or-later like the rest of our own work (`COPYING` in its folder).
-- **TortoiseBotsForeverManager:** the add-on `Addon/TortoiseBotsForeverManager` v1.0.4 is by Sagiroth, MIT licence, taken as
+- **TortoiseBotsForeverManager:** the add-on `Addon/TortoiseBotsForeverManager` v1.2.0 is by Sagiroth, MIT licence, taken as
   given; its `LICENSE` and `NOTICE` are in its folder.
 - **Ours from the start:** the add-ons `Addon/ForeverBots` and `Addon/ForeverDots`, `Commands/`,
   the rest of `Api/`, and every file not named above that was added for WoW Forever.

@@ -461,7 +461,7 @@ float Player::OCTRegenMPPerSpirit() const
 }
 
 // Classic 1.60 (vanilla, VMaNGOS / TrinityCoreClassic): health per 2 second tick from spirit, out of combat
-static float ClassicOCTRegenHPFromSpirit(uint8 playerClass, float spirit)
+float ClassicOCTRegenHPFromSpirit(uint8 playerClass, float spirit)
 {
     float regen;
     switch (playerClass)
@@ -627,6 +627,32 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         pet->RecalculateOwnerScalingAuras();
 }
 
+// Classic 1.60 (WoW Forever): Seal of the Crusader (21082, 20162, 20305 - 20308): "The Paladin also attacks 40% faster, but deals less damage
+// with each attack." The client data only has the 40% faster attacks (SPELL_AURA_MOD_ATTACKSPEED, which refreshes the main hand damage when
+// it comes and goes). On live the main hand's weapon damage, attack power's share included, falls by the same 1.4: white hits deal 1/1.4
+// (wowsims/forever, MIT, docs/evidence EV-0062) and so does Holy Strike's weapon part, while the strike's flat roll stays whole (EV-0273).
+// Returns the factor on the weapon damage of attType, 1 without the seal (issue #623).
+static float ClassicSealOfTheCrusaderWeaponDamageFactor(Unit const* unit, WeaponAttackType attType)
+{
+    if (attType != BASE_ATTACK)
+        return 1.0f;
+
+    float factor = 1.0f;
+    for (AuraEffect const* speed : unit->GetAuraEffectsByType(SPELL_AURA_MOD_ATTACKSPEED))
+    {
+        switch (speed->GetId())
+        {
+            case 21082: case 20162: case 20305: case 20306: case 20307: case 20308:
+                if (speed->GetAmount() > 0.0)
+                    factor *= float(100.0 / (100.0 + speed->GetAmount()));
+                break;
+            default:
+                break;
+        }
+    }
+    return factor;
+}
+
 void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage) const
 {
     UnitMods unitMod;
@@ -708,8 +734,11 @@ void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bo
         weaponMaxDamage = BASE_MAXDAMAGE;
     }
 
-    minDamage = ((weaponMinDamage + baseValue) * basePct + totalValue) * totalPct * versaDmgMod;
-    maxDamage = ((weaponMaxDamage + baseValue) * basePct + totalValue) * totalPct * versaDmgMod;
+    // Seal of the Crusader: less damage with each faster attack, on the weapon damage and attack power's share (see above)
+    float const sealFactor = ClassicSealOfTheCrusaderWeaponDamageFactor(this, attType);
+
+    minDamage = ((weaponMinDamage + baseValue) * sealFactor * basePct + totalValue) * totalPct * versaDmgMod;
+    maxDamage = ((weaponMaxDamage + baseValue) * sealFactor * basePct + totalValue) * totalPct * versaDmgMod;
 }
 
 void Player::UpdateBlockPercentage()

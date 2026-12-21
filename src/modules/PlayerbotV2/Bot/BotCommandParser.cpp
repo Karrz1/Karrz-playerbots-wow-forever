@@ -3588,7 +3588,7 @@ static bool OrderTalentCode(Player* sender, Player* bot, std::string const& n)
         for (::Playerbot::Classic::TalentSlot const& slot : tab)
             slots.push_back({ uint8(std::clamp<int32>(slot.MaxRanks, 0, 9)), slot.row });
     }
-    TCode::Check const check = TCode::Validate(parsed, layout);
+    TCode::Check const check = TCode::Validate(parsed, layout, ::Playerbot::Classic::GetTalentPointCap());
     if (!check.ok())
     {
         say(TalentErrorLine(check.error));

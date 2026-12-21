@@ -14,7 +14,7 @@ local C = TB.C or {}
 
 local ROW_H = 20
 local ROW_STEP = 22
-local PANEL_W = 330
+local PANEL_W = (C and C.BOT_PANEL_W) or 364
 local NAME_MAX = 20
 
 local function norm(name) return name and TB.NormalizeName(name) or nil end
@@ -22,8 +22,14 @@ local function norm(name) return name and TB.NormalizeName(name) or nil end
 local function setTooltip(button, title, lines)
     button:SetScript("OnEnter", function(self, motion)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title)
-        for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.65, 0.65, 0.65, 1) end
+        else
+            GameTooltip:SetText(title)
+            for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        end
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
@@ -172,9 +178,13 @@ function TB.BuildTotemModeCommand(scope, mode)
     return "totem " .. scope .. " mode " .. mode
 end
 
+function TB.HasTotemCapability()
+    return TB.HasServerCapability and TB.HasServerCapability("totem") or false
+end
+
 function TB.RequestTotems(name)
     name = norm(name)
-    if not name then return false end
+    if not name or not TB.HasTotemCapability() then return false end
     return TB.SendBotCommand("totem " .. name .. " status")
 end
 
@@ -197,7 +207,7 @@ end
 
 -- Only a shaman answers the totem commands.
 function TB.TotemWanted(name)
-    return TB.BotClassId and TB.BotClassId(name) == 7
+    return TB.HasTotemCapability() and TB.BotClassId and TB.BotClassId(name) == 7
 end
 
 -- ACK routing from TB.OnBotPanelAck. Returns true when handled; the Drop
@@ -443,7 +453,7 @@ function TB.CreateTotemBlock(panel, parent)
         block.slots[slot] = b
     end
 
-    block.mode = makeButton(parent, 12, 150)
+    block.mode = makeButton(parent, 12, 168)
     setTooltip(block.mode, "When to drop totems", {
         "Click to switch.",
         "Auto: the bot decides when to drop totems.",
@@ -456,14 +466,14 @@ function TB.CreateTotemBlock(panel, parent)
         if snapshot then TB.SendTotemMode(bot, TB.NextTotemMode(snapshot.mode)) end
     end)
 
-    block.preset = makeButton(parent, 168, 150)
+    block.preset = makeButton(parent, 184, 168)
     setTooltip(block.preset, "Totem preset", {
         "Click to cycle through saved totem presets.",
         "Apply sets this shaman's four slots; Apply all sets every shaman in the party.",
     })
     block.preset:SetScript("OnClick", function(self, button) TB.CycleTotemPreset() end)
 
-    block.apply = makeButton(parent, 12, 52)
+    block.apply = makeButton(parent, 12, 64)
     block.apply:SetText("Apply")
     setTooltip(block.apply, "Apply preset", { "Sets all four totems of this shaman to the shown preset." })
     block.apply:SetScript("OnClick", function(self, button)
@@ -471,12 +481,12 @@ function TB.CreateTotemBlock(panel, parent)
         if bot then TB.ApplyTotemPreset(bot) end
     end)
 
-    block.applyAll = makeButton(parent, 68, 68)
+    block.applyAll = makeButton(parent, 80, 78)
     block.applyAll:SetText("Apply all")
     setTooltip(block.applyAll, "Apply preset to all", { "Sets all four totems of every shaman in your party to the shown preset." })
     block.applyAll:SetScript("OnClick", function(self, button) TB.ApplyTotemPreset("party") end)
 
-    block.save = makeButton(parent, 140, 84)
+    block.save = makeButton(parent, 162, 90)
     block.save:SetText("Save preset")
     setTooltip(block.save, "Save preset", {
         "Stores this shaman's current four totems under a preset name you type.",
@@ -487,7 +497,7 @@ function TB.CreateTotemBlock(panel, parent)
         if bot then TB.ConfirmSaveTotemPreset(bot) end
     end)
 
-    block.delete = makeButton(parent, 228, 90)
+    block.delete = makeButton(parent, 256, 96)
     block.delete:SetText("Delete preset")
     setTooltip(block.delete, "Delete preset", { "Removes the shown preset from your saved list." })
     block.delete:SetScript("OnClick", function(self, button)
@@ -498,8 +508,14 @@ function TB.CreateTotemBlock(panel, parent)
     panel.totemBlock = block
 end
 
-local function setEnabled(button, on)
-    if on then button:Enable() else button:Disable() end
+local function setEnabled(button, on, reason)
+    if on then
+        button:Enable()
+        if TB.SetDisabledReason then TB.SetDisabledReason(button, nil) end
+    else
+        button:Disable()
+        if TB.SetDisabledReason then TB.SetDisabledReason(button, reason or "Waiting for the shaman's totems.") end
+    end
 end
 
 local function place(button, top, row)
@@ -508,9 +524,10 @@ local function place(button, top, row)
 end
 
 -- `top` is the y offset (negative, from the panel's top) of the heading.
+-- Returns the y offset just below the block (for stacking callers).
 function TB.RenderTotemBlock(bot, classId, top)
-    if not block then return end
-    local show = bot and classId == 7
+    if not block then return top end
+    local show = bot and classId == 7 and TB.HasTotemCapability()
     local snapshot = show and TB.GetTotems(bot) or nil
     local rowsTop = top - 16
     for row, slot in ipairs(C.TOTEM_SLOTS) do
@@ -518,7 +535,7 @@ function TB.RenderTotemBlock(bot, classId, top)
         if show then
             place(b, rowsTop, row - 1)
             b:SetText(C.TOTEM_SLOT_LABELS[slot] .. ": " .. TB.TotemLabel(snapshot and snapshot.slots[slot] or nil))
-            setEnabled(b, snapshot)
+            setEnabled(b, snapshot, not snapshot and "Waiting for the shaman's totems." or nil)
             b:Show()
         else
             b:Hide()
@@ -528,7 +545,7 @@ function TB.RenderTotemBlock(bot, classId, top)
         if block.heading then block.heading:Hide() end
         block.mode:Hide(); block.preset:Hide(); block.apply:Hide()
         block.applyAll:Hide(); block.save:Hide(); block.delete:Hide()
-        return
+        return top
     end
     if block.heading then
         block.heading:ClearAllPoints()
@@ -538,22 +555,23 @@ function TB.RenderTotemBlock(bot, classId, top)
     local preset = TB.GetSelectedTotemPreset()
     place(block.mode, rowsTop, 4)
     block.mode:SetText("When: " .. (snapshot and snapshot.mode and C.TOTEM_MODE_LABELS[snapshot.mode] or "?"))
-    setEnabled(block.mode, snapshot and snapshot.mode)
+    setEnabled(block.mode, snapshot and snapshot.mode, "Waiting for the shaman's totems.")
     place(block.preset, rowsTop, 4)
     local presetLabel = preset and preset.name or "None"
     if string.len(presetLabel) > 12 then
         presetLabel = string.sub(presetLabel, 1, 11) .. "..."
     end
     block.preset:SetText("Preset: " .. presetLabel)
-    setEnabled(block.preset, preset)
+    setEnabled(block.preset, preset, "Save a totem preset first.")
     place(block.apply, rowsTop, 5)
     place(block.applyAll, rowsTop, 5)
     place(block.save, rowsTop, 5)
     place(block.delete, rowsTop, 5)
-    setEnabled(block.apply, preset and snapshot)
-    setEnabled(block.applyAll, preset)
-    setEnabled(block.save, snapshot)
-    setEnabled(block.delete, preset)
+    setEnabled(block.apply, preset and snapshot, snapshot and "Save a totem preset first." or "Waiting for the shaman's totems.")
+    setEnabled(block.applyAll, preset, "Save a totem preset first.")
+    setEnabled(block.save, snapshot, "Waiting for the shaman's totems.")
+    setEnabled(block.delete, preset, "Save a totem preset first.")
     block.mode:Show(); block.preset:Show(); block.apply:Show()
     block.applyAll:Show(); block.save:Show(); block.delete:Show()
+    return top - 16 - 5 * ROW_STEP - ROW_H - 6
 end

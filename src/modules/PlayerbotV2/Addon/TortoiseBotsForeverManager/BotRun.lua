@@ -9,10 +9,9 @@
 -- feature hides everything again).
 --
 -- Sends (byte-exact, one per click; Commander.cpp):
---   "commander bind <LeadBot> [<Bot> ...] inparty" (bot-led: up to five
---     bots, you stay in the party)
+--   "commander bind party <LeadBot>" (bot-led: the server binds every bot
+--     of your party, hires included; you stay in the party)
 --   "commander unbind" / "commander status"
---   "cmd enter near" (nearest entrance trigger within ReactDistance)
 --   "run list" -> "Dungeon plans: <name> (map <m>, <s> steps[, <u> not
 --     supported yet])[, ...]" + TBM:ACTION_ACK|run list|plans|<n>|-
 --   "run start [plan] [from leg|step N] [player [tank <Bot>]]" (player:
@@ -38,6 +37,18 @@ local RW = 300
 local PROW = 5
 
 local CAP = "dungeon-run"
+
+local feedbackButtons = {}
+TB.runFeedbackButtons = feedbackButtons
+local function withFeedback(button, key)
+    if not button then return button end
+    button.feedbackKey = key
+    for _, b in ipairs(feedbackButtons) do
+        if b == button then return button end
+    end
+    table.insert(feedbackButtons, button)
+    return button
+end
 
 local function norm(name) return name and TB.NormalizeName(name) or nil end
 local function color(name) return COL[name] or { 1, 1, 1 } end
@@ -308,7 +319,7 @@ function TB.ParseRunMessage(msg)
             if #list == 0 then
                 TB.SetStatus("No dungeon plans loaded.", "warn")
             else
-                TB.SetStatus("Dungeon plans · " .. #list, "ok")
+                TB.SetStatus("Dungeon plans loaded (" .. #list .. ")", "ok")
             end
         end
         return true, "plans", list
@@ -321,7 +332,7 @@ end
 
 local FEEDBACK_LABEL = {
     ["commander bind"] = "Bind", ["commander unbind"] = "Unbind", ["commander status"] = "Party status",
-    ["cmd enter"] = "Enter", ["run list"] = "Plans", ["run start"] = "Start", ["run pause"] = "Pause",
+    ["run list"] = "Plans", ["run start"] = "Start", ["run pause"] = "Pause",
     ["run resume"] = "Resume", ["run skip"] = "Skip", ["run stop"] = "Stop", ["run status"] = "Status",
 }
 
@@ -346,11 +357,13 @@ function TB.OnRunError(packet)
         run = { plan = "-", state = "none", step = 0, steps = 0, leg = "-",
             kind = "-", phase = "-", note = "no run" }
         if TB.RefreshRunWindow then TB.RefreshRunWindow() end
+        if TB.RefreshRunTab then TB.RefreshRunTab() end
         return false
     end
     local message = packet.message ~= "" and packet.message or packet.code
     if string.len(message) > 80 then message = string.sub(message, 1, 77) .. "..." end
     setFeedback("|cffff5050" .. label .. " refused:|r " .. message, "err")
+    if TB.RefreshRunTab then TB.RefreshRunTab() end
     return false
 end
 
@@ -376,6 +389,7 @@ function TB.OnRunAck(packet)
             kind = "-", phase = "-", note = "no run" }
         if TB.RefreshRunWindow then TB.RefreshRunWindow() end
     end
+    if TB.RefreshRunTab then TB.RefreshRunTab() end
     return false
 end
 
@@ -388,8 +402,8 @@ local function sendRun(cmd)
     return sent(cmd, TB.SendBotCommand(cmd))
 end
 
--- Binds the targeted bot plus up to four grouped owned bots as its party.
--- "inparty": you stay in the party (it needs you to lead it) and the lead
+-- Binds the targeted bot as the lead of your party's bots.
+-- You stay in the party (it needs you to lead it) and the lead
 -- bot takes the lead from you while the binding stands.
 function TB.SendRunBind()
     local lead
@@ -404,45 +418,14 @@ function TB.SendRunBind()
         setFeedback("|cffff5050Bind:|r target your tank bot first; it leads the party.", "err")
         return false
     end
-    -- Every bot of the party must be named: the roster's own bots and the
-    -- party members the server reports as controllable bots (hires too).
-    local names = { lead }
-    local seen = { [string.lower(lead)] = true }
-    local function add(name)
-        if name and name ~= "" and not seen[string.lower(name)] and #names < 5 then
-            seen[string.lower(name)] = true
-            table.insert(names, name)
-        end
-    end
-    for i = 1, (TB.PartyCount() or 0) do
-        local name = UnitName and UnitName("party" .. i)
-        if name and TB.GetBotState and TB.GetBotState(name) then add(name) end
-    end
-    for _, name in ipairs(TB.GetGroupedBotNames and TB.GetGroupedBotNames() or {}) do add(name) end
+    -- "bind party <Lead>": the server names every bot of your party itself
+    -- (hires included), so a bot this addon has no state for yet (a fresh
+    -- hire) is never left out; an in-party bind that misses one is refused
+    -- with "unnamed-bot". The party form implies inparty.
     -- A party bind leaves the raid behind: drop its layout with it.
     layout = nil
-    return sendRun("commander bind " .. table.concat(names, " ") .. " inparty")
+    return sendRun("commander bind party " .. lead)
 end
--- Binds the targeted bot as the main tank of your raid (it must be a tank in
--- your raid group): the word "raid" takes the whole raid, you leave it.
-function TB.SendRunBindRaid()
-    local lead
-    if TB.GetTargetScope then
-        local _, bot = TB.GetTargetScope()
-        lead = bot
-    end
-    if not lead then
-        if TB.SetStatus then
-            TB.SetStatus("Target a bot first: it leads the bound raid.", "warn")
-        end
-        setFeedback("|cffff5050Bind:|r target your main tank first; it leads the raid.", "err")
-        return false
-    end
-    setFeedback(nil)
-    layout = nil
-    return sendRun("commander bind " .. lead .. " raid")
-end
-
 function TB.SendRunUnbind()
     layout = nil
     return sendRun("commander unbind")
@@ -450,12 +433,6 @@ end
 
 function TB.SendRunCommanderStatus()
     return sendRun("commander status")
-end
-
--- The party walks through the nearest dungeon entrance (the server picks
--- the trigger within ReactDistance).
-function TB.SendRunEnter()
-    return sendRun("cmd enter near")
 end
 
 function TB.SendRunList()
@@ -593,8 +570,14 @@ end
 local function setTooltip(button, title, lines)
     button:SetScript("OnEnter", function(self, motion)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title)
-        for _, line in ipairs(lines) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            for _, line in ipairs(lines) do GameTooltip:AddLine(line, 0.65, 0.65, 0.65, 1) end
+        else
+            GameTooltip:SetText(title)
+            for _, line in ipairs(lines) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        end
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
@@ -664,6 +647,7 @@ local function createWindow()
     mode:SetText("MODE")
     TB.SetTextColor(mode, color("title"))
     win.modeBot = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
+    win.modeBot.flatKind = "mode"
     -- A segmented switch: the two halves touch, the picked one is filled.
     win.modeBot:SetWidth(139); win.modeBot:SetHeight(24)
     win.modeBot:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -73)
@@ -675,6 +659,7 @@ local function createWindow()
         "Your own orders to the bots pause the run until Resume.",
     })
     win.modeYou = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
+    win.modeYou.flatKind = "mode"
     win.modeYou:SetWidth(139); win.modeYou:SetHeight(24)
     win.modeYou:SetPoint("TOPLEFT", win, "TOPLEFT", 149, -73)
     win.modeYou:SetScript("OnClick", function(self, button) TB.SetRunMode("player") end)
@@ -698,50 +683,45 @@ local function createWindow()
     win.bind = smallButton(win, "Bind", 88, 12, -140,
         "Bind", "Bind your target as the lead bot, with its group beside it.",
         function() TB.SendRunBind() end)
-    -- Raid: the same target as main tank takes the whole raid (you leave it).
-    win.bindRaid = smallButton(win, "Bind raid", 88, 104, -140,
-        "Bind raid", "Bind your target as the main tank of your raid. The line below names the main tank (the full tank and healer lists stay in the chat).",
-        function() TB.SendRunBindRaid() end)
-    win.unbind = smallButton(win, "Unbind", 88, 196, -140,
-        "Unbind", "Release the bound party or raid (this ends a run).",
+    win.unbind = smallButton(win, "Unbind", 88, 104, -140,
+        "Unbind", "Release the bound party (this ends a run).",
         function() TB.SendRunUnbind() end)
-    win.enter = smallButton(win, "Enter", 88, 12, -166,
-        "Enter", "Walk through the nearest dungeon or raid entrance.",
-        function() TB.SendRunEnter() end)
-    win.cmdStatus = smallButton(win, "Status", 88, 104, -166,
+    win.cmdStatus = smallButton(win, "Status", 88, 196, -140,
         "Party status", "Ask who the bound group is.",
         function() TB.SendRunCommanderStatus() end)
+    withFeedback(win.bind, "commander bind")
+    withFeedback(win.unbind, "commander unbind")
+    withFeedback(win.cmdStatus, "commander status")
     win.bindHint = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    win.bindHint:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -192)
+    win.bindHint:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -166)
     win.bindHint:SetWidth(RW - 24); win.bindHint:SetJustifyH("LEFT")
-    win.bindHint:SetText("Target the main tank, then Bind raid. Party Bind takes its group.")
+    win.bindHint:SetText("Target the main tank, then Bind. The party must be grouped and you lead it.")
     TB.SetTextColor(win.bindHint, color("muted"))
-    -- The raid bind's layout: main tank first, then its support lines.
     win.layout = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    win.layout:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -204)
+    win.layout:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -180)
     win.layout:SetWidth(RW - 24); win.layout:SetJustifyH("LEFT")
     win.layout:SetText("")
     TB.SetTextColor(win.layout, color("muted"))
     -- Plan: the dungeon the player stands in picks its plan (or lists its
     -- wings); Change opens a search over every plan. Start takes the pick.
     local plan = win:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    plan:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -210)
+    plan:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -194)
     plan:SetText("PLAN")
     TB.SetTextColor(plan, color("title"))
     win.planPick = win:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    win.planPick:SetPoint("TOPLEFT", win, "TOPLEFT", 52, -209)
+    win.planPick:SetPoint("TOPLEFT", win, "TOPLEFT", 52, -193)
     win.planPick:SetWidth(156); win.planPick:SetJustifyH("LEFT")
-    win.planToggle = smallButton(win, "Change", 76, 212, -204,
+    win.planToggle = smallButton(win, "Change", 76, 212, -188,
         "Change plan", "Search every plan and pick another one.",
         function() TB.SetRunPlanPicker(not planPicker) end)
     win.planHint = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    win.planHint:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -230)
+    win.planHint:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -212)
     win.planHint:SetWidth(RW - 24); win.planHint:SetJustifyH("LEFT")
     TB.SetTextColor(win.planHint, color("muted"))
     win.planSearch = CreateFrame("EditBox", "TortoiseBotsManagerRunPlanSearch", win, "InputBoxTemplate")
     TB.StyleEditBox(win.planSearch, "Search plans")
     win.planSearch:SetWidth(RW - 34); win.planSearch:SetHeight(20)
-    win.planSearch:SetPoint("TOPLEFT", win, "TOPLEFT", 18, -246)
+    win.planSearch:SetPoint("TOPLEFT", win, "TOPLEFT", 18, -228)
     win.planSearch:SetAutoFocus(false)
     win.planSearch:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     win.planSearch:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
@@ -755,7 +735,7 @@ local function createWindow()
     for i = 1, PROW do
         local row = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
         row:SetWidth(RW - 24); row:SetHeight(20)
-        row:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -272 - (i - 1) * 22)
+        row:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -254 - (i - 1) * 22)
         row:SetScript("OnClick", function(self, button)
             if self.planName then
                 planPicker = false
@@ -765,24 +745,24 @@ local function createWindow()
         table.insert(win.planRows, row)
     end
     win.planEmpty = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    win.planEmpty:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -296)
+    win.planEmpty:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -254)
     win.planEmpty:SetWidth(RW - 24); win.planEmpty:SetJustifyH("CENTER")
     TB.SetTextColor(win.planEmpty, color("muted"))
-    win.plans = smallButton(win, "Reload", 88, 12, -274 - PROW * 22,
+    win.plans = smallButton(win, "Reload", 88, 12, -256 - PROW * 22,
         "Reload plans", "Load the dungeon plans from the server again.",
         function() TB.SendRunList() end)
     win.planPrev = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
     win.planPrev:SetWidth(26); win.planPrev:SetHeight(22)
-    win.planPrev:SetPoint("TOPLEFT", win, "TOPLEFT", 104, -274 - PROW * 22)
+    win.planPrev:SetPoint("TOPLEFT", win, "TOPLEFT", 104, -256 - PROW * 22)
     win.planPrev:SetText("<")
     win.planPrev:SetScript("OnClick", function(self, button) planPage = planPage - 1; TB.RefreshRunWindow() end)
     win.planNext = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
     win.planNext:SetWidth(26); win.planNext:SetHeight(22)
-    win.planNext:SetPoint("TOPLEFT", win, "TOPLEFT", 212, -274 - PROW * 22)
+    win.planNext:SetPoint("TOPLEFT", win, "TOPLEFT", 212, -256 - PROW * 22)
     win.planNext:SetText(">")
     win.planNext:SetScript("OnClick", function(self, button) planPage = planPage + 1; TB.RefreshRunWindow() end)
     win.planPageText = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    win.planPageText:SetPoint("TOPLEFT", win, "TOPLEFT", 132, -278 - PROW * 22)
+    win.planPageText:SetPoint("TOPLEFT", win, "TOPLEFT", 132, -260 - PROW * 22)
     win.planPageText:SetWidth(78); win.planPageText:SetJustifyH("CENTER")
     TB.SetTextColor(win.planPageText, color("muted"))
     win:RegisterEvent("ZONE_CHANGED_NEW_AREA")
@@ -807,6 +787,8 @@ local function createWindow()
     win.start = smallButton(lower, "Start", 88, 12, ctlY - 18,
         "Start", "Start the picked plan (or the plan of the lead bot's map).",
         function() TB.SendRunStart(selectedPlan) end)
+    win.start.flatKind = "primary"
+    TB.PaintButton(win.start)
     win.pause = smallButton(lower, "Pause", 88, 104, ctlY - 18,
         "Pause", "Pause the run; the bots hold what they do.",
         function() TB.SendRunPause() end)
@@ -819,6 +801,11 @@ local function createWindow()
     win.stop = smallButton(lower, "Stop", 88, 12, ctlY - 44,
         "Stop", "End the run; the bots stay where they are, still bound.",
         function() TB.SendRunStop(stopReason) end)
+    withFeedback(win.start, "run start")
+    withFeedback(win.pause, "run pause")
+    withFeedback(win.resume, "run resume")
+    withFeedback(win.skip, "run skip")
+    withFeedback(win.stop, "run stop")
     -- Stop-before-boss: the next Start carries "until boss" (bot-led only).
     win.untilBoss = CreateFrame("CheckButton", "TortoiseBotsManagerRunUntilBoss", lower, "UICheckButtonTemplate")
     TB.StyleCheckButton(win.untilBoss)
@@ -838,7 +825,7 @@ local function createWindow()
     win.untilLabel:SetText("Stop before boss")
     TB.SetTextColor(win.untilLabel, color("muted"))
     win.stopBox = CreateFrame("EditBox", "TortoiseBotsManagerRunStopBox", win, "InputBoxTemplate")
-    TB.StyleEditBox(win.stopBox, "Optional stop reason")
+    TB.StyleEditBox(win.stopBox, "Optional stop reason", true)
     win.stopBox:SetWidth(RW - 24); win.stopBox:SetHeight(20)
     win.stopBox:SetPoint("TOPLEFT", lower, "TOPLEFT", 12, ctlY - 70)
     win.stopBox:SetAutoFocus(false)
@@ -1063,7 +1050,7 @@ local function renderPlans()
     local listTop, bottom
     if planPicker then
         win.planSearch:Show()
-        listTop = -272
+        listTop = -254
         local count = #shown
         local pages = math.max(1, math.ceil(count / PROW))
         if planPage > pages then planPage = pages end
@@ -1103,7 +1090,7 @@ local function renderPlans()
         win.planSearch:Hide()
         win.planPageText:Hide(); win.planPrev:Hide(); win.planNext:Hide(); win.plans:Hide()
         win.planEmpty:Hide()
-        listTop = -246
+        listTop = -228
         -- A dungeon with wings lists just its plans to pick from.
         local wings = nHere > 1 and nHere or 0
         if wings > PROW then wings = PROW end
@@ -1122,7 +1109,7 @@ local function renderPlans()
         else
             win.planHint:SetText("No dungeon here: Start uses the lead bot's dungeon.")
         end
-        bottom = wings > 0 and (listTop - wings * 22 - 4) or -242
+        bottom = wings > 0 and (listTop - wings * 22 - 4) or -224
     end
     win.lower:ClearAllPoints()
     win.lower:SetPoint("TOPLEFT", win, "TOPLEFT", 0, bottom - 10)
@@ -1143,31 +1130,161 @@ local tab
 function TB.CreateRunTab(parent)
     tab = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     tab:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    local tw = (C.PANEL_W or 500) - (C.PAD or 10) * 2
-    tab:SetWidth(tw); tab:SetHeight(325)
-    local w = tw - 12
-    local function line(font, y, text, col)
-        local fs = tab:CreateFontString(nil, "OVERLAY", font)
-        fs:SetPoint("TOPLEFT", tab, "TOPLEFT", 6, y)
-        fs:SetWidth(w); fs:SetJustifyH("LEFT")
+    local tw = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552
+    local th = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_H) or 434
+    tab:SetWidth(tw); tab:SetHeight(th)
+
+    if TB.UI and TB.UI.CreateHeading then
+        TB.UI.CreateHeading(tab, "Dungeon run", "Automated clearing by dungeon plan")
+    end
+
+    local modesCard = TB.UI.CreateCard(tab, "LEADERSHIP MODES", tw, 126, { y = -28, line = true })
+    local function cardText(card, font, y, text, col)
+        local fs = card:CreateFontString(nil, "OVERLAY", font)
+        fs:SetPoint("TOPLEFT", card, "TOPLEFT", 10, y)
+        fs:SetWidth(tw - 20); fs:SetJustifyH("LEFT")
         fs:SetText(text or "")
         if col then TB.SetTextColor(fs, color(col)) end
         return fs
     end
-    line("GameFontNormal", -6, "Dungeon run", "gold")
-    line("GameFontHighlightSmall", -26, "Your bots clear a whole dungeon by its plan: pulls, crowd control, boss tactics, rests and revives.", "muted")
-    line("GameFontNormalSmall", -62, "BOTS LEAD", "gold")
-    line("GameFontHighlightSmall", -78, "A bot tank leads and pulls; you stay in the party. Best when you heal or deal damage.")
-    line("GameFontNormalSmall", -106, "I LEAD", "gold")
-    line("GameFontHighlightSmall", -122, "You walk where you like; the bots pull the packs near you. Best when you tank.")
-    line("GameFontNormalSmall", -158, "RUN", "gold")
-    tab.state = line("GameFontHighlightSmall", -174, "No run.")
-    tab.note = line("GameFontHighlightSmall", -190, "", "muted")
-    tab.open = TB.StyleButton(CreateFrame("Button", nil, tab, "UIPanelButtonTemplate"))
-    tab.open:SetWidth(160); tab.open:SetHeight(22)
-    tab.open:SetPoint("TOPLEFT", tab, "TOPLEFT", 6, -222)
-    tab.open:SetText("Open run window")
-    tab.open:SetScript("OnClick", function(self, button) TB.OpenRunWindow() end)
+    local inner = tw - 20
+    local modeW = math.floor((inner - 6) / 2)
+    local function modeButton(label, x, mode, tip)
+        local b = TB.UI.CreateButton(modesCard, label, modeW, 22, {
+            x = x, y = -24,
+            tip = tip,
+            tipTitle = label,
+            onClick = function(self, button) TB.SetRunMode(mode) end,
+        })
+        b.flatKind = "mode"
+        TB.PaintButton(b)
+        return b
+    end
+    tab.modeBot = modeButton("Bots lead", 10, "bot",
+        "A bot tank leads and pulls; you stay in the party. Best when you heal or deal damage.")
+    tab.modeYou = modeButton("I lead", 10 + modeW + 6, "player",
+        "You walk where you like; bots pull the packs near you. Best when you tank.")
+    tab.modeHint = cardText(modesCard, "GameFontHighlightSmall", -50, "", "muted")
+    local bindW = math.floor((inner - 10) / 3)
+    tab.bind = TB.UI.CreateButton(modesCard, "Bind", bindW, 22, {
+        x = 10, y = -70,
+        tip = "Bind your target as the lead bot, with its group beside it.",
+        tipTitle = "Bind",
+        onClick = function(self, button) TB.SendRunBind() end,
+    })
+    tab.unbind = TB.UI.CreateButton(modesCard, "Unbind", bindW, 22, {
+        x = 10 + bindW + 5, y = -70,
+        tip = "Release the bound party (this ends a run).",
+        tipTitle = "Unbind",
+        onClick = function(self, button) TB.SendRunUnbind() end,
+    })
+    tab.cmdStatus = TB.UI.CreateButton(modesCard, "Status", bindW, 22, {
+        x = 10 + (bindW + 5) * 2, y = -70,
+        tip = "Ask who the bound group is.",
+        tipTitle = "Party status",
+        onClick = function(self, button) TB.SendRunCommanderStatus() end,
+    })
+    withFeedback(tab.bind, "commander bind")
+    withFeedback(tab.unbind, "commander unbind")
+    withFeedback(tab.cmdStatus, "commander status")
+    tab.planPick = modesCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    tab.planPick:SetPoint("TOPLEFT", modesCard, "TOPLEFT", 10, -101)
+    tab.planPick:SetWidth(tw - 120); tab.planPick:SetJustifyH("LEFT")
+    tab.planPick:SetText("Plan: Auto")
+    tab.planToggle = TB.UI.CreateButton(modesCard, "Change plan", 102, 22, {
+        point = "TOPRIGHT", relTo = modesCard, relPoint = "TOPRIGHT", x = -10, y = -94,
+        tip = "Search every plan and pick another one.",
+        tipTitle = "Change plan",
+        onClick = function(self, button)
+            if TB.OpenRunWindow then TB.OpenRunWindow() end
+            if TB.SetRunPlanPicker then TB.SetRunPlanPicker(true) end
+        end,
+    })
+
+    local runCard = TB.UI.CreateCard(tab, "CURRENT RUN", tw, 206, { y = -162, line = true })
+    local lamp = runCard:CreateTexture(nil, "OVERLAY")
+    lamp:SetWidth(10); lamp:SetHeight(10)
+    lamp:SetPoint("TOPLEFT", runCard, "TOPLEFT", 10, -29)
+    TB.SetColorTexture(lamp, 0.55, 0.55, 0.55, 1)
+    tab.lamp = lamp
+
+    local stateFs = runCard:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    stateFs:SetPoint("LEFT", lamp, "RIGHT", 8, 0)
+    stateFs:SetWidth(tw - 40); stateFs:SetJustifyH("LEFT")
+    stateFs:SetText("No run.")
+    tab.state = stateFs
+
+    tab.note = cardText(runCard, "GameFontHighlightSmall", -48,
+        "Choose a plan and mode in the run window, then Start.", "muted")
+
+    local bar = CreateFrame("Frame", nil, runCard, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    bar:SetWidth(tw - 20); bar:SetHeight(8)
+    bar:SetPoint("TOPLEFT", runCard, "TOPLEFT", 10, -72)
+    local barBg = bar:CreateTexture(nil, "BACKGROUND")
+    barBg:SetAllPoints(bar)
+    TB.SetColorTexture(barBg, 0.14, 0.14, 0.17, 1)
+    local barFill = bar:CreateTexture(nil, "ARTWORK")
+    barFill:SetHeight(6)
+    barFill:SetPoint("LEFT", bar, "LEFT", 1, 0)
+    barFill:SetWidth(1)
+    barFill:Hide()
+    tab.bar = bar
+    tab.barFill = barFill
+    tab.barInner = tw - 22
+
+    tab.step = cardText(runCard, "GameFontHighlightSmall", -88, "", "muted")
+
+    local function quickButton(label, x, tipTitle, tip, fn)
+        return TB.UI.CreateButton(runCard, label, 128, 24, {
+            x = x, y = -108,
+            tip = tip,
+            tipTitle = tipTitle,
+            onClick = function(self, button) fn() end,
+        })
+    end
+    tab.start = quickButton("Start", 10, "Start",
+        "Start the selected plan (or the lead bot's dungeon).",
+        function() TB.SendRunStart(TB.GetRunSelectedPlan()) end)
+    tab.start.flatKind = "primary"
+    TB.PaintButton(tab.start)
+    tab.pause = quickButton("Pause", 144, "Pause",
+        "Pause the run; the bots hold what they do.",
+        function() TB.SendRunPause() end)
+    tab.resume = quickButton("Resume", 144, "Resume",
+        "Go on with the paused run (regroups first).",
+        function() TB.SendRunResume() end)
+    tab.skip = quickButton("Skip", 278, "Skip",
+        "Leave out the current step and go on.",
+        function() TB.SendRunSkip() end)
+    tab.stop = quickButton("Stop", 412, "Stop",
+        "End the run; the bots stay where they are, still bound.",
+        function() TB.SendRunStop("") end)
+    withFeedback(tab.start, "run start")
+    withFeedback(tab.pause, "run pause")
+    withFeedback(tab.resume, "run resume")
+    withFeedback(tab.skip, "run skip")
+    withFeedback(tab.stop, "run stop")
+
+    tab.hint = cardText(runCard, "GameFontHighlightSmall", -140,
+        "Start uses the selected plan; point at a bot or use Bind to lead the party.", "faint")
+
+    tab.open = TB.UI.CreateButton(runCard, "Open run window", 172, 24, {
+        point = "BOTTOMLEFT",
+        relTo = runCard,
+        relPoint = "BOTTOMLEFT",
+        x = 10, y = 14,
+        onClick = function(self, button)
+            if TB.GetRunWindowOpen and TB.GetRunWindowOpen() then
+                TB.CloseRunWindow()
+            else
+                TB.OpenRunWindow()
+            end
+        end,
+        tip = "Toggle the Dungeon Run side drawer to choose a plan, change mode and control the run.",
+        tipTitle = "Run window",
+    })
+    tab.open.flatKind = "mode"
+    TB.PaintButton(tab.open)
     tab:Hide()
     return tab
 end
@@ -1175,14 +1292,134 @@ end
 function TB.RefreshRunTab()
     if not tab then return end
     local st = run
-    if not st or st.state == "none" then
+    local state = st and st.state or "none"
+    local r, g, b = lampColor(state)
+    if tab.lamp then TB.SetColorTexture(tab.lamp, r, g, b, 1) end
+    local live = state == "running" or state == "paused"
+    local running = state == "running"
+    if not st or state == "none" then
         tab.state:SetText("No run.")
-        tab.note:SetText("Pick a mode and a plan in the run window, then Start.")
-        return
+        tab.note:SetText("Choose a plan and mode here, then Start.")
+        tab.step:SetText("Idle.")
+        if tab.barFill then tab.barFill:Hide() end
+    else
+        tab.state:SetText(TB.RunPlanTitle(st.plan) .. " · " .. string.gsub(state, "^%l", string.upper))
+        tab.note:SetText(st.note or "")
+        local steps = tonumber(st.steps) or 0
+        local step = tonumber(st.step) or 0
+        local frac = steps > 0 and step / steps or 0
+        if frac < 0 then frac = 0 end
+        if frac > 1 then frac = 1 end
+        if tab.barFill then
+            if steps > 0 then
+                tab.barFill:SetPoint("LEFT", tab.bar, "LEFT", 1, 0)
+                tab.barFill:SetWidth(math.max(1, math.floor((tab.barInner or 494) * frac + 0.5)))
+                TB.SetColorTexture(tab.barFill, r, g, b, 1)
+                tab.barFill:Show()
+            else
+                tab.barFill:Hide()
+            end
+        end
+        local parts = {}
+        table.insert(parts, steps > 0 and ("Step " .. step .. " of " .. steps) or "Step -")
+        if st.leg and st.leg ~= "-" then table.insert(parts, "leg " .. st.leg) end
+        if st.kind and st.kind ~= "-" then table.insert(parts, st.kind) end
+        if st.phase and st.phase ~= "-" then table.insert(parts, st.phase) end
+        tab.step:SetText(table.concat(parts, " · "))
     end
-    tab.state:SetText(TB.RunPlanTitle(st.plan) .. " · " .. string.gsub(st.state or "", "^%l", string.upper)
-        .. " · step " .. tostring(st.step or 0) .. " of " .. tostring(st.steps or 0))
-    tab.note:SetText(st.note or "")
+    if tab.start then
+        if live then
+            tab.start:Disable()
+            TB.SetDisabledReason(tab.start, "A run is already in progress.")
+        else
+            tab.start:Enable()
+            TB.SetDisabledReason(tab.start, nil)
+        end
+    end
+    if tab.pause and tab.resume then
+        if running then
+            tab.pause:Show()
+            tab.resume:Hide()
+            tab.pause:Enable()
+            TB.SetDisabledReason(tab.pause, nil)
+            TB.SetDisabledReason(tab.resume, nil)
+        else
+            tab.pause:Hide()
+            tab.resume:Show()
+            if state == "paused" then
+                tab.resume:Enable()
+                TB.SetDisabledReason(tab.resume, nil)
+            else
+                tab.resume:Disable()
+                TB.SetDisabledReason(tab.resume, "The run is not paused.")
+            end
+            TB.SetDisabledReason(tab.pause, nil)
+        end
+    end
+    if tab.skip then
+        if live then
+            tab.skip:Enable()
+            TB.SetDisabledReason(tab.skip, nil)
+        else
+            tab.skip:Disable()
+            TB.SetDisabledReason(tab.skip, "Start a run first.")
+        end
+    end
+    if tab.stop then
+        if live then
+            tab.stop:Enable()
+            TB.SetDisabledReason(tab.stop, nil)
+        else
+            tab.stop:Disable()
+            TB.SetDisabledReason(tab.stop, "There is no run to stop.")
+        end
+    end
+    if tab.open then
+        tab.open:SetText((TB.GetRunWindowOpen and TB.GetRunWindowOpen()) and "Hide run window" or "Open run window")
+    end
+    -- Leadership, Bind and Plan live on the tab too; keep them in sync with
+    -- the floating run HUD and the selected plan.
+    local playerLed = runMode == "player"
+    if tab.modeBot then
+        local offColor = live and "|cff858585" or "|cffd8d3c8"
+        tab.modeBot:SetText(playerLed and (offColor .. "Bots lead|r") or "|cffffffffBots lead|r")
+        tab.modeYou:SetText(playerLed and "|cffffffffI lead|r" or (offColor .. "I lead|r"))
+        TB.SetButtonActive(tab.modeBot, not playerLed)
+        TB.SetButtonActive(tab.modeYou, playerLed)
+        if live then
+            tab.modeBot:Disable(); tab.modeYou:Disable()
+            TB.SetDisabledReason(tab.modeBot, "Stop the run to change leadership.")
+            TB.SetDisabledReason(tab.modeYou, "Stop the run to change leadership.")
+        else
+            tab.modeBot:Enable(); tab.modeYou:Enable()
+            TB.SetDisabledReason(tab.modeBot, nil)
+            TB.SetDisabledReason(tab.modeYou, nil)
+        end
+    end
+    if tab.modeHint then
+        tab.modeHint:SetText(playerLed and "You lead; bots pull near you. Best for tanks."
+            or "A bot tank leads. Best for healers and DPS.")
+    end
+    if tab.bind then
+        if playerLed then
+            tab.bind:Disable()
+            TB.SetDisabledReason(tab.bind, "Your lead style has no lead bot to bind.")
+        elseif live then
+            tab.bind:Disable()
+            TB.SetDisabledReason(tab.bind, "Stop the run before binding another party.")
+        else
+            tab.bind:Enable()
+            TB.SetDisabledReason(tab.bind, nil)
+        end
+    end
+    if tab.unbind then
+        tab.unbind:Enable()
+        TB.SetDisabledReason(tab.unbind, nil)
+    end
+    if tab.planPick then
+        local picked = selectedPlan and TB.RunPlanTitle(selectedPlan) or "Auto (lead bot's dungeon)"
+        tab.planPick:SetText("Plan: " .. picked)
+    end
 end
 
 function TB.RefreshRunWindow()
@@ -1195,7 +1432,9 @@ function TB.RefreshRunWindow()
     TB.SetColorTexture(win.runLamp, r, g, b, 1)
     local stateWord = st.state == "none" and "No run"
         or string.gsub(st.state or "none", "^%l", string.upper)
-    win.runState:SetText((st.plan or "-") .. " · " .. stateWord)
+    local planText = (st.plan and st.plan ~= "") and st.plan or "-"
+    if planText ~= "-" then planText = TB.RunPlanTitle(planText) end
+    win.runState:SetText(planText .. " · " .. stateWord)
     if (st.steps or 0) > 0 then
         win.runStep:SetText("Step " .. tostring(st.step or 0) .. " of " .. tostring(st.steps))
         local frac = (st.step or 0) / st.steps
@@ -1220,17 +1459,38 @@ function TB.RefreshRunWindow()
     -- running, Resume/Skip only with a live run, Stop while one goes.
     local live = st.state == "running" or st.state == "paused"
     local running = st.state == "running"
-    if live then win.start:Disable() else win.start:Enable() end
+    if live then
+        win.start:Disable()
+        TB.SetDisabledReason(win.start, "A run is already in progress.")
+    else
+        win.start:Enable()
+        TB.SetDisabledReason(win.start, nil)
+    end
     if running then
         win.pause:Show()
         win.resume:Hide()
         win.pause:Enable()
+        TB.SetDisabledReason(win.pause, nil)
+        TB.SetDisabledReason(win.resume, nil)
     else
         win.pause:Hide()
         win.resume:Show()
-        if st.state == "paused" then win.resume:Enable() else win.resume:Disable() end
+        if st.state == "paused" then
+            win.resume:Enable()
+            TB.SetDisabledReason(win.resume, nil)
+        else
+            win.resume:Disable()
+            TB.SetDisabledReason(win.resume, "The run is not paused.")
+        end
+        TB.SetDisabledReason(win.pause, nil)
     end
-    if live then win.skip:Enable() else win.skip:Disable() end
+    if live then
+        win.skip:Enable()
+        TB.SetDisabledReason(win.skip, nil)
+    else
+        win.skip:Disable()
+        TB.SetDisabledReason(win.skip, "Start a run first.")
+    end
     win.feedback:SetText(feedback and feedback.text or "|cff9d9d9dClick a button: the server's answer shows here.|r")
     -- The raid bind's layout: one compact line once the server applied it.
     -- (A FontString takes no tooltip: the Bind-raid button explains the line.)
@@ -1244,24 +1504,37 @@ function TB.RefreshRunWindow()
         win.layout:SetText("")
     end
     local playerLed = runMode == "player"
-    -- Switch look: the picked mode is framed and lit, the other one dimmed.
-    win.modeBot:SetText(playerLed and "|cff8a8a8aBots lead|r" or "|cffffffffBots lead|r")
-    win.modeYou:SetText(playerLed and "|cffffffffI lead|r" or "|cff8a8a8aI lead|r")
+    -- Switch look: the picked mode is framed and lit, the other one muted.
+    local offColor = live and "|cff858585" or "|cffd8d3c8"
+    win.modeBot:SetText(playerLed and (offColor .. "Bots lead|r") or "|cffffffffBots lead|r")
+    win.modeYou:SetText(playerLed and "|cffffffffI lead|r" or (offColor .. "I lead|r"))
     TB.SetButtonActive(win.modeBot, not playerLed)
     TB.SetButtonActive(win.modeYou, playerLed)
-    if live then win.modeBot:Disable(); win.modeYou:Disable()
-    else win.modeBot:Enable(); win.modeYou:Enable() end
+    if live then
+        win.modeBot:Disable(); win.modeYou:Disable()
+        TB.SetDisabledReason(win.modeBot, "Stop the run to change leadership.")
+        TB.SetDisabledReason(win.modeYou, "Stop the run to change leadership.")
+    else
+        win.modeBot:Enable(); win.modeYou:Enable()
+        TB.SetDisabledReason(win.modeBot, nil)
+        TB.SetDisabledReason(win.modeYou, nil)
+    end
     if playerLed then
         win.modeHint:SetText("You lead; bots pull near you. Best for tanks.")
         win.bindHint:SetText("Start binds your party. Target = puller.")
         win.bind:Disable()
-        win.bindRaid:Disable()
+        TB.SetDisabledReason(win.bind, "Your lead style has no lead bot to bind.")
         win.warn:SetText("Your orders never pause the run.")
     else
         win.modeHint:SetText("A bot tank leads. Best for healers and DPS.")
-        win.bindHint:SetText("Bind: party. Bind raid: main tank.")
-        win.bind:Enable()
-        win.bindRaid:Enable()
+        win.bindHint:SetText("Target the tank bot, then Bind.")
+        if live then
+            win.bind:Disable()
+            TB.SetDisabledReason(win.bind, "Stop the run before binding another party.")
+        else
+            win.bind:Enable()
+            TB.SetDisabledReason(win.bind, nil)
+        end
         win.warn:SetText("Your orders pause the run until Resume.")
     end
     -- The checkbox mirrors the flag Start reads; a live run and the player
@@ -1269,12 +1542,20 @@ function TB.RefreshRunWindow()
     if win.untilBoss.SetChecked then win.untilBoss:SetChecked(stopBeforeBoss) end
     if live or playerLed then
         win.untilBoss:Disable()
+        TB.SetDisabledReason(win.untilBoss, live and "Stop the run to change this." or "Not used in player-led mode.")
         win.untilLabel:SetText("|cff8a8a8aStop before boss|r")
     else
         win.untilBoss:Enable()
+        TB.SetDisabledReason(win.untilBoss, nil)
         win.untilLabel:SetText(stopBeforeBoss and "Stop before boss: on" or "Stop before boss")
     end
-    if live then win.stop:Enable() else win.stop:Disable() end
+    if live then
+        win.stop:Enable()
+        TB.SetDisabledReason(win.stop, nil)
+    else
+        win.stop:Disable()
+        TB.SetDisabledReason(win.stop, "There is no run to stop.")
+    end
 end
 
 function TB.OpenRunWindow()
@@ -1339,6 +1620,7 @@ end
 function TB.CloseRunWindow()
     plansPending = false
     if win then win:Hide() end
+    if TB.RefreshRunTab then TB.RefreshRunTab() end
 end
 
 -- The capability can disappear mid-session (a restart with the feature

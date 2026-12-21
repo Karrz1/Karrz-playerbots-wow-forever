@@ -652,6 +652,9 @@ struct PositionUpdateInfo
     bool Turned = false;
 };
 
+// Classic 1.60 (vanilla): out of combat health per 2 second tick from spirit, by unit class (StatSystem.cpp)
+float ClassicOCTRegenHPFromSpirit(uint8 unitClass, float spirit);
+
 // delay time next attack to prevent client attack animation problems
 #define ATTACK_DISPLAY_DELAY 200
 #define MAX_PLAYER_STEALTH_DETECT_RANGE 30.0f               // max distance for detection targets by player

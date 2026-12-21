@@ -296,7 +296,7 @@ std::vector<Catalog::Entry> const& KoreanEntries()
         { "Talents: that code has more talent trees than my class.", "특성: 그 코드는 내 직업보다 특성 트리가 많아요." },
         { "Talents: that code has more talents in a tree than my class has, is it from the Forever calculator?", "특성: 그 코드는 트리 하나에 내 직업보다 특성이 많아요, Forever 계산기 맞아요?" },
         { "Talents: that code puts more points in a talent than it has ranks, is it from the Forever calculator?", "특성: 그 코드는 특성의 단계보다 포인트를 더 넣었어요, Forever 계산기 맞아요?" },
-        { "Talents: that build spends more than 51 points.", "특성: 그 빌드는 51포인트를 넘게 써요." },
+        { "Talents: that build spends more points than a level 60 character has.", "특성: 그 빌드는 60레벨 캐릭터가 가진 포인트보다 많이 써요." },
         { "Talents: that build puts points in a row that isn't open yet (5 points per row above it).", "특성: 그 빌드는 아직 열리지 않은 줄에 포인트를 넣었어요 (위 줄마다 5포인트)." },
         { "Pet: hunter and warlock only.", "소환수: 사냥꾼과 흑마법사만." },
         { "Pet: on, I call it again when we rest.", "소환수: 켜짐, 다음 휴식 때 다시 불러요." },

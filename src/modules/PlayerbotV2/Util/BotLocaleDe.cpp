@@ -296,7 +296,7 @@ std::vector<Catalog::Entry> const& GermanEntries()
         { "Talents: that code has more talent trees than my class.", "Talente: der Code hat mehr Talentbäume als meine Klasse." },
         { "Talents: that code has more talents in a tree than my class has, is it from the Forever calculator?", "Talente: der Code hat mehr Talente in einem Baum als meine Klasse, ist der vom Forever-Rechner?" },
         { "Talents: that code puts more points in a talent than it has ranks, is it from the Forever calculator?", "Talente: der Code steckt mehr Punkte in ein Talent, als es Ränge hat, ist der vom Forever-Rechner?" },
-        { "Talents: that build spends more than 51 points.", "Talente: die Skillung verteilt mehr als 51 Punkte." },
+        { "Talents: that build spends more points than a level 60 character has.", "Talente: die Skillung verteilt mehr Punkte, als ein Charakter auf Stufe 60 hat." },
         { "Talents: that build puts points in a row that isn't open yet (5 points per row above it).", "Talente: die Skillung setzt Punkte in eine Reihe, die noch nicht offen ist (5 Punkte pro Reihe darüber)." },
         { "Pet: hunter and warlock only.", "Pet: nur Jäger und Hexenmeister." },
         { "Pet: on, I call it again when we rest.", "Pet: an, ich rufe es bei der nächsten Pause wieder." },

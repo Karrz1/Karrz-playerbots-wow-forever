@@ -3,6 +3,26 @@ local TB = TortoiseBots
 local C = TB.C
 
 -- strings
+-- Disabled controls carry a player-facing reason; their tooltip shows it
+-- while they are disabled instead of the normal help text.
+function TB.SetDisabledReason(control, reason)
+    if not control then return end
+    if reason and reason ~= "" then
+        control._tbDisabledReason = reason
+    else
+        control._tbDisabledReason = nil
+    end
+    if control.SetMotionScriptsWhileDisabled then control:SetMotionScriptsWhileDisabled(true) end
+end
+
+function TB.DisabledReason(control)
+    if not control then return nil end
+    if control.IsEnabled and control:IsEnabled() then return nil end
+    local reason = control._tbDisabledReason
+    if reason and reason ~= "" then return reason end
+    return nil
+end
+
 function TB.Trim(s)
     if _G.issecretvalue and _G.issecretvalue(s) then return "" end
     s = s or ""
@@ -136,8 +156,16 @@ end
 -- picked (filled) or primary (outlined), so it still means something.
 local BUTTON_FILL = { 0.135, 0.14, 0.155, 1 }
 local BUTTON_EDGE = { 0.27, 0.27, 0.29, 1 }
-local ACTIVE_FILL = { 0.62, 0.45, 0.13, 1 }
+local ACTIVE_FILL = { 0.34, 0.24, 0.06, 1 }
 local ACTIVE_EDGE = { 0.98, 0.78, 0.36, 1 }
+local WAITING_EDGE = { 0.42, 0.34, 0.18, 1 }
+-- Pending uses a cool blue: gold stays reserved for active/primary controls.
+local FEEDBACK_COLORS = {
+    waiting = { fill = { 0.08, 0.17, 0.26, 1 }, edge = { 0.35, 0.78, 1.00, 1 } },
+    ok = { fill = { 0.07, 0.24, 0.11, 1 }, edge = { 0.30, 0.90, 0.45, 1 } },
+    error = { fill = { 0.28, 0.08, 0.07, 1 }, edge = { 1.00, 0.34, 0.28, 1 } },
+}
+TB.FEEDBACK_COLORS = FEEDBACK_COLORS
 -- Modes (formations, stances, filters) are outlined; actions are solid.
 local MODE_FILL = { 0.075, 0.078, 0.088, 0.95 }
 local MODE_EDGE = { 0.22, 0.22, 0.235, 1 }
@@ -169,8 +197,36 @@ function TB.PaintButton(button)
         end
         return
     end
-    if button.isActive then paint(button, ACTIVE_FILL, ACTIVE_EDGE)
-    elseif button.flatDisabled then paint(button, DISABLED_FILL, DISABLED_EDGE)
+    if button.isNavItem then
+        local blocked = button.contextDisabled and true or false
+        local open = not blocked and (button.isActive or button.flatDisabled)
+        local a = C.COLOR.accent
+        button:SetBackdropColor(a[1], a[2], a[3], open and 0.16 or 0)
+        button:SetBackdropBorderColor(a[1], a[2], a[3], open and 0.35 or 0)
+        if button.navBar then if open then button.navBar:Show() else button.navBar:Hide() end end
+        if button.sheen then button.sheen:SetVertexColor(1, 1, 1, 0) end
+        if button.navLabel then
+            if blocked then button.navLabel:SetTextColor(0.47, 0.46, 0.43)
+            elseif open then button.navLabel:SetTextColor(1, 0.94, 0.80)
+            else button.navLabel:SetTextColor(0.72, 0.70, 0.65) end
+        end
+        if button.navIcon and button.navIcon.SetAlpha then
+            button.navIcon:SetAlpha(blocked and 0.32 or (open and 1 or 0.72))
+        end
+        return
+    end
+    local feedback = button.feedbackState and FEEDBACK_COLORS[button.feedbackState]
+    if feedback then
+        paint(button, feedback.fill, feedback.edge)
+    elseif button.flatDisabled and button._foreverWaiting then
+        paint(button, { 0.08, 0.08, 0.095, 0.92 }, WAITING_EDGE)
+    elseif button.flatDisabled and button.isActive and button.flatKind == "mode" and not button._foreverMarked then
+        -- A locked mode switch keeps a muted gold fill so the picked side
+        -- stays readable while the run locks the choice.
+        paint(button, { 0.22, 0.16, 0.05, 0.92 }, { 0.65, 0.50, 0.22, 1 })
+    elseif button.flatDisabled then
+        paint(button, DISABLED_FILL, DISABLED_EDGE)
+    elseif button.isActive then paint(button, ACTIVE_FILL, ACTIVE_EDGE)
     elseif button.flatKind == "mode" then paint(button, MODE_FILL, MODE_EDGE)
     elseif button.flatKind == "primary" then paint(button, PRIMARY_FILL, PRIMARY_EDGE)
     elseif button.flatKind == "danger" then paint(button, DANGER_FILL, DANGER_EDGE)
@@ -178,7 +234,14 @@ function TB.PaintButton(button)
     -- On 1.12 a texture's SetAlpha replaces its vertex alpha, so the sheen
     -- strength is set here only, never through SetAlpha.
     if button.sheen then
-        button.sheen:SetVertexColor(1, 1, 1, (button.flatDisabled and not button.isActive) and 0.02 or SHEEN_ALPHA)
+        button.sheen:SetVertexColor(1, 1, 1, button.flatDisabled and 0.02 or SHEEN_ALPHA)
+    end
+    if button.SetDisabledTextColor then
+        if button.flatDisabled and button.isActive and button.flatKind == "mode" then
+            button:SetDisabledTextColor(1, 0.94, 0.80)
+        elseif button.flatKind == "mode" then
+            button:SetDisabledTextColor(0.62, 0.60, 0.56)
+        end
     end
 end
 
@@ -209,12 +272,13 @@ function TB.SetButtonFont(button)
         return
     end
     if button.SetTextColor then button:SetTextColor(0.93, 0.91, 0.86) end
-    if button.SetDisabledTextColor then button:SetDisabledTextColor(0.40, 0.40, 0.40) end
+    if button.SetDisabledTextColor then button:SetDisabledTextColor(0.52, 0.52, 0.52) end
     if button.SetHighlightTextColor then button:SetHighlightTextColor(1, 1, 1) end
 end
 
 function TB.StyleButton(button, kind)
     if not button or not button.GetNormalTexture then return button end
+    if button.SetMotionScriptsWhileDisabled then button:SetMotionScriptsWhileDisabled(true) end
     local c = C.COLOR
     for _, get in ipairs({ "GetNormalTexture", "GetPushedTexture", "GetDisabledTexture" }) do
         local tex = button[get](button)
@@ -266,19 +330,143 @@ end
 -- icons by the same intent.
 TB.actionFeedback = TB.actionFeedback or {}
 
--- Normalises a command tail to the button intent it came from. Strategy,
--- command, formation and roster verbs never start an "action" command, so
--- only action replies clear the state below.
+local function stripBotCountSuffix(text)
+    return TB.Trim(string.gsub(text or "", "%s*%(%d+%s+bot%(s%)%)%s*$", ""))
+end
+
+-- Normalises a command payload, ACK intent, or an already canonical key to
+-- the control feedback key. Every write and lookup goes through here so a
+-- button and its server reply always meet on the same key.
 function TB.ActionFeedbackKey(text)
     if not text then return nil end
-    local rest = TB.Trim(string.gsub(text, "^%s*action%s+", ""))
-    rest = TB.Trim(rest)
+    local trimmed = TB.Trim(text)
+    if trimmed == "" then return nil end
+    local lower = string.lower(trimmed)
+
+    -- Canonical internal keys pass through (and re-normalise their target).
+    if string.sub(lower, 1, 6) == "quest:" then return lower end
+    if string.sub(lower, 1, 6) == "equip:" then
+        local bot = TB.Trim(string.sub(trimmed, 7))
+        return "equip:" .. (TB.NormalizeName(bot) or string.lower(bot))
+    end
+    if string.sub(lower, 1, 5) == "role:" then
+        local rest = TB.Trim(string.sub(trimmed, 6))
+        local target, token = string.match(rest, "^([^:]+):(.+)$")
+        if target and token then
+            if string.lower(target) == "self" then return "role:self:" .. string.lower(token) end
+            return "role:" .. (TB.NormalizeName(target) or target) .. ":" .. string.lower(token)
+        end
+        if string.lower(rest) == "self" then return "role:self" end
+        return "role:" .. (TB.NormalizeName(rest) or rest)
+    end
+    if string.sub(lower, 1, 9) == "behavior:" then
+        local bot, key = string.match(string.sub(trimmed, 10), "^([^:]+):(.+)$")
+        if bot and key then
+            return "behavior:" .. (TB.NormalizeName(bot) or bot) .. ":" .. string.lower(key)
+        end
+        return lower
+    end
+    if string.sub(lower, 1, 9) == "autogear:" then
+        local bot = TB.Trim(string.sub(trimmed, 10))
+        if bot ~= "" then return "autogear:" .. (TB.NormalizeName(bot) or bot) end
+        return "autogear"
+    end
+    if string.sub(lower, 1, 12) == "maintenance:" then
+        local bot = TB.Trim(string.sub(trimmed, 13))
+        if bot ~= "" then return "maintenance:" .. (TB.NormalizeName(bot) or bot) end
+        return "maintenance"
+    end
+
+    -- Non-action verbs that drive UI controls directly.
+    if string.sub(lower, 1, 4) == "run " or lower == "run"
+        or string.sub(lower, 1, 10) == "commander " or lower == "commander" then
+        local verb, sub = string.match(lower, "^(%S+)%s+(%S+)")
+        if verb and sub then return verb .. " " .. sub end
+        return lower
+    end
+    if string.sub(lower, 1, 9) == "strategy " then
+        local change = string.lower(stripBotCountSuffix(string.sub(trimmed, 10)))
+        change = string.gsub(change, "^[~%+%-]+%s*", "")
+        if change == "" then return nil end
+        return "strategy " .. change
+    end
+    if lower == "formation" then return "formation" end
+    if string.sub(lower, 1, 10) == "formation " then
+        local rest = stripBotCountSuffix(string.sub(trimmed, 11))
+        local _, last = string.match(rest, "^(%S+)%s+(%S+)$")
+        return "formation " .. string.lower(last or rest)
+    end
+    if lower == "totem drop" or lower == "totem party drop" or string.sub(lower, 1, 11) == "totem party" then
+        return "totem party drop"
+    end
+    if lower == "downtime" then return "downtime" end
+    if lower == "hire" or string.sub(lower, 1, 5) == "hire " then return "hire" end
+    if string.sub(lower, 1, 9) == "autogear " or lower == "autogear" then
+        local bot = string.match(trimmed, "^%S+%s+(%S+)")
+        return bot and ("autogear:" .. TB.NormalizeName(bot)) or "autogear"
+    end
+    if string.sub(lower, 1, 12) == "maintenance " or lower == "maintenance" then
+        local bot = string.match(trimmed, "^%S+%s+(%S+)")
+        return bot and ("maintenance:" .. TB.NormalizeName(bot)) or "maintenance"
+    end
+    if string.sub(lower, 1, 9) == "behavior " then
+        local rest = stripBotCountSuffix(string.sub(trimmed, 10))
+        if rest == "" then return nil end
+        local target, key = string.match(rest, "^(%S+)%s+(%S+)")
+        if target then
+            local tl, kl = string.lower(target), string.lower(key)
+            if tl == "party" or tl == "raid" then
+                if TB.PartyToggleKey then
+                    local pk = TB.PartyToggleKey("behavior " .. kl) or TB.PartyToggleKey(kl)
+                    if pk then return pk end
+                end
+                if kl == "spread" then return "spread" end
+                return "behavior " .. tl .. " " .. kl
+            end
+            return "behavior:" .. (TB.NormalizeName(target) or target) .. ":" .. kl
+        end
+        if TB.PartyToggleKey then
+            local pk = TB.PartyToggleKey(rest) or TB.PartyToggleKey("behavior " .. string.lower(rest))
+            if pk then return pk end
+        end
+        return "behavior " .. string.lower(rest)
+    end
+    if string.sub(lower, 1, 5) == "role " then
+        local rest = stripBotCountSuffix(trimmed)
+        local target, token = string.match(rest, "^%S+%s+(%S+)%s*(%S*)")
+        if target then
+            local normTarget = string.lower(target) == "self" and "self"
+                or (TB.NormalizeName(target) or target)
+            if token and token ~= "" then
+                return "role:" .. normTarget .. ":" .. string.lower(token)
+            end
+            return "role:" .. normTarget
+        end
+    end
+    if string.sub(lower, 1, 8) == "command " then
+        local bot, sub = string.match(trimmed, "^%S+%s+(%S+)%s+(.+)$")
+        if bot and sub then
+            local words = string.lower(TB.Trim(sub))
+            if words == "accept" then return "quest:accept" end
+            if words == "share" then return "quest:share" end
+            if words == "d equip upgrades" then
+                return "equip:" .. (TB.NormalizeName(bot) or bot)
+            end
+        end
+    end
+    if string.sub(lower, 1, 5) == "raid " then
+        return lower
+    end
+
+    local rest = TB.Trim(string.gsub(trimmed, "^%s*action%s+", ""))
     if rest == "" then return nil end
     if TB.PartyToggleKey then
         -- Toggle switches answer under their key ("auto cc" -> "autocc",
         -- "aoe on" -> "aoe", "behavior party spread on" -> "spread").
         if TB.PartyToggleKey(rest) then return TB.PartyToggleKey(rest) end
-        local bare = string.gsub(rest, "%s+(on|off|mixed)$", "")
+        local bare = string.gsub(rest, "%s+on$", "")
+        if bare == rest then bare = string.gsub(rest, "%s+off$", "") end
+        if bare == rest then bare = string.gsub(rest, "%s+mixed$", "") end
         if bare ~= rest and TB.PartyToggleKey(bare) then return TB.PartyToggleKey(bare) end
         local _, _, last = string.find(bare, "(%S+)%s*$")
         if last and last ~= bare and TB.PartyToggleKey(last) then return TB.PartyToggleKey(last) end
@@ -293,24 +481,105 @@ function TB.ActionFeedbackKey(text)
     return rest
 end
 
-function TB.NoteActionFeedback(intent, state)
+-- Player-facing label for a feedback key; internal keys never reach the
+-- status line.
+local FEEDBACK_LABELS = {
+    ["strategy kite"] = "Kite",
+    ["strategy mark rti"] = "Auto Mark",
+    ["strategy focus"] = "Focus Fire",
+    ["strategy aoe fear"] = "AoE Fear",
+    ["strategy grind"] = "Grind",
+    ["strategy reset"] = "Reset tactics",
+    spread = "Spread",
+    autocc = "Auto CC",
+    aoe = "AoE",
+    loot = "Loot",
+    sap = "Sap",
+    ["quest:accept"] = "Accept quest",
+    ["quest:share"] = "Share quest",
+    ["totem party drop"] = "Drop totems",
+    downtime = "Downtime",
+    hire = "Hire",
+    formation = "Formation",
+    ["run list"] = "Plans",
+    ["run start"] = "Start",
+    ["run pause"] = "Pause",
+    ["run resume"] = "Resume",
+    ["run skip"] = "Skip",
+    ["run stop"] = "Stop",
+    ["run status"] = "Status",
+    ["commander bind"] = "Bind",
+    ["commander unbind"] = "Unbind",
+    ["commander status"] = "Party status",
+}
+function TB.FeedbackLabel(key)
+    if not key then return "Order" end
+    local text = TB.Trim(tostring(key))
+    if text == "" then return "Order" end
+    local canonical = TB.ActionFeedbackKey(text) or text
+    local fixed = FEEDBACK_LABELS[canonical] or FEEDBACK_LABELS[text]
+    if fixed then return fixed end
+    local def = TB.GetActionDefinition and (TB.GetActionDefinition(canonical) or TB.GetActionDefinition(text))
+    if def and def.label then return def.label end
+    local bkey = string.match(canonical, "^behavior:[^:]+:(.+)$")
+    if bkey then
+        for _, b in ipairs((TB.C and TB.C.BEHAVIORS) or {}) do
+            if b.key == bkey then return b.label end
+        end
+        return bkey
+    end
+    if string.sub(canonical, 1, 6) == "equip:" then return "Equip upgrades" end
+    if string.sub(canonical, 1, 5) == "role:" or canonical == "role" then return "Role" end
+    if string.sub(canonical, 1, 8) == "autogear" then return "AutoGear" end
+    if string.sub(canonical, 1, 11) == "maintenance" then return "Upkeep" end
+    if string.sub(canonical, 1, 9) == "strategy " then
+        local name = string.sub(canonical, 10)
+        return string.upper(string.sub(name, 1, 1)) .. string.sub(name, 2)
+    end
+    if string.sub(canonical, 1, 10) == "formation " then return "Formation" end
+    if string.sub(canonical, 1, 7) == "stance " then return "Stance" end
+    local labels = (TB.C and TB.C.ACTION_LABELS) or {}
+    local label = labels[canonical] or labels[text]
+    if label and not string.find(label, ":", 1, true) then return label end
+    if string.find(canonical, ":", 1, true) then
+        local head = string.match(canonical, "^([^:]+)") or canonical
+        if head == "behavior" then return "Behaviour" end
+        if head == "quest" then return "Quest" end
+        if head == "role" then return "Role" end
+        if head == "equip" then return "Equip upgrades" end
+        if head == "autogear" then return "AutoGear" end
+        if head == "maintenance" then return "Upkeep" end
+        return "Order"
+    end
+    return text
+end
+
+function TB.NoteActionFeedback(intent, state, opts)
     intent = TB.Trim(intent or "")
     if intent == "" then return end
+    intent = TB.ActionFeedbackKey(intent) or intent
     local now = (GetTime and GetTime()) or 0
     local timeout = (TB.C and TB.C.ACTION_TIMEOUT) or 8
+    local flash = (TB.C and TB.C.ACTION_FLASH) or 1.5
     if state == "clear" then
         TB.actionFeedback[intent] = nil
     elseif state == "ok" or state == "error" then
-        TB.actionFeedback[intent] = { state = state, untilAt = now + ((TB.C and TB.C.ACTION_FLASH) or 1.2) }
+        TB.actionFeedback[intent] = { state = state, untilAt = now + flash }
     else
-        TB.actionFeedback[intent] = { state = "waiting", untilAt = now + timeout }
+        -- A queued command has not reached the server yet, so its reply
+        -- timeout starts only once it is actually sent.
+        local untilAt = (opts and opts.defer) and math.huge or (now + timeout)
+        TB.actionFeedback[intent] = { state = "waiting", untilAt = untilAt }
     end
     if TB.PaintActionFeedback then TB.PaintActionFeedback(intent) end
+    if TB.RefreshMiniBar then TB.RefreshMiniBar() end
 end
 
 -- True while the waiting / flash look still applies; expired entries read
 -- as cleared so a missed answer cannot stick a button.
 function TB.ActionFeedbackState(intent)
+    if not intent then return nil end
+    intent = TB.ActionFeedbackKey(intent) or intent
     local entry = intent and TB.actionFeedback[intent] or nil
     if not entry then return nil end
     local now = (GetTime and GetTime()) or 0
@@ -321,23 +590,69 @@ function TB.ActionFeedbackState(intent)
     return entry.state
 end
 
--- Paints the waiting / answer state onto one Fight/Camp button.
+local function ensureFeedbackPip(button)
+    if not button or button.feedbackPip or not button.CreateTexture then return button and button.feedbackPip end
+    local pip = button:CreateTexture(nil, "OVERLAY")
+    pip:SetWidth(5); pip:SetHeight(5)
+    pip:SetPoint("TOPRIGHT", button, "TOPRIGHT", -3, -3)
+    pip:Hide()
+    button.feedbackPip = pip
+    return pip
+end
+
+-- Paints the waiting / answer state onto any control button.
 function TB.SetButtonFeedback(button, state)
     if not button or not button.SetBackdropColor then return end
     button.feedbackState = state
-    if state == "waiting" then
-        button:SetBackdropColor(0.21, 0.16, 0.065, 1)
-        button:SetBackdropBorderColor(0.72, 0.54, 0.20, 1)
-    elseif state == "ok" then
-        button:SetBackdropColor(0.07, 0.20, 0.10, 1)
-        button:SetBackdropBorderColor(0.30, 0.90, 0.45, 1)
-    elseif state == "error" then
-        button:SetBackdropColor(0.22, 0.08, 0.07, 1)
-        button:SetBackdropBorderColor(1.00, 0.34, 0.28, 1)
+    local pip = (state == "waiting" or state == "ok" or state == "error") and ensureFeedbackPip(button) or button.feedbackPip
+    local colors = FEEDBACK_COLORS[state]
+    if colors then
+        paint(button, colors.fill, colors.edge)
+        if pip then TB.SetColorTexture(pip, colors.edge[1], colors.edge[2], colors.edge[3], 1); pip:Show() end
     else
         button.feedbackState = nil
+        if pip then pip:Hide() end
         TB.PaintButton(button)
     end
+end
+
+-- Left-rail vertical navigation button with icon, label, and active gold bar.
+function TB.StyleNavItem(button, iconPath, label)
+    if not button then return button end
+    button.isNavItem = true
+    button.smallLabel = true
+    TB.StyleButton(button)
+    local hl = button.GetHighlightTexture and button:GetHighlightTexture()
+    if hl then TB.SetColorTexture(hl, 1, 1, 1, 0.06) end
+    if not button.navBar and button.CreateTexture then
+        local bar = button:CreateTexture(nil, "OVERLAY")
+        local a = C.COLOR.accentHi
+        TB.SetColorTexture(bar, a[1], a[2], a[3], 1)
+        bar:SetPoint("TOPLEFT", button, "TOPLEFT", 1, -3)
+        bar:SetPoint("BOTTOMLEFT", button, "BOTTOMLEFT", 1, 3)
+        bar:SetWidth(3)
+        bar:Hide()
+        button.navBar = bar
+    end
+    if iconPath and not button.navIcon and button.CreateTexture then
+        local ic = button:CreateTexture(nil, "ARTWORK")
+        ic:SetWidth(15); ic:SetHeight(15)
+        ic:SetPoint("LEFT", button, "LEFT", 8, 0)
+        ic:SetTexture(iconPath)
+        ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        button.navIcon = ic
+    end
+    if label and not button.navLabel and button.CreateFontString then
+        local fs = button:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetPoint("LEFT", button, "LEFT", iconPath and 26 or 10, 0)
+        fs:SetPoint("RIGHT", button, "RIGHT", -6, 0)
+        fs:SetJustifyH("LEFT")
+        fs:SetText(label)
+        button.navLabel = fs
+        button.text = fs
+    end
+    TB.PaintButton(button)
+    return button
 end
 
 -- A panel button as a tab: the window code keeps opening tabs with
@@ -370,7 +685,7 @@ function TB.SetButtonActive(button, active)
     if not button or not button.SetBackdropColor then return end
     button.isActive = active and true or false
     TB.PaintButton(button)
-    if button.actionIntent and button.feedbackState and TB.SetButtonFeedback then
+    if (button.actionIntent or button.feedbackKey) and button.feedbackState and TB.SetButtonFeedback then
         TB.SetButtonFeedback(button, button.feedbackState)
     end
 end
@@ -417,7 +732,7 @@ end
 
 -- InputBoxTemplate's three-piece art becomes one flat well with an inner
 -- text margin. With a placeholder, a muted hint shows while it is empty.
-function TB.StyleEditBox(box, placeholder)
+function TB.StyleEditBox(box, placeholder, noSearch)
     if not box then return box end
     local name = box.GetName and box:GetName()
     if name then
@@ -435,16 +750,18 @@ function TB.StyleEditBox(box, placeholder)
     if box.SetBackdrop then
         TB.ApplySurface(box, "input")
     end
-    if box.SetTextInsets then box:SetTextInsets(placeholder and 18 or 6, 6, 0, 0) end
+    if box.SetTextInsets then box:SetTextInsets((placeholder and not noSearch) and 18 or 6, 6, 0, 0) end
     if box.SetTextColor then box:SetTextColor(0.93, 0.91, 0.86) end
     if placeholder and box.CreateFontString then
-        local icon = box:CreateTexture(nil, "ARTWORK")
-        if not TB.SetMediaTexture(icon, "search") then icon:Hide() end
-        icon:SetWidth(12); icon:SetHeight(12)
-        icon:SetPoint("LEFT", box, "LEFT", 4, 0)
-        icon:SetVertexColor(0.55, 0.54, 0.52, 1)
+        if not noSearch then
+            local icon = box:CreateTexture(nil, "ARTWORK")
+            if not TB.SetMediaTexture(icon, "search") then icon:Hide() end
+            icon:SetWidth(12); icon:SetHeight(12)
+            icon:SetPoint("LEFT", box, "LEFT", 4, 0)
+            icon:SetVertexColor(0.55, 0.54, 0.52, 1)
+        end
         local hint = box:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-        hint:SetPoint("LEFT", box, "LEFT", 19, 0)
+        hint:SetPoint("LEFT", box, "LEFT", noSearch and 6 or 19, 0)
         hint:SetText(placeholder)
         hint:SetJustifyH("LEFT")
         box.placeholder = hint
@@ -897,6 +1214,17 @@ function TB.Roles.SetPlayerRole(role)
     return true
 end
 
+function TB.Roles.GetSentRoleToken(botName, roleDef)
+    if not roleDef then return nil end
+    if not botName or string.lower(botName) == "self" then
+        return TB.Roles.GetPlayerRoleToken(roleDef.id)
+    end
+    if TB.Forever and not TB.Forever.Native("role " .. botName .. " tank") then
+        return TB.Roles.GetPlayerRoleToken(roleDef.id)
+    end
+    return roleDef.spec or roleDef.id
+end
+
 function TB.Roles.SetBotRole(botName, role, classId)
     local roleDef = type(role) == "table" and role or TB.Roles.FindRole(classId, role)
     if not roleDef or not botName then return false end
@@ -909,9 +1237,7 @@ function TB.Roles.SetBotRole(botName, role, classId)
 
     -- The server rebuilds the whole kit for the spec, off-spec default
     -- included; the bot's behaviour switches go back to their defaults.
-    local roleToken = (TB.Forever and not TB.Forever.Native("role " .. botName .. " tank"))
-        and TB.Roles.GetPlayerRoleToken(roleDef.id)
-        or (roleDef.spec or roleDef.id)
+    local roleToken = TB.Roles.GetSentRoleToken(botName, roleDef)
     TB.SendBotCommand("role " .. botName .. " " .. roleToken)
     if TB.Print then TB.Print(botName .. " role set to " .. roleDef.label) end
     return true

@@ -50,7 +50,7 @@ function TB.SetChoices(name, snapshot)
     choices[name] = snapshot
     refreshAfterAck[name] = nil
     if TB.RefreshBotPanel then TB.RefreshBotPanel() end
-    if TB.RefreshBots then TB.RefreshBots() end
+    if TB.RefreshBotViews then TB.RefreshBotViews() end
 end
 
 function TB.ClearChoices(name)
@@ -251,7 +251,7 @@ end
 -- ── panel block ─────────────────────────────────────────────────────────────
 local ROW_H = 20
 local ROW_STEP = 22
-local PANEL_W = 330
+local PANEL_W = (C and C.BOT_PANEL_W) or 364
 local MAX_CHOICES = 4
 local block
 
@@ -285,15 +285,27 @@ function TB.CreateChoiceBlock(panel, parent)
     panel.choiceBlock = block
 end
 
-local function setEnabled(button, on)
-    if on then button:Enable() else button:Disable() end
+local function setEnabled(button, on, reason)
+    if on then
+        button:Enable()
+        if TB.SetDisabledReason then TB.SetDisabledReason(button, nil) end
+    else
+        button:Disable()
+        if TB.SetDisabledReason then TB.SetDisabledReason(button, reason or "Waiting for the bot's choices.") end
+    end
 end
 
 local function setTooltip(button, title, lines)
     button:SetScript("OnEnter", function(self, motion)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title)
-        for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.65, 0.65, 0.65, 1) end
+        else
+            GameTooltip:SetText(title)
+            for _, line in ipairs(lines or {}) do GameTooltip:AddLine(line, 0.9, 0.9, 0.9, 1) end
+        end
         GameTooltip:Show()
     end)
     button:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
@@ -323,7 +335,7 @@ function TB.RenderChoiceBlock(bot, classId, top)
                 "Click to pick the " .. string.lower(TB.ChoiceKindLabel(kind)) .. " this bot uses.",
                 "Auto lets the bot decide.",
             })
-            setEnabled(b, snapshot)
+            setEnabled(b, snapshot, "Waiting for the bot's choices.")
             b:Show()
             visibleCount = visibleCount + 1
         else

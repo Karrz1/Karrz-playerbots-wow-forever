@@ -87,6 +87,37 @@ function TB.RaidCount()
     return 0
 end
 
+function TB.IsInRaid()
+    if _G.IsInRaid then return _G.IsInRaid() and true or false end
+    return TB.RaidCount() > 0
+end
+
+function TB.IsGroupLeader()
+    if _G.UnitIsGroupLeader then return _G.UnitIsGroupLeader("player") and true or false end
+    if TB.IsInRaid() then
+        return _G.IsRaidLeader and (_G.IsRaidLeader() and true or false) or false
+    end
+    if _G.IsPartyLeader then return _G.IsPartyLeader() and true or false end
+    return false
+end
+
+function TB.ConvertToRaid()
+    if _G.C_PartyInfo and _G.C_PartyInfo.ConvertToRaid then
+        local ok = pcall(_G.C_PartyInfo.ConvertToRaid)
+        return ok
+    end
+    if _G.ConvertToRaid then
+        local ok = pcall(_G.ConvertToRaid)
+        return ok
+    end
+    return false
+end
+
+function TB.IsUnitVisible(unit)
+    if _G.UnitIsVisible then return _G.UnitIsVisible(unit) and true or false end
+    return true
+end
+
 -- What the client actually offers, for the features that must disable
 -- themselves instead of half-working (mail attach, bag scans). Looked up on
 -- every call: the mocked harness defines the legacy globals after the addon loads.

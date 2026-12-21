@@ -375,7 +375,7 @@ function TB.RefreshVault()
         or (TB.GetClaimedEntry and TB.GetClaimedEntry(currentBot)) or nil
     local classId = entry and entry.classId
     local col = (TB.GetClassColor and TB.GetClassColor(classId)) or color("gold")
-    vault.nameText:SetText(currentBot or "")
+    vault.nameText:SetText((currentBot or "") .. " — Bank & Mail")
     vault.nameText:SetTextColor(col[1], col[2], col[3])
     local v = vaults[currentBot]
     local list = renderRows()

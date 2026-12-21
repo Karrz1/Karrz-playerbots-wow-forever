@@ -6,7 +6,7 @@ TortoiseBots = TortoiseBots or {}
 local TB = TortoiseBots
 TB.C = TB.C or {}
 
-TB.C.VERSION = "1.0.4"
+TB.C.VERSION = "1.2.0"
 
 -- Author credit shown in the window header, the load message and /tbfm help.
 -- Forks and repacks must keep it (see README "Credit").
@@ -20,20 +20,25 @@ TB.C.SOURCE_URL = "https://gitlab.com/tortoisebots/TortoiseBotsForeverManager"
 TB.C.PROTOCOL = 1
 TB.C.MIN_MODULE_PROTOCOL = 0
 
--- Panel geometry — compact Vanilla-safe control plane.
-TB.C.PANEL_W = 500
-TB.C.PANEL_H = 476
+-- Panel geometry — spacious control plane with left navigation rail.
+TB.C.PANEL_W = 700
+TB.C.PANEL_H = 520
+TB.C.BOT_PANEL_W = 364
+TB.C.NAV_W   = 112
+TB.C.NAV_COLLAPSED_W = 40
+TB.C.NAV_ROW_H = 22
 TB.C.ROW_H   = 28
-TB.C.ROW_N   = 8
-TB.C.PAD     = 10  -- outer margin
+TB.C.ROW_N   = 9
+TB.C.PAD     = 12  -- outer margin
 TB.C.GAP_S   = 8   -- section gap
 TB.C.GAP_BTN = 4   -- button gap
 
--- Column widths for the snapshot roster. The last-location column is allowed
--- to collapse in UI.lua when a server row has no location metadata.
-TB.C.ROSTER_NAME_W = 112
-TB.C.ROSTER_CLASS_W = 70
-TB.C.ROSTER_STATUS_W = 138
+-- Column widths for the snapshot roster. The last-location column expands
+-- inside the wider content pane so zone names stay legible.
+TB.C.ROSTER_NAME_W = 114
+TB.C.ROSTER_CLASS_W = 72
+TB.C.ROSTER_STATUS_W = 144
+TB.C.ROSTER_LOC_W = 114
 
 TB.C.CLASS_NAMES = {
     [1] = "Warrior",
@@ -146,11 +151,11 @@ TB.C.ACTION_DEFINITIONS = {
     {
         id = "engage",
         intent = "engage",
-        label = "My pull",
+        label = "Self pull",
         section = "pull",
         cap = "engage",
         icon = "Interface\\Icons\\Ability_Warrior_Charge",
-        tip = "Bots hold fire until your pull reaches them (or a few seconds after you enter combat): you tank, they join.",
+        tip = "You pull the mob yourself: bots hold fire until your pull reaches them (or a few seconds after you enter combat).",
     },
     {
         id = "pullback",
@@ -227,7 +232,7 @@ TB.C.ACTION_DEFINITIONS = {
     {
         id = "free",
         intent = "free",
-        label = "Free",
+        label = "Roam",
         section = "move",
         icon = "Interface\\Icons\\Spell_Nature_Swiftness",
         tip = "Bots leave their guard posts and move freely again.",
@@ -235,11 +240,11 @@ TB.C.ACTION_DEFINITIONS = {
     {
         id = "use",
         intent = "use",
-        label = "Use",
+        label = "Interact",
         section = "move",
         cap = "use-object",
         icon = "Interface\\Icons\\INV_Misc_Gear_01",
-        tip = "Stand next to a lever, door or chest: the bot walks over and uses it.",
+        tip = "Stand next to a lever, door, or chest: the bot walks over and interacts with it.",
     },
 
     -- Combat stances (Fight MOVE card pills)
@@ -440,8 +445,18 @@ TB.C.ACTION_DEFINITIONS = {
         label = "Drop totems",
         section = "rest",
         totem = true,
+        cap = "totem",
         icon = "Interface\\Icons\\Spell_Nature_StoneClawTotem",
         tip = "Shaman bots drop their configured totems now.",
+    },
+    {
+        id = "raidReady",
+        intent = "raid ready",
+        label = "Raid ready",
+        section = "rest",
+        custom = true,
+        icon = "Interface\\Icons\\INV_Misc_Horn_02",
+        tip = "Prepare your own bots for a raid: invite online bots, convert party to raid, summon far bots, apply formation/layout, and run a ready check. Click again while running to cancel.",
     },
     {
         id = "grind",
@@ -486,9 +501,6 @@ TB.C.ACTION_LABELS = {
     ["raid status"]        = "Raid status",
     ["raid tankface"]      = "Tank face",
     ["raid douse"]         = "Douse runes",
-    ["raid custom status"] = "Custom tactics",
-    ["raid custom on"]     = "Custom tactics on",
-    ["raid custom off"]    = "Custom tactics off",
     ["item equip"]         = "Equip",
     ["item unequip"]       = "Unequip",
     ["item give"]          = "Give",
@@ -511,7 +523,6 @@ TB.C.ACTION_LABELS = {
     ["commander bind"]     = "Bind party",
     ["commander unbind"]   = "Unbind party",
     ["commander status"]   = "Party status",
-    ["cmd enter"]          = "Enter dungeon",
     ["run list"]           = "Dungeon plans",
     ["run start"]          = "Run start",
     ["run pause"]          = "Run pause",
@@ -678,6 +689,12 @@ TB.C.ADDON_TRANSPORT = "PARTY"
 
 -- Throttle / poll
 TB.C.SEND_DELAY      = 0.35  -- min seconds between requests ("addon" or ".bot …")
+TB.C.HANDSHAKE_RETRIES = { 2, 5, 15, 60 } -- seconds between handshake retries
+TB.C.HANDSHAKE_TIMEOUT = 15 -- seconds before the status line says the server is not answering
+TB.C.HANDSHAKE_GROUP_DEBOUNCE = 0.5 -- seconds to coalesce group roster updates
+TB.C.HANDSHAKE_CHECK_TIMEOUT = 3 -- seconds without a reply before a periodic poll triggers a resync
+TB.C.POLL_QUEUE_TIMEOUT = 3 -- seconds a queued roster poll waits for the send queue
+TB.C.POLL_RETRY = 2 -- seconds before a failed roster poll is tried again
 TB.C.LIST_THROTTLE   = 5     -- hard throttle for .bot roster
 TB.C.ROSTER_THROTTLE = TB.C.LIST_THROTTLE
 TB.C.POLL_PANEL_IV   = 8     -- poll every N sec while panel open
@@ -687,7 +704,7 @@ TB.C.POLL_AFTER_ADD  = 2.0
 TB.C.ADD_TIMEOUT     = 30    -- seconds without login confirmation
 TB.C.REMOVE_TIMEOUT  = 15    -- seconds without removal confirmation
 TB.C.ACTION_TIMEOUT  = 8     -- seconds for a named action acknowledgement
-TB.C.ACTION_FLASH    = 1.2   -- seconds a green/red answer flash stays on a button
+TB.C.ACTION_FLASH    = 1.5   -- seconds a green/red answer flash stays on a button
 
 -- Adjustable pull timers: DPS delay before pull, join delay before
 -- pullback. Persisted per character in SavedVariables, 0-60 s step 1.
@@ -697,6 +714,7 @@ TB.C.PULL_DELAY_MIN = 0
 TB.C.PULL_DELAY_MAX = 60
 TB.C.INVITE_ACCEPT_TIMEOUT = 20 -- seconds for a sent native invite to become group membership
 TB.C.SUMMON_SETTLE   = 15    -- accepted summon stays visibly pending while teleport completes
+TB.C.RAID_READY_SETTLE = 4   -- seconds to wait after summons before running ready check
 TB.C.POLL_WAIT       = 1.2   -- seconds before reconciling a list snapshot
 TB.C.POLL_NO_REPLY_LIMIT = 2 -- consecutive silent polls before Unknown
 
@@ -761,4 +779,80 @@ TB.C.STATUS = {
 TB.C.FORMATION_IDS = {
     "default", "melee", "queue", "chaos", "circle",
     "line", "shield", "arrow", "near", "far",
+}
+
+-- Server feature flags shown in the Server features panel. Each entry is a
+-- capability the addon gates UI on: when the server does not advertise it
+-- (or its switch is off), the controls are hidden and named here with a
+-- short description and the server setting that enables it.
+TB.C.SERVER_FEATURES = {
+    { id = "hiring", label = "Companion hiring",
+      desc = "Hire temporary companions to fill your party.",
+      unlock = "Turn on: AiPlayerbot.HireEnabled = 1" },
+    { id = "hire-anywhere", label = "Hire anywhere",
+      desc = "Hire companions from anywhere, not only at an inn.",
+      unlock = "Turn on: AiPlayerbot.HireAnywhere = 1" },
+    { id = "hire-raid", label = "Raid hire",
+      desc = "Hire a whole raid of companions in one go.",
+      unlock = "Turn on: TortoiseBots.Raid.Enable = 1 (and HireAnywhere)" },
+    { id = "downtime", label = "Downtime errands",
+      desc = "Send your own alt to train, sell junk and repair.",
+      unlock = "Turn on: TortoiseBots.World.Downtime = 1" },
+    { id = "autogear", label = "AutoGear",
+      desc = "Upgrade your bots' gear from bags and the gear pool.",
+      unlock = "Turn on: AiPlayerbot.OwnedBotAutogearEnabled = 1" },
+    { id = "upkeep", label = "Upkeep",
+      desc = "Restock a bot with food, drink, reagents and repairs.",
+      unlock = "Turn on: AiPlayerbot.OwnedBotMaintenanceEnabled = 1" },
+    { id = "armory", label = "Armory",
+      desc = "See each bot's spec, role, hit, defense and enchant gaps.",
+      unlock = "Ask the server admin." },
+    { id = "loot-log", label = "Loot history",
+      desc = "See what your bots looted and how they rolled.",
+      unlock = "Ask the server admin." },
+    { id = "dungeon-run", label = "Dungeon runs",
+      desc = "Let a bot party clear a dungeon plan on its own.",
+      unlock = "Turn on: AiPlayerbot.DungeonSelfClear = 1" },
+    { id = "dungeon-teleport", label = "Dungeon teleport",
+      desc = "Teleport you and your bots to a dungeon's meeting stone.",
+      unlock = "Turn on: TortoiseBots.Player.DungeonTeleport = 1" },
+    { id = "focus-mark", label = "Focus mark",
+      desc = "Pick the raid mark each bot attacks first.",
+      unlock = "Ask the server admin." },
+    { id = "engage", label = "Engage",
+      desc = "Hold the party while the tank pulls and runs back.",
+      unlock = "Ask the server admin." },
+    { id = "flee", label = "Flee",
+      desc = "Order the party to stop fighting and run after you.",
+      unlock = "Ask the server admin." },
+    { id = "use-object", label = "Use object",
+      desc = "Send a bot to use a nearby quest object.",
+      unlock = "Ask the server admin." },
+    { id = "guild-orders", label = "Guild orders",
+      desc = "Send guild bots to farm, craft or buy items.",
+      unlock = "Ask the server admin." },
+    { id = "professions", label = "Professions",
+      desc = "See each bot's trade skills and recipes.",
+      unlock = "Ask the server admin." },
+    { id = "inventory", label = "Inventory",
+      desc = "See and manage what each bot wears and carries.",
+      unlock = "Ask the server admin." },
+    { id = "choice", label = "Class choices",
+      desc = "Pick a paladin aura, hunter aspect or weapon poison.",
+      unlock = "Ask the server admin." },
+    { id = "totem", label = "Totem sets",
+      desc = "Pick which totems a shaman bot drops.",
+      unlock = "Ask the server admin." },
+    { id = "blessing", label = "Blessings",
+      desc = "Pick paladin blessings for each class and player.",
+      unlock = "Ask the server admin." },
+    { id = "blessing-player", label = "Player blessings",
+      desc = "Set personal blessings for one player.",
+      unlock = "Ask the server admin." },
+    { id = "service", label = "Conjured goods",
+      desc = "Ask a mage or warlock for conjured goods and portals.",
+      unlock = "Ask the server admin." },
+    { id = "pull-seconds", label = "Pull timers",
+      desc = "Set how long the party waits before joining a pull.",
+      unlock = "Ask the server admin." },
 }

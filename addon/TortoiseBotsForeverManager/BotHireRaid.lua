@@ -998,71 +998,77 @@ local function formatMoney(copper)
 end
 
 function TB.CreateHireRaidView(parent)
+    local cw = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552
+    local ch = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_H) or 434
     local rv = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    rv:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -24)
-    rv:SetWidth(480)
-    rv:SetHeight(336)
+    rv:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -26)
+    rv:SetWidth(cw)
+    rv:SetHeight(ch - 26)
     view = rv
 
     -- Setup card
-    local setupCard = TB.UI.CreateCard(rv, "SETUP", 480, 72, { y = 0, line = true })
+    local setupCard = TB.UI.CreateCard(rv, "SETUP", cw, 76, { y = 0, line = true })
     rv.setupCard = setupCard
 
     local sizeLbl = setupCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    sizeLbl:SetPoint("TOPLEFT", setupCard, "TOPLEFT", 8, -24)
+    sizeLbl:SetPoint("TOPLEFT", setupCard, "TOPLEFT", 8, -25)
     sizeLbl:SetText("Size")
     TB.SetTextColor(sizeLbl, color("muted"))
 
-    rv.size20Btn = TB.UI.CreateTogglePill(setupCard, "20-man", 56, 20, {
-        point = "TOPLEFT", relTo = setupCard, relPoint = "TOPLEFT", x = 36, y = -20,
+    rv.size20Btn = TB.UI.CreateTogglePill(setupCard, "20-man", 60, 20, {
+        point = "TOPLEFT", relTo = setupCard, relPoint = "TOPLEFT", x = 38, y = -22,
         onClick = function() TB.SetRaidSize(20) end,
     })
-    rv.size40Btn = TB.UI.CreateTogglePill(setupCard, "40-man", 56, 20, {
-        point = "TOPLEFT", relTo = setupCard, relPoint = "TOPLEFT", x = 92, y = -20,
+    rv.size40Btn = TB.UI.CreateTogglePill(setupCard, "40-man", 60, 20, {
+        point = "TOPLEFT", relTo = setupCard, relPoint = "TOPLEFT", x = 102, y = -22,
         onClick = function() TB.SetRaidSize(40) end,
     })
-    rv.tierBtn = TB.UI.CreateButton(setupCard, "Tier: Standard", 154, 20, {
-        x = 318, y = -20,
+    local tierW = math.floor((cw - 16 - 14) / 3)
+    rv.tierBtn = TB.UI.CreateButton(setupCard, "Tier: Standard", tierW, 22, {
+        x = cw - 8 - tierW, y = -21,
         onClick = function() TB.OpenRaidTierMenu() end,
     })
 
-    rv.setupBtn = TB.UI.CreateButton(setupCard, "Setup: Default 40", 282, 20, {
-        x = 8, y = -45,
+    local rowGap = 6
+    local smallW = 70
+    local setupW = cw - 16 - smallW * 3 - rowGap * 3
+    rv.setupBtn = TB.UI.CreateButton(setupCard, "Setup: Default 40", setupW, 22, {
+        x = 8, y = -47,
         onClick = function() TB.OpenRaidSetupMenu() end,
     })
-    rv.saveBtn = TB.UI.CreateButton(setupCard, "Save as", 60, 20, {
-        x = 294, y = -45,
+    rv.saveBtn = TB.UI.CreateButton(setupCard, "Save as", smallW, 22, {
+        x = 8 + setupW + rowGap, y = -47,
         onClick = function() TB.PromptSaveRaidSetup() end,
     })
-    rv.deleteBtn = TB.UI.CreateButton(setupCard, "Delete", 56, 20, {
-        x = 358, y = -45,
+    rv.deleteBtn = TB.UI.CreateButton(setupCard, "Delete", smallW, 22, {
+        x = 8 + setupW + rowGap + smallW + rowGap, y = -47,
         onClick = function() TB.DeleteRaidSetup() end,
     })
-    rv.resetBtn = TB.UI.CreateButton(setupCard, "Reset", 54, 20, {
-        x = 418, y = -45,
+    rv.resetBtn = TB.UI.CreateButton(setupCard, "Reset", smallW, 22, {
+        x = 8 + setupW + rowGap + (smallW + rowGap) * 2, y = -47,
         onClick = function() TB.ResetRaidSetup() end,
     })
 
     -- Composition card (3 columns + In raid strip)
-    local compCard = TB.UI.CreateCard(rv, "COMPOSITION", 480, 212, { y = -78 })
+    local compCard = TB.UI.CreateCard(rv, "COMPOSITION", cw, 220, { y = -82 })
     rv.compCard = compCard
 
     rv.cols = {}
-    local colW = 152
+    local colW = math.floor((cw - 12 - 12) / 3)
     for cIdx, role in ipairs(ROLES) do
         local col = CreateFrame("Frame", nil, compCard, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        col:SetPoint("TOPLEFT", compCard, "TOPLEFT", 6 + (cIdx - 1) * (colW + 6), -20)
+        col:SetPoint("TOPLEFT", compCard, "TOPLEFT", 6 + (cIdx - 1) * (colW + 6), -22)
         col:SetWidth(colW)
-        col:SetHeight(158)
+        col:SetHeight(164)
         if TB.ApplySurface then TB.ApplySurface(col, "input") end
 
         local head = col:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        head:SetPoint("TOPLEFT", col, "TOPLEFT", 5, -4)
+        head:SetPoint("TOPLEFT", col, "TOPLEFT", 6, -4)
         head:SetText(ROLE_TITLES[role])
         TB.SetTextColor(head, color("title"))
 
         local countFs = col:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        countFs:SetPoint("TOPRIGHT", col, "TOPRIGHT", -5, -4)
+        countFs:SetPoint("TOPRIGHT", col, "TOPRIGHT", -6, -4)
         TB.SetTextColor(countFs, color("muted"))
 
         local rowFrames = {}
@@ -1096,8 +1102,8 @@ function TB.CreateHireRaidView(parent)
             rowFrames[r] = rf
         end
 
-        local addBtn = TB.UI.CreateButton(col, "+ Add " .. role, colW - 6, 18, {
-            x = 3, y = -136,
+        local addBtn = TB.UI.CreateButton(col, "+ Add " .. role, colW - 6, 20, {
+            x = 3, y = -138,
             onClick = function() TB.OpenRaidRowMenu(role, nil) end,
         })
 
@@ -1105,16 +1111,16 @@ function TB.CreateHireRaidView(parent)
     end
 
     local inRaidFs = compCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    inRaidFs:SetPoint("TOPLEFT", compCard, "TOPLEFT", 8, -186)
-    inRaidFs:SetWidth(464)
+    inRaidFs:SetPoint("TOPLEFT", compCard, "TOPLEFT", 8, -194)
+    inRaidFs:SetWidth(cw - 16)
     inRaidFs:SetJustifyH("LEFT")
     TB.SetTextColor(inRaidFs, color("muted"))
     rv.inRaidText = inRaidFs
 
     -- Footer
     local pbarBg = CreateFrame("Frame", nil, rv, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    pbarBg:SetPoint("TOPLEFT", rv, "TOPLEFT", 0, -296)
-    pbarBg:SetWidth(374)
+    pbarBg:SetPoint("TOPLEFT", rv, "TOPLEFT", 0, -308)
+    pbarBg:SetWidth(cw - 16)
     pbarBg:SetHeight(4)
     if TB.ApplySurface then TB.ApplySurface(pbarBg, "input") end
     local pbarFill = pbarBg:CreateTexture(nil, "ARTWORK")
@@ -1127,29 +1133,35 @@ function TB.CreateHireRaidView(parent)
     rv.progressFill = pbarFill
 
     local footLine = rv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    footLine:SetPoint("TOPLEFT", rv, "TOPLEFT", 2, -304)
-    footLine:SetWidth(290)
+    footLine:SetPoint("TOPLEFT", rv, "TOPLEFT", 2, -318)
+    footLine:SetWidth(308)
     footLine:SetJustifyH("LEFT")
     TB.SetTextColor(footLine, color("text"))
     rv.footerText = footLine
 
     local footSub = rv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    footSub:SetPoint("TOPLEFT", rv, "TOPLEFT", 2, -320)
-    footSub:SetWidth(290)
+    footSub:SetPoint("TOPLEFT", rv, "TOPLEFT", 2, -334)
+    footSub:SetWidth(308)
     footSub:SetJustifyH("LEFT")
     TB.SetTextColor(footSub, color("faint"))
     rv.footerSubText = footSub
 
-    rv.fillBtn = TB.UI.CreateButton(rv, "Fill missing", 78, 24, {
-        x = 298, y = -304,
+    local hireW = 114
+    local fillW = 110
+    local fillX = cw - 8 - hireW - 4 - fillW
+    rv.fillBtn = TB.UI.CreateButton(rv, "Fill missing", fillW, 24, {
+        x = fillX, y = -318,
         onClick = function() TB.FillMissingRaidSeats() end,
     })
-    rv.hireRaidBtn = TB.UI.CreateButton(rv, "Hire raid", 98, 24, {
-        x = 382, y = -304,
+    rv.hireRaidBtn = TB.UI.CreateButton(rv, "Hire raid", hireW, 24, {
+        x = fillX + fillW + 4, y = -318,
         onClick = function()
             if raidState.hiring then TB.StopHireRaid() else TB.SendHireRaid() end
         end,
     })
+    rv.hireRaidBtn.flatKind = "primary"
+    rv.hireRaidBtn.feedbackKey = "hire"
+    TB.PaintButton(rv.hireRaidBtn)
 
     rv:Hide()
     return rv
@@ -1170,8 +1182,17 @@ function TB.RefreshHireRaidView()
     view.size40Btn:SetActive(raidState.size == 40)
     if raidState.hiring or info.raidsEnabled == false then
         view.size20Btn:Disable(); view.size40Btn:Disable()
+        local why = raidState.hiring and "A raid hire is already running." or "Raids are off on this server."
+        if TB.SetDisabledReason then
+            TB.SetDisabledReason(view.size20Btn, why)
+            TB.SetDisabledReason(view.size40Btn, why)
+        end
     else
         view.size20Btn:Enable(); view.size40Btn:Enable()
+        if TB.SetDisabledReason then
+            TB.SetDisabledReason(view.size20Btn, nil)
+            TB.SetDisabledReason(view.size40Btn, nil)
+        end
     end
 
     local setupLabel = "Setup: " .. raidState.setupName .. (raidState.dirty and "*" or "")
@@ -1238,7 +1259,8 @@ function TB.RefreshHireRaidView()
         view.progressBg:Show()
         local pct = raidState.plannedCount > 0 and (raidState.hiredCount / raidState.plannedCount) or 0
         if pct > 1 then pct = 1 end
-        view.progressFill:SetWidth(math.max(1, math.floor(372 * pct)))
+        local barW = (view.progressBg.GetWidth and view.progressBg:GetWidth()) or view.progressBg.width or 402
+        view.progressFill:SetWidth(math.max(1, math.floor((barW - 2) * pct)))
         view.footerText:SetText(string.format("%d / %d hired · paid %s",
             raidState.hiredCount, raidState.plannedCount, formatMoney(raidState.paidCopper)))
         view.footerSubText:SetText(raidState.lastStatus or "Hiring...")
@@ -1270,13 +1292,27 @@ function TB.RefreshHireRaidView()
             view.footerSubText:SetText("Fees on · Admin: AiPlayerbot.HireFeesEnabled = 0 for free.")
         end
 
-        if configured < maxBots then view.fillBtn:Enable() else view.fillBtn:Disable() end
+        if configured < maxBots then
+            view.fillBtn:Enable()
+            if TB.SetDisabledReason then TB.SetDisabledReason(view.fillBtn, nil) end
+        else
+            view.fillBtn:Disable()
+            if TB.SetDisabledReason then TB.SetDisabledReason(view.fillBtn, "Every seat has a bot already.") end
+        end
         view.hireRaidBtn:SetText(string.format("Hire raid (%d)", plan.totalToHire))
         if plan.totalToHire > 0 and not capTooLow and info.raidsEnabled ~= false
             and TB.HasHireCapability() and TB.HasHireRaidCapability() then
             view.hireRaidBtn:Enable()
+            if TB.SetDisabledReason then TB.SetDisabledReason(view.hireRaidBtn, nil) end
         else
             view.hireRaidBtn:Disable()
+            local why
+            if not TB.HasHireCapability() then why = "Hire anywhere is off on this server."
+            elseif not TB.HasHireRaidCapability() then why = "Raid hire is off on this server."
+            elseif info.raidsEnabled == false then why = "Raids are off on this server."
+            elseif capTooLow then why = "The server's companion cap is lower than the raid."
+            elseif plan.totalToHire <= 0 then why = "No free seats to fill." end
+            if TB.SetDisabledReason then TB.SetDisabledReason(view.hireRaidBtn, why) end
         end
     end
 end

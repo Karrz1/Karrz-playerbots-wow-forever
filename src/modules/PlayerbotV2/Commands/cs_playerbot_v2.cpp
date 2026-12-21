@@ -5318,7 +5318,7 @@ public:
                     std::string(TCode::SlugOfClass(p->GetClass())).c_str());
                 return false;
             }
-            TCode::Error const error = !parsed.ok() ? parsed.error : TCode::Validate(parsed, layout).error;
+            TCode::Error const error = !parsed.ok() ? parsed.error : TCode::Validate(parsed, layout, ::Playerbot::Classic::GetTalentPointCap()).error;
             if (error != TCode::Error::None)
             {
                 handler->PSendSysMessage("talentcode: refused (error %u): %s", uint32(error), std::string(TCode::ErrorText(error)).c_str());

@@ -1512,6 +1512,12 @@ void WorldSession::HandleLoadScreenOpcode(WorldPackets::Character::LoadingScreen
     {
         DiscordChannel::OnLoadingScreenDone(_player);
 
+        // Key bindings (follow-up to #513): the client puts its Classic or Enhanced movement preset back over the player's bindings
+        // after every loading screen (a teleport, a portal, an instance or battleground), not only at login, and #513's fresh time
+        // was sent only at login. The same send once the loading screen is gone: SendAccountDataTimes gives the saved bindings a
+        // fresh time, the client downloads them and keeps them over the preset.
+        SendAccountDataTimes(_player->GetGUID(), ALL_ACCOUNT_DATA_CACHE_MASK);
+
         // Message of the day (worldserver.conf Motd, .server set motd), once per login, as system messages: the client shows those
         // (it showed nothing of SMSG_MOTD sent during the login)
         if (_motdPending)

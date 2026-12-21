@@ -737,6 +737,15 @@ std::vector<std::string> ListTalentNames(Player const* player)
     return names;
 }
 
+int32 GetTalentPointCap()
+{
+    static constexpr uint32 ClassicTalentCurrencyID = 3820;
+    if (TraitCurrencyEntry const* currency = sTraitCurrencyStore.LookupEntry(ClassicTalentCurrencyID))
+        if (currency->SourcedMax > 0)
+            return currency->SourcedMax;
+    return 51;
+}
+
 std::vector<std::vector<TalentSlot>> const* GetTalentTabs(Player const* player)
 {
     if (!player)

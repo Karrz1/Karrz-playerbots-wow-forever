@@ -104,6 +104,28 @@ void WorldSession::HandleTrainerListOpcode(WorldPackets::NPC::Hello& packet)
         return;
     }
 
+    // Classic 1.60: a trainer whose list sits behind a gossip "Train me" option opens it only when that option would show: its
+    // conditions are the trainer's own gate (Georgio Bolero 1346 trains tailors of 125 and up, below that he says "You'll need more
+    // training"). Asking for the list straight away must not skip that.
+    bool trainerOptionShown = false;
+    bool hasTrainerOption = false;
+    for (auto const& [_, gossipMenuItem] : sObjectMgr->GetGossipMenuItemsMapBounds(_player->GetGossipMenuForSource(npc)))
+    {
+        if (gossipMenuItem.OptionNpc != GossipOptionNpc::Trainer)
+            continue;
+
+        hasTrainerOption = true;
+        if (gossipMenuItem.Conditions.Meets(_player, npc))
+            trainerOptionShown = true;
+    }
+
+    if (hasTrainerOption && !trainerOptionShown)
+    {
+        TC_LOG_DEBUG("network", "WorldSession::SendTrainerList - {} asked {} for its list without meeting its trainer option's conditions.",
+            _player->GetGUID().ToString(), npc->GetGUID().ToString());
+        return;
+    }
+
     if (uint32 trainerId = npc->GetTrainerId())
         SendTrainerList(npc, trainerId);
     else

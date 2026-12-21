@@ -1,9 +1,10 @@
 -- TortoiseBotsManager/Comms.lua
 -- Protocol: send "<verb> [name] [extra]" and parse the server's replies.
 -- Transport: the addon command channel (addon message, prefix TBM) while the
--- server advertises TBM:TRANSPORT|party on a roster response, otherwise plain
--- ".bot" chat. Replies arrive on the transport that carried the request:
--- addon messages for the addon channel, CHAT_MSG_SYSTEM for chat.
+-- server advertises TBM:TRANSPORT|party (PARTY) or TBM:TRANSPORT|whisper
+-- (WHISPER to self) on a roster response, otherwise plain ".bot" chat.
+-- Replies arrive on the transport that carried the request: addon messages
+-- for the addon channel, CHAT_MSG_SYSTEM for chat.
 -- The roster response also carries a separate TBM:CC_ASSIGN_* snapshot for
 -- live per-bot crowd-control mark preferences.
 --
@@ -82,7 +83,7 @@ local PAT = {
     noAI          = "has no AI yet",
     unknownCommand = "Unknown bot command",
     unknownModuleCommand = "Unknown command",
-    -- transport trailer on a roster response: "party" or "none"
+    -- transport trailer on a roster response: "party", "whisper" or "none"
     transportLine = "^TBM:TRANSPORT|(%S+)",
 }
 
@@ -93,6 +94,7 @@ local responseHistory = {}
 -- advertise "pull-seconds" when ".bot action pull [seconds]" is accepted;
 -- older servers send no CAPS line at all, and every intent stays plain.
 local serverCaps = {}
+local serverCapsReceived = false
 local serverVerbs = {}
 local serverVerbsKnown = false
 -- Counted VERBS stream (TBM:VERBS_BEGIN|<n>, TBM:VERBS| chunks, TBM:VERBS_END):
@@ -114,6 +116,22 @@ function TB.ServerVerbsKnown()
     return serverVerbsKnown
 end
 
+function TB.ServerVerbCount()
+    local n = 0
+    for _ in pairs(serverVerbs) do n = n + 1 end
+    return n
+end
+
+function TB.ServerCapCount()
+    local n = 0
+    for _ in pairs(serverCaps) do n = n + 1 end
+    return n
+end
+
+function TB.ServerCapsReceived()
+    return serverCapsReceived
+end
+
 function TB.ClearServerVerbs()
     for key in pairs(serverVerbs) do serverVerbs[key] = nil end
     serverVerbsKnown = false
@@ -128,6 +146,7 @@ local function commitVerbs(tokens)
     end
     serverVerbsKnown = true
     TB._serverVerbs = serverVerbs
+    if TB.HandshakeOnVerbsCommitted then TB.HandshakeOnVerbsCommitted(TB.ServerVerbCount()) end
     if TB.RefreshForeverGating then TB.RefreshForeverGating() end
     if TB.RefreshMiniBar then TB.RefreshMiniBar() end
     if TB.RefreshVersionLine then TB.RefreshVersionLine() end
@@ -144,8 +163,9 @@ end
 -- The module answers every roster request with "TBM:TRANSPORT|<channel>".
 -- "party" means the core dispatches addon messages for the requester's current
 -- group, so UI commands can travel as addon messages and never reach the chat
--- frame. Anything else - a missing verdict, an older module, or one invalidated
--- by a group change - keeps the ".bot" chat transport.
+-- frame. "whisper" means the same addon messages go as self-whispers (solo or
+-- in a battleground). Anything else - a missing verdict, an older module, or
+-- one invalidated by a group change - keeps the ".bot" chat transport.
 local addonTransport = nil
 local addonTransportKnown = false
 
@@ -155,17 +175,28 @@ end
 
 function TB.SetAddonTransport(channel)
     channel = string.lower(TB.Trim(channel or ""))
-    if channel ~= "party" and channel ~= "none" then return false end
+    if channel ~= "party" and channel ~= "whisper" and channel ~= "none" then return false end
     addonTransport = channel
     addonTransportKnown = true
     return true
 end
 
+function TB.AddonCommandTarget()
+    if not addonTransportKnown or addonTransport ~= "whisper" then return nil end
+    local player = UnitName and UnitName("player") or nil
+    if player and TB.PlainString then player = TB.PlainString(player) end
+    return player
+end
+
 function TB.AddonCommandChannel()
     local c = TB.C or C
-    if not addonTransportKnown or addonTransport ~= "party" then return nil end
+    if not addonTransportKnown then return nil end
     if not TB.CanSendAddon() then return nil end
-    return (c and c.ADDON_TRANSPORT) or "PARTY"
+    if addonTransport == "party" then
+        return (c and c.ADDON_TRANSPORT) or "PARTY"
+    end
+    if addonTransport == "whisper" then return "WHISPER" end
+    return nil
 end
 
 local function splitProtocol(text)
@@ -210,6 +241,7 @@ local function actionLabel(intent)
         if bot and bot ~= "" then return "CC " .. C.CC_MARK_LABELS[mark] .. " (" .. bot .. ")" end
         return "CC " .. C.CC_MARK_LABELS[mark]
     end
+    if TB.FeedbackLabel then return TB.FeedbackLabel(intent) end
     return intent
 end
 
@@ -239,10 +271,185 @@ local function setActionError(fields)
     return { intent = fields[1], code = fields[2], message = fields[3] }
 end
 
+local ORDER_FAIL_PREFIX = "TBM:ORDER_FAIL|"
+local ORDER_FAIL_DEDUP_SECONDS = 8
+
+local function parseOrderFail(msg)
+    if string.sub(msg or "", 1, string.len(ORDER_FAIL_PREFIX)) ~= ORDER_FAIL_PREFIX then
+        return nil
+    end
+    local fields = splitProtocol(string.sub(msg, string.len(ORDER_FAIL_PREFIX) + 1))
+    if #fields < 4 then return nil end
+    local bot = TB.Trim(fields[1] or "")
+    local verb = TB.Trim(fields[2] or "")
+    local code = TB.Trim(fields[3] or "")
+    local text = TB.Trim(fields[4] or "")
+    if bot == "-" then bot = "" end
+    if verb == "-" then verb = "" end
+    if code == "-" then code = "" end
+    if text == "-" then text = "" end
+    if bot == "" or verb == "" or (code == "" and text == "") then
+        return nil
+    end
+    return { bot = bot, verb = verb, code = code, text = text }
+end
+
+function TB.GetLastOrderFail(botName)
+    if not TB.lastOrderFail or not botName then return nil end
+    local key = string.lower(TB.Trim(botName))
+    if key == "" then return nil end
+    return TB.lastOrderFail[key]
+end
+
+local function clearOrderFailOnAck(packet)
+    if not TB.lastOrderFail or not packet then return false end
+    local _, _, scopeBot = string.find(packet.scope or "", "^bot:(.+)$")
+    if not scopeBot then return false end
+    local key = string.lower(TB.Trim(scopeBot))
+    local fail = key ~= "" and TB.lastOrderFail[key] or nil
+    if not fail then return false end
+    local failVerb = string.lower(TB.Trim(fail.verb or ""))
+    local intent = string.lower(TB.Trim(packet.intent or ""))
+    local executor = string.lower(TB.Trim(packet.executor or ""))
+    local matches = failVerb ~= "" and (failVerb == intent
+        or (intent == "order" and executor ~= "" and executor ~= "-" and failVerb == executor))
+    if not matches then return false end
+    TB.lastOrderFail[key] = nil
+    return true
+end
+
+local function stripCountSuffix(text)
+    return TB.Trim(string.gsub(text or "", "%s*%(%d+%s+bot%(s%)%)%s*$", ""))
+end
+
+local function lastCommandFeedbackKey()
+    if not TB.ActionFeedbackKey then return nil end
+    if not TB.lastCommand or TB.lastCommand == "" then return nil end
+    return TB.ActionFeedbackKey(TB.lastCommand)
+end
+
+local function rememberRoleCommand(cmd)
+    local target, token = string.match(cmd or "", "^role%s+(%S+)%s+(%S+)")
+    if not target or not token then return end
+    local key = string.lower(target) == "self" and "self"
+        or (TB.NormalizeName and TB.NormalizeName(target)) or target
+    TB._lastRoleToken = TB._lastRoleToken or {}
+    TB._lastRoleToken[key] = string.lower(token)
+end
+
+local function roleFeedbackKey(botName, executor)
+    local player = UnitName and UnitName("player") or nil
+    local isSelf = player and botName and TB.NormalizeName(player) == TB.NormalizeName(botName)
+    local target = isSelf and "self" or (TB.NormalizeName(botName) or botName)
+    local token = TB._lastRoleToken and TB._lastRoleToken[target] or nil
+    if (not token or token == "") and executor and executor ~= "" and executor ~= "-" then
+        token = string.lower(executor)
+    end
+    if token and token ~= "" then return "role:" .. target .. ":" .. token end
+    return "role:" .. target
+end
+
+local function resolveFeedbackKey(packet, isError)
+    local intent = packet.intent or ""
+    if intent == "stance" then
+        local ex = stripCountSuffix(packet.executor or "")
+        if not isError and ex ~= "" and ex ~= "-" then return "stance " .. string.lower(ex) end
+        if TB.currentStance then return "stance " .. TB.currentStance end
+    end
+    if intent == "formation" then
+        local ex = stripCountSuffix(packet.executor or "")
+        if not isError and ex ~= "" and ex ~= "-" then
+            local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey("formation " .. ex)
+            if key then return key end
+        end
+        if TB.currentFormation then return "formation " .. TB.currentFormation end
+    end
+    if intent == "strategy" then
+        local ex = stripCountSuffix(packet.executor or "")
+        if not isError and ex ~= "" and ex ~= "-" and TB.ActionFeedbackKey then
+            return TB.ActionFeedbackKey("strategy " .. ex)
+        end
+        if TB._lastStrategyKey then return TB._lastStrategyKey end
+    end
+    if string.sub(intent, 1, 9) == "behavior " and packet.scope then
+        local _, _, botName = string.find(packet.scope, "^bot:(.+)$")
+        local key = string.lower(TB.Trim(string.sub(intent, 10)))
+        if botName and key ~= "" then return "behavior:" .. TB.NormalizeName(botName) .. ":" .. key end
+    end
+    if intent == "totem drop" or intent == "totem party drop" then return "totem party drop" end
+    if intent == "autogear" and packet.scope then
+        local _, _, botName = string.find(packet.scope, "^bot:(.+)$")
+        if botName then return "autogear:" .. TB.NormalizeName(botName) end
+    end
+    if intent == "maintenance" and packet.scope then
+        local _, _, botName = string.find(packet.scope, "^bot:(.+)$")
+        if botName then return "maintenance:" .. TB.NormalizeName(botName) end
+    end
+    if intent == "role" and packet.scope then
+        local _, _, botName = string.find(packet.scope, "^bot:(.+)$")
+        if botName then return roleFeedbackKey(botName, packet.executor) end
+    end
+    if intent == "command" and packet.scope then
+        local _, _, botName = string.find(packet.scope, "^bot:(.+)$")
+        local detail = TB.Trim(packet.executor or "")
+        detail = string.gsub(detail, "^forwarded:%s*", "")
+        if botName and detail ~= "" and detail ~= "-" then
+            local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey("command " .. botName .. " " .. detail)
+            if key and string.find(key, ":", 1, true) then return key end
+        end
+    end
+    local behaviorIntent = intent == "behavior" or string.sub(intent, 1, 9) == "behavior "
+    if isError and (intent == "command" or intent == "role" or intent == "autogear"
+        or intent == "maintenance" or intent == "strategy" or intent == "formation"
+        or intent == "hire" or intent == "downtime" or behaviorIntent) then
+        local key = lastCommandFeedbackKey()
+        local behaviorKey = behaviorIntent and string.lower(TB.Trim(string.sub(intent, 10))) or nil
+        if behaviorKey == "" then behaviorKey = nil end
+        if key and (intent ~= "strategy" or string.sub(key, 1, 9) == "strategy ")
+            and (intent ~= "formation" or string.sub(key, 1, 10) == "formation ")
+            and (intent ~= "role" or string.sub(key, 1, 5) == "role:")
+            and (intent ~= "command" or string.find(key, ":", 1, true))
+            and (not behaviorIntent or (string.sub(key, 1, 9) == "behavior:"
+                and (not behaviorKey or behaviorKey == "" or string.sub(key, -#behaviorKey - 1) == ":" .. behaviorKey))) then
+            return key
+        end
+    end
+    if TB.ActionFeedbackKey then
+        return TB.ActionFeedbackKey(intent) or intent
+    end
+    return intent
+end
+
 -- Parse the machine-readable gameplay response.  This is public so the Lua
 -- harness and alternate front ends can consume packets without scraping text.
 function TB.ParseActionMessage(msg)
     if not msg or msg == "" then return false end
+    if string.sub(msg, 1, string.len(ORDER_FAIL_PREFIX)) == ORDER_FAIL_PREFIX then
+        local fail = parseOrderFail(msg)
+        if not fail then return true, "fail", nil end
+        local now = (GetTime and GetTime()) or 0
+        local botKey = string.lower(fail.bot)
+        local entry = { verb = fail.verb, code = fail.code, text = fail.text, at = now }
+        TB.lastOrderFail = TB.lastOrderFail or {}
+        TB.lastOrderFail[botKey] = entry
+        local throttleKey = botKey .. "\031" .. string.lower(fail.verb)
+            .. "\031" .. string.lower(fail.code)
+        TB.orderFailShownAt = TB.orderFailShownAt or {}
+        local lastShown = TB.orderFailShownAt[throttleKey]
+        if not lastShown or now - lastShown >= ORDER_FAIL_DEDUP_SECONDS then
+            TB.orderFailShownAt[throttleKey] = now
+            local text = fail.text
+            if text == "" then
+                text = fail.bot .. ": " .. fail.verb .. " failed (" .. fail.code .. ")."
+            end
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(text, 1.0, 0.3, 0.3)
+            end
+            -- The server already writes the same sentence to chat as a system message: no second chat line here.
+        end
+        if TB.RefreshBotPanel then TB.RefreshBotPanel() end
+        return true, "fail", entry
+    end
     local ackPrefix = "TBM:ACTION_ACK|"
     if string.sub(msg, 1, string.len(ackPrefix)) == ackPrefix then
         local packet = setActionAck(splitProtocol(string.sub(msg, string.len(ackPrefix) + 1)))
@@ -253,9 +460,9 @@ function TB.ParseActionMessage(msg)
         end
         TB.lastActionAck = packet
         TB.lastActionError = nil
+        if clearOrderFailOnAck(packet) and TB.RefreshBotPanel then TB.RefreshBotPanel() end
         if TB.NoteActionFeedback then
-            local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey(packet.intent)
-            TB.NoteActionFeedback(key or packet.intent, "ok")
+            TB.NoteActionFeedback(resolveFeedbackKey(packet, false), "ok")
         end
         local _, _, ccMark = string.find(packet.intent or "", "^cc%s+(%a+)")
         if ccMark and C.CC_MARK_LABELS and C.CC_MARK_LABELS[ccMark]
@@ -310,9 +517,26 @@ function TB.ParseActionMessage(msg)
         if TB.OnRunAck then TB.OnRunAck(packet) end
         -- Hire: the ACK detail carries the tier and fee the server charged.
         if TB.OnHireReply then TB.OnHireReply(packet, true) end
+        -- TBF player layer: `invite <Bot>` joins the party immediately and
+        -- answers `joined your party` / `already in your party`.
+        if packet.intent == "invite" then
+            local _, _, botName = string.find(packet.scope or "", "^bot:(.+)$")
+            if botName and (string.find(packet.executor or "", "^joined")
+                or string.find(packet.executor or "", "^already in")) then
+                local st = TB.GetState and TB.GetState(botName) or nil
+                if st then st.group = true end
+                if TB.CompleteOperation then TB.CompleteOperation(botName, "invite", true, packet.executor) end
+                if TB.OnRosterBatchInviteJoined then TB.OnRosterBatchInviteJoined(botName) end
+            end
+        end
         local scope = packet.scope == "party" and "party" or packet.scope
-        local text = actionLabel(packet.intent) .. " accepted · " .. scope .. " · " .. packet.count
-        if packet.executor ~= "-" then text = text .. " (" .. packet.executor .. ")" end
+        local text
+        if packet.intent == "run list" then
+            text = "Dungeon plans loaded (" .. tostring(packet.count or 0) .. ")"
+        else
+            text = actionLabel(packet.intent) .. " accepted · " .. scope .. " · " .. packet.count
+            if packet.executor ~= "-" then text = text .. " (" .. packet.executor .. ")" end
+        end
         if TB.SetStatus then TB.SetStatus(text, "ok") end
         if TB.Refresh then TB.Refresh() end
         return true, "ack", packet
@@ -328,8 +552,7 @@ function TB.ParseActionMessage(msg)
         TB.lastActionAck = nil
         local toggleKey = TB.PartyToggleKey and TB.PartyToggleKey(packet.intent)
         if TB.NoteActionFeedback then
-            local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey(packet.intent)
-            TB.NoteActionFeedback(key or packet.intent, "error")
+            TB.NoteActionFeedback(resolveFeedbackKey(packet, true), "error")
         end
         if toggleKey and TB.OnPartyToggleResult then
             TB.OnPartyToggleResult(toggleKey, nil, nil)
@@ -696,6 +919,10 @@ local function markFailure(msg, includeStarting, expectedVerb)
         TB.OnRosterBatchResult(name, verb, false, msg)
     end
     if TB.SetStatus then TB.SetStatus(msg, "warn") end
+    if TB.NoteActionFeedback and (verb == "follow" or verb == "stay" or verb == "guard"
+        or verb == "free" or verb == "attack" or verb == "ready") then
+        TB.NoteActionFeedback(verb, "error")
+    end
     if TB.RequestPollSoon then TB.RequestPollSoon((C and C.POLL_AFTER_CMD) or 1.4) end
 end
 
@@ -741,7 +968,9 @@ end
 -- Bot panel requests (inventory, item orders, behaviour toggles) are answered
 -- by structured lines of their own; they are not roster lifecycle operations.
 function TB.IsPanelVerb(verb)
-    return verb == "inv" or verb == "item" or verb == "behavior" or verb == "armory"
+    return verb == "inv" or verb == "inventory" or verb == "item" or verb == "behavior"
+        or verb == "armory" or verb == "totem" or verb == "choice"
+        or verb == "service" or verb == "professions"
 end
 
 local function commandTargetName(cmd)
@@ -750,20 +979,88 @@ local function commandTargetName(cmd)
     return name and TB.NormalizeName(name) or nil
 end
 
-function TB.OnCommandQueued(cmd)
+local ORDER_ECHO_VERBS = {
+    action = true, strategy = true, formation = true, downtime = true,
+    behavior = true, autogear = true, maintenance = true, role = true,
+    hire = true, raid = true, run = true, commander = true,
+}
+
+-- Only roster lifecycle verbs own a per-bot operation. Feature and order
+-- verbs are answered by their own structured replies and must not create a
+-- phantom state row from their first argument (e.g. "hire raid", "role self").
+local ROSTER_OP_VERBS = {
+    add = true, remove = true, logout = true, summon = true,
+    invite = true, uninvite = true, command = true, status = true,
+}
+-- "dungeon" is deliberately absent: "dungeon list" and "dungeon <key>" are
+-- party-wide player teleports, not a per-bot operation. Their argument must
+-- never create a phantom roster row.
+
+local function startsRosterOperation(verb, name)
+    return name and ROSTER_OP_VERBS[verb] and not TB.IsPanelVerb(verb)
+end
+
+local function sendEchoLabel(cmd)
+    local verb = string.lower(string.gsub(cmd or "", "%s+.*", ""))
+    if verb == "behavior" and string.find(string.lower(cmd or ""), "%sstatus$") then
+        return nil
+    end
+    if verb == "totem" and string.find(string.lower(cmd or ""), "^totem%s+party%s+drop") then
+        return "Drop totems"
+    end
+    if verb == "command" then
+        local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey(cmd)
+        if key == "quest:accept" then return "Accept quest" end
+        if key == "quest:share" then return "Share quest" end
+        if key and string.sub(key, 1, 6) == "equip:" then return "Equip upgrades" end
+        return nil
+    end
+    if not ORDER_ECHO_VERBS[verb] then return nil end
+    local key = TB.ActionFeedbackKey and TB.ActionFeedbackKey(cmd)
+    if key and TB.FeedbackLabel then return TB.FeedbackLabel(key) end
+    if key and TB.GetActionDefinition then
+        local def = TB.GetActionDefinition(key)
+        if def and def.label then return def.label end
+    end
+    if key and C.ACTION_LABELS and C.ACTION_LABELS[key] then return C.ACTION_LABELS[key] end
+    if verb == "strategy" then return "Strategy" end
+    if verb == "formation" then return "Formation" end
+    if verb == "behavior" then return "Behaviour" end
+    if verb == "role" then return "Role" end
+    return actionLabel(key or verb)
+end
+
+local function noteOrderPending(cmd, opts, queued)
+    local label = sendEchoLabel(cmd)
+    if not label then return end
+    if TB.ActionFeedbackKey and TB.NoteActionFeedback then
+        local key = TB.ActionFeedbackKey(cmd)
+        if key then
+            if string.sub(key, 1, 9) == "strategy " then TB._lastStrategyKey = key end
+            TB.NoteActionFeedback(key, "waiting", queued and { defer = true } or nil)
+        end
+    end
+    if not (opts and opts.keepStatus) and TB.SetStatus then
+        TB.SetStatus((queued and "Queued " or "Sending ") .. label .. "…", "pending")
+    end
+end
+
+function TB.OnCommandQueued(cmd, opts)
     local verb = string.lower(string.gsub(cmd or "", "%s+.*", ""))
     local name = commandTargetName(cmd)
-    if name and verb ~= "list" and verb ~= "roster" and verb ~= "stats"
-        and verb ~= "help" and verb ~= "action" and verb ~= "strategy" and verb ~= "lootlog" and verb ~= "order" and not TB.IsPanelVerb(verb) and TB.BeginOperation then
+    if verb == "role" then rememberRoleCommand(cmd) end
+    noteOrderPending(cmd, opts, true)
+    if startsRosterOperation(verb, name) and TB.BeginOperation then
         if verb == "add" then TB.AddToRoster(name) end
         TB.BeginOperation(name, verb, true)
         if TB.Refresh then TB.Refresh() end
     end
 end
 
-function TB.OnCommandSent(cmd)
+function TB.OnCommandSent(cmd, opts)
     local verb = string.lower(string.gsub(cmd, "%s+.*", ""))
     local name = commandTargetName(cmd)
+    if verb == "role" then rememberRoleCommand(cmd) end
 
     if verb == "list" or verb == "roster" then
         -- Actual send time is authoritative for throttle (Core also sets
@@ -771,20 +1068,16 @@ function TB.OnCommandSent(cmd)
         return
     end
 
+    noteOrderPending(cmd, opts, false)
     if TB.IsPanelVerb(verb) then return end
 
     if verb == "add" and name then TB.AddToRoster(name) end
     -- commander / cmd / run / lootlog take a lead bot, a plan or a cursor,
     -- not a roster name: no per-bot operation for them.
-    if name and verb ~= "action" and verb ~= "strategy"
-        and verb ~= "commander" and verb ~= "cmd" and verb ~= "run"
-        and verb ~= "lootlog" and verb ~= "order" and TB.BeginOperation then
+    if startsRosterOperation(verb, name) and TB.BeginOperation then
         TB.BeginOperation(name, verb, false)
     end
 
-    if verb == "action" and TB.ActionFeedbackKey and TB.NoteActionFeedback then
-        TB.NoteActionFeedback(TB.ActionFeedbackKey(cmd), "waiting")
-    end
     if verb == "command" and name then
         local st = TB.GetState and TB.GetState(name) or nil
         if st then
@@ -796,7 +1089,10 @@ function TB.OnCommandSent(cmd)
         if TB.SetStatus then TB.SetStatus("Summoning " .. name .. "…", "pending") end
     end
     if TB.Refresh then TB.Refresh() end
-    if verb ~= "action" and verb ~= "strategy" and verb ~= "lootlog" and verb ~= "order" and verb ~= "alts" then TB.RequestPollSoon((C and C.POLL_AFTER_CMD) or 1.4) end
+    if verb ~= "action" and verb ~= "strategy" and verb ~= "lootlog" and verb ~= "order"
+        and verb ~= "alts" and verb ~= "dungeon" then
+        TB.RequestPollSoon((C and C.POLL_AFTER_CMD) or 1.4)
+    end
 end
 
 -- ── inbound (CHAT_MSG_SYSTEM) ───────────────────────────────────────────────
@@ -893,14 +1189,9 @@ function TB.OnAddonMessage(prefix, msg, channel, sender)
 end
 
 function TB.OnSystemMessage(msg)
+    -- The client hands some system lines over as secret values (battlegrounds); they cannot be compared or parsed.
+    if _G.issecretvalue and _G.issecretvalue(msg) then return end
     if not msg or msg == "" then return end
-    -- The Positions tab sends the chat form of place/rally/fallback and reads
-    -- its cmd/error lines. It claims only its own open command, so this runs
-    -- before the Forever bridge's generic cmd batching would swallow them.
-    if TB.ParsePositionMessage and TB.ParsePositionMessage(msg) then
-        TB.lastSystem = msg
-        return
-    end
     if TB.Forever and not TB.Forever.Native() and TB.Forever.OnSystemMessage then
         if TB.Forever.OnSystemMessage(msg) then
             TB.lastSystem = msg
@@ -914,6 +1205,7 @@ function TB.OnSystemMessage(msg)
     -- "||" here and are unaffected.
     if string.sub(msg, 1, 4) == "TBM:" then
         msg = string.gsub(msg, "||([AT])", "|%1")
+        if TB.HandshakeOnReply then TB.HandshakeOnReply(msg) end
     end
     local handled = false
 
@@ -930,8 +1222,12 @@ function TB.OnSystemMessage(msg)
     do
         local _, _, proto, minAddon = string.find(msg, "^TBM:PROTO|(%d+)|(%d+)")
         if proto then
+            local oldProto, oldMin = TB.serverProtocol, TB.serverMinAddonProtocol
             TB.serverProtocol = tonumber(proto)
             TB.serverMinAddonProtocol = tonumber(minAddon)
+            if TB.HandshakeOnProto then
+                TB.HandshakeOnProto(oldProto, oldMin, tonumber(proto), tonumber(minAddon))
+            end
             TB.lastSystem = msg
             return
         end
@@ -940,7 +1236,9 @@ function TB.OnSystemMessage(msg)
     do
         local _, _, serverVersion = string.find(msg, "^TBM:VERSION|([^|%s]+)")
         if serverVersion then
+            local oldVersion = TB.serverVersion
             TB.serverVersion = serverVersion
+            if TB.HandshakeOnVersion then TB.HandshakeOnVersion(oldVersion, serverVersion) end
             if TB.RefreshVersionLine then TB.RefreshVersionLine() end
             TB.lastSystem = msg
             return
@@ -951,6 +1249,7 @@ function TB.OnSystemMessage(msg)
         local _, _, beginTotal = string.find(msg, "^TBM:VERBS_BEGIN|(%d+)%s*$")
         if beginTotal then
             pendingVerbs = { total = tonumber(beginTotal), tokens = {} }
+            if TB.HandshakeOnVerbsBegin then TB.HandshakeOnVerbsBegin(tonumber(beginTotal)) end
             TB.lastSystem = msg
             return
         end
@@ -977,6 +1276,12 @@ function TB.OnSystemMessage(msg)
             if pendingVerbs then
                 if #pendingVerbs.tokens == pendingVerbs.total then
                     commitVerbs(pendingVerbs.tokens)
+                elseif TB.HandshakeOnVerbsMismatch then
+                    TB.HandshakeOnVerbsMismatch(#pendingVerbs.tokens, pendingVerbs.total)
+                else
+                    local text = string.format("Handshake: VERBS count mismatch (received %d of %d); retrying",
+                        #pendingVerbs.tokens, pendingVerbs.total)
+                    if TB.LogMessage then TB.LogMessage(text) end
                 end
                 pendingVerbs = nil
             end
@@ -995,10 +1300,13 @@ function TB.OnSystemMessage(msg)
                 serverCaps[string.lower(TB.Trim(item))] = true
             end
             TB._serverCaps = serverCaps
+            serverCapsReceived = true
+            if TB.HandshakeOnCaps then TB.HandshakeOnCaps(TB.ServerCapCount()) end
             -- The run feature can vanish with a restart: re-gate the window
             -- (and its button, via Refresh) on every CAPS line.
             if TB.NoteRunCaps then TB.NoteRunCaps() end
             if TB.NoteLootCaps then TB.NoteLootCaps() end
+            if TB.NoteBotPanelCaps then TB.NoteBotPanelCaps() end
             if TB.NoteHireCaps then TB.NoteHireCaps() end
             if TB.NoteOrderCaps then TB.NoteOrderCaps() end
             if TB.NoteProfessionsCaps then TB.NoteProfessionsCaps() end
@@ -1006,6 +1314,10 @@ function TB.OnSystemMessage(msg)
             if TB.NoteChoiceCaps then TB.NoteChoiceCaps() end
             if TB.NoteChoiceBlockCaps then TB.NoteChoiceBlockCaps() end
             if TB.NoteArmoryCaps then TB.NoteArmoryCaps() end
+            if TB.NoteDungeonTeleportCaps then TB.NoteDungeonTeleportCaps() end
+            -- The mini bar lays out its favourites by capability; rebuild
+            -- the row when the flags change so pinned actions appear or hide.
+            if TB.LayoutMiniBar then TB.LayoutMiniBar() end
             -- CAPS closes the roster reply, after PROTO and VERSION: a module
             -- that sent no PROTO by now is older than the protocol check.
             if TB.CheckCompat then TB.CheckCompat() end
@@ -1079,6 +1391,11 @@ function TB.OnSystemMessage(msg)
         return
     end
 
+    if TB.ParseDungeonMessage and TB.ParseDungeonMessage(msg) then
+        TB.lastSystem = msg
+        return
+    end
+
     local actionHandled = TB.ParseActionMessage and TB.ParseActionMessage(msg)
     if actionHandled then
         TB.lastSystem = msg
@@ -1087,6 +1404,9 @@ function TB.OnSystemMessage(msg)
     do
         local _, _, change = string.find(msg, "^Strategy change '([^']+)' applied")
         if change then
+            if TB.NoteActionFeedback and TB.ActionFeedbackKey then
+                TB.NoteActionFeedback(TB.ActionFeedbackKey("strategy " .. change), "ok")
+            end
             if TB.NoteStrategyChange then TB.NoteStrategyChange(change) end
             if TB.SetStatus then TB.SetStatus(change .. " applied", "ok") end
             if TB.Refresh then TB.Refresh() end
@@ -1196,34 +1516,44 @@ function TB.OnSystemMessage(msg)
 
     elseif string.find(msg, PAT.willStay) then
         acknowledgeAction(msg, "stay", "stay")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("stay", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.nowFollowing) then
         acknowledgeAction(msg, "follow", "follow")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("follow", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.nowGuarding) then
         acknowledgeAction(msg, "guard", "guard")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("guard", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.nowFree) then
         acknowledgeAction(msg, "free", "free")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("free", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.nowAttacking) then
         acknowledgeAction(msg, "attack")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("attack", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.nowReady) then
         acknowledgeAction(msg, "ready")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("ready", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.formationSet) then
         acknowledgeAction(msg, "formation")
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback and TB.currentFormation then
+            TB.NoteActionFeedback("formation " .. TB.currentFormation, "ok")
+        end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.pullback) then
-        if TB.SetStatus then TB.SetStatus(msg, "pending") end; handled = true
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("pullback", "ok") end
+        if TB.SetStatus then TB.SetStatus(msg, "ok") end; handled = true
 
     elseif string.find(msg, PAT.forwarded) then
         local name = messageBotName(msg) or lastCommandBotName("command")
@@ -1231,6 +1561,12 @@ function TB.OnSystemMessage(msg)
             local st = TB.GetState(name)
             if st and st.operation and st.operation.verb == "command" then
                 st.status = C.STATUS.COMMANDING
+            end
+        end
+        if TB.NoteActionFeedback and TB.ActionFeedbackKey and TB.lastCommand then
+            local key = TB.ActionFeedbackKey(TB.lastCommand)
+            if key and (string.sub(key, 1, 6) == "quest:" or string.sub(key, 1, 6) == "equip:") then
+                TB.NoteActionFeedback(key, "ok")
             end
         end
         if TB.RecordAIResponse then TB.RecordAIResponse(name, msg, "pending")
@@ -1265,6 +1601,7 @@ function TB.OnSystemMessage(msg)
         or string.find(msg, PAT.pullbackHostile) or string.find(msg, PAT.pullbackNoTank)
         or string.find(msg, PAT.pullbackBusy) or string.find(msg, PAT.pullbackWorld)
         or string.find(msg, PAT.pullbackFailed) or string.find(msg, PAT.pullbackAssignFailed) then
+        if TB.NoteActionFeedback then TB.NoteActionFeedback("pullback", "error") end
         if TB.SetStatus then TB.SetStatus(msg, "warn") end; handled = true
 
     elseif string.find(msg, PAT.noAI) or string.find(msg, PAT.botNotFound)
@@ -1274,6 +1611,27 @@ function TB.OnSystemMessage(msg)
     elseif string.find(msg, PAT.alreadyOnline) or string.find(msg, PAT.sameAccount) then
         markFailure(msg, true, "add")
         handled = true
+    else
+        local _, _, subject, code, text = string.find(msg, "^TortoiseBots:%s*([^:]+):%s*refused%s+([^:%s]+):?%s*(.*)$")
+        if subject and code then
+            subject = TB.Trim(subject)
+            text = TB.Trim(text)
+            local line = subject .. ": " .. code
+            if text ~= "" then line = line .. " — " .. text end
+            if TB.SetStatus then TB.SetStatus(line, "warn") end
+            if TB.NoteActionFeedback and TB.ActionFeedbackKey then
+                local lowerSubject = string.lower(subject)
+                local key
+                if (lowerSubject == "command" or lowerSubject == "role" or lowerSubject == "autogear"
+                    or lowerSubject == "maintenance" or lowerSubject == "strategy"
+                    or lowerSubject == "formation" or lowerSubject == "hire" or lowerSubject == "downtime")
+                    and TB.lastCommand and TB.lastCommand ~= "" then
+                    key = TB.ActionFeedbackKey(TB.lastCommand)
+                end
+                TB.NoteActionFeedback(key or TB.ActionFeedbackKey(subject) or subject, "error")
+            end
+            handled = true
+        end
     end
 
     if handled and TB.Refresh then TB.Refresh() end

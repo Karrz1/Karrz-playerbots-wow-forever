@@ -11,9 +11,26 @@
 
 local TB = TortoiseBots
 local C  = TB.C or {}
-local W, H = C.PANEL_W or 500, C.PANEL_H or 395
-local ROW_H, ROW_N = C.ROW_H or 28, C.ROW_N or 7
+local W, H = C.PANEL_W or 700, C.PANEL_H or 520
+local NAV_W = C.NAV_W or 112
+local NAV_COLLAPSED_W = C.NAV_COLLAPSED_W or 40
+local NAV_ROW_H = C.NAV_ROW_H or 22
+local PAD = C.PAD or 12
+local CONTENT_W = W - PAD * 3 - NAV_W
+local CONTENT_H = H - 58 - 28
+local ROW_H, ROW_N = C.ROW_H or 28, C.ROW_N or 9
+local GUILD_ROW_H, GUILD_ROW_N = 44, 6
 local COL = C.COLOR or {}
+
+-- Card controls sit inside an 8 px inset on each side. Widths derive from
+-- CONTENT_W so every grid ends flush with the card's right edge.
+local CARD_INSET = 8
+local function gridWidth(count, gap)
+    return math.floor((CONTENT_W - CARD_INSET * 2 - gap * (count - 1)) / count)
+end
+local function gridX(index, count, gap)
+    return CARD_INSET + (index - 1) * (gridWidth(count, gap) + gap)
+end
 
 local CreateHeader, CreateFilterRow, CreateScroll, CreateRow
 local CreateRosterBar, CreateActions, CreateStatusBar
@@ -41,6 +58,9 @@ end
 
 local function hasValidEnemyTarget()
     if not hasCurrentTarget() then return false end
+    if UnitIsFriend and UnitExists and UnitExists("target") and UnitIsFriend("player", "target") then
+        return false
+    end
     if not targetIsPlayer() then return true end
     local name = targetName()
     if name and TB.GetRosterEntry then
@@ -84,10 +104,27 @@ function TB.GetTargetScope()
     return targetScope()
 end
 
+local function scopeHasBots()
+    if (TB.PartyCount and TB.PartyCount() > 0) or (TB.RaidCount and TB.RaidCount() > 0) then
+        return true
+    end
+    local states = TB.GetBotStates and TB.GetBotStates() or nil
+    if states then
+        for _ in pairs(states) do return true end
+    end
+    local rows = TB.GetDisplayRows and TB.GetDisplayRows("") or {}
+    for _, row in ipairs(rows) do
+        local st = row.st or row.state
+        if (row.serverState or (st and st.serverState)) == "online" then return true end
+    end
+    return false
+end
+
 function TB.GetActionScopeHint()
     local scope, name = targetScope()
-    if scope == "party" then return "Party actions" end
-    return "Target: " .. name
+    if scope ~= "party" then return "This bot" end
+    if scopeHasBots() then return "Whole party" end
+    return "No bots in scope"
 end
 
 -- Newer server features are advertised in the roster's TBM:CAPS trailer.
@@ -132,6 +169,7 @@ local ACTION_TOOLTIPS = {
     downtime = "Send this alt to its class trainer, vendor and repair, then back to you.",
     ["strategy +grind"] = "Bots grind on their own.",
     ["strategy reset"] = "Strategy changes back to defaults.",
+    ["raid ready"]     = "Invite online owned bots, convert party to raid, summon far bots, apply formation/layout, and run a ready check.",
 }
 
 function TB.ActionTooltip(intent)
@@ -144,6 +182,17 @@ local function setButtonTooltip(button, text, title)
     button._tbTipTitle = title
     button:SetScript("OnEnter", function(self, motion)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason, 1, 0.82, 0)
+            if text and text ~= "" then GameTooltip:AddLine(text, 0.65, 0.65, 0.65, true) end
+            if self.tooltipExtra then
+                local extra = self.tooltipExtra(self)
+                if extra then GameTooltip:AddLine(extra, COL.muted[1], COL.muted[2], COL.muted[3], 1) end
+            end
+            GameTooltip:Show()
+            return
+        end
         local binding = self.bindingIntent and TB.BindingText and TB.BindingText(self.bindingIntent) or nil
         if title then
             GameTooltip:SetText(binding and (title .. " (" .. binding .. ")") or title)
@@ -202,24 +251,31 @@ function TB.BuildGuildRowMenu(name, addButton)
     if not name or name == "" then return 0 end
     local count = 0
     local F = TB.Forever
-    local foreverWip = F and not F.Native("order") or false
-    local canCancelBridge = F and not F.Native("order") and F.Available("order " .. name .. " cancel")
     local orderCap = TB.HasOrderCapability and TB.HasOrderCapability() or false
     local order = orderCap and TB.GetBotOrder and TB.GetBotOrder(name) or nil
-    local mayOrder = ((not foreverWip) or canCancelBridge) and orderCap and TB.CanGiveOrders and TB.CanGiveOrders() or false
+    local orderAvailable, orderReason = true, nil
+    if F then
+        orderAvailable = F.Available("order " .. name .. " cancel") and true or false
+        if not orderAvailable then orderReason = F.UnavailableReason() end
+    end
+    local mayOrder = orderCap and orderAvailable and TB.CanGiveOrders and TB.CanGiveOrders() or false
     if order and TB.ConfirmOrderCancel then
         addButton({ text = "Cancel order", notCheckable = 1, disabled = not mayOrder,
+            tooltipTitle = (not orderAvailable) and orderReason or nil,
+            tooltipText = (not orderAvailable) and orderReason or nil,
             func = function() TB.ConfirmOrderCancel(name) end })
         count = count + 1
     end
     if order and order.parent and TB.OpenOrderReassignMenu then
         addButton({ text = "Move sub-order", notCheckable = 1, disabled = not mayOrder,
+            tooltipTitle = (not orderAvailable) and orderReason or nil,
+            tooltipText = (not orderAvailable) and orderReason or nil,
             func = function() TB.OpenOrderReassignMenu(name, nil) end })
         count = count + 1
     end
     local claimed = TB.GetClaimedEntry and TB.GetClaimedEntry(name)
     if TB.ConfirmReleaseClaimedBot and not (claimed and claimed.alt) then
-        addButton({ text = "Release", notCheckable = 1, disabled = foreverWip,
+        addButton({ text = "Release", notCheckable = 1,
             func = function() TB.ConfirmReleaseClaimedBot(name) end })
         count = count + 1
     end
@@ -253,12 +309,13 @@ function TB.BuildRosterRowMenu(name, addButton)
             local verb, bot = pair.verb, name
             local cmd = TB.BuildCommand(verb, bot)
             local avail = not F or F.Available(cmd)
+            local reason = (not avail) and F and F.UnavailableReason() or nil
             addButton({
-                text = avail and pair.label or (pair.label .. " (WIP)"),
+                text = pair.label,
                 notCheckable = 1,
                 disabled = not avail and 1 or nil,
-                tooltipTitle = not avail and F.WIP_TITLE or nil,
-                tooltipText = not avail and F.WIP_TEXT or nil,
+                tooltipTitle = reason,
+                tooltipText = reason,
                 func = function()
                     if TB.QueueRosterBatch and pair.action == "invite" then
                         TB.QueueRosterBatch(verb, { bot })
@@ -298,19 +355,25 @@ end
 TB.UI = TB.UI or {}
 
 TB.UI.Grid = {
-    CONTENT_W     = W - (C.PAD or 10) * 2,
-    PAD           = C.PAD or 10,
+    CONTENT_W     = CONTENT_W,
+    CONTENT_H     = CONTENT_H,
+    NAV_W         = NAV_W,
+    NAV_COLLAPSED_W = NAV_COLLAPSED_W,
+    PAD           = PAD,
+    GAP_LG        = 12,
+    GAP_MD        = C.GAP_S or 8,
     GAP_BTN       = C.GAP_BTN or 4,
     BTN_H         = 26,
-    BTN_H_SM      = 22,
+    BTN_H_MD      = 22,
+    BTN_H_SM      = 20,
     ROW_H         = ROW_H,
-    CARD_ENGAGE_H = 48,
-    CARD_PULL_H   = 68,
-    CARD_MOVE_H   = 72,
-    CARD_SWITCH_H = 48,
-    CARD_TACTIC_H = 48,
-    CARD_REST_H   = 116,
-    CARD_FORM_H   = 100,
+    CARD_ENGAGE_H = 56,
+    CARD_PULL_H   = 84,
+    CARD_MOVE_H   = 82,
+    CARD_SWITCH_H = 56,
+    CARD_TACTIC_H = 56,
+    CARD_REST_H   = 152,
+    CARD_FORM_H   = 104,
 }
 
 TB.UI.SetTooltip  = setButtonTooltip
@@ -608,9 +671,9 @@ end
 -- ── section factories ───────────────────────────────────────────────────────
 CreateHeader = function(parent)
     local db = TortoiseBotsDB or {}
+    local frameDB = db.frame or {}
     parent:SetWidth(W)
     parent:SetHeight(H)
-    local frameDB = db.frame or {}
     parent:SetPoint(frameDB.point or "CENTER", UIParent, frameDB.rpoint or "CENTER",
         frameDB.x or 0, frameDB.y or 15)
     parent:SetFrameStrata("DIALOG")
@@ -636,27 +699,28 @@ CreateHeader = function(parent)
         if left and top then
             parent:ClearAllPoints()
             parent:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
-            db.frame = db.frame or {}
-            db.frame.point = "TOPLEFT"
-            db.frame.rpoint = "BOTTOMLEFT"
-            db.frame.x = left
-            db.frame.y = top
+            local live = _G.TortoiseBotsDB or db
+            live.frame = live.frame or {}
+            live.frame.point = "TOPLEFT"
+            live.frame.rpoint = "BOTTOMLEFT"
+            live.frame.x = left
+            live.frame.y = top
         end
     end)
     TB.dragHeader = dragBar
     TB.ApplySurface(parent, "window")
     -- Two header rows: title and buttons, then the full-width status line.
-    TB.AddWindowHeader(parent, 50)
+    TB.AddWindowHeader(parent, 52)
     if UISpecialFrames then table.insert(UISpecialFrames, "TortoiseBotsManagerFrame") end
 
     local icon = parent:CreateTexture(nil, "ARTWORK")
     icon:SetWidth(36); icon:SetHeight(36)
-    icon:SetPoint("TOPLEFT", parent, "TOPLEFT", C.PAD or 10, -7)
+    icon:SetPoint("TOPLEFT", parent, "TOPLEFT", PAD, -8)
     icon:SetTexture("Interface\\Icons\\Ability_Hunter_Pet_Turtle")
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
     local title = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 8, -1)
+    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 10, -2)
     TB.StyleTitle(title, 14)
     TB.versionTitle = title
     if TB.RefreshVersionLine then TB.RefreshVersionLine() else
@@ -665,9 +729,8 @@ CreateHeader = function(parent)
     end
 
     local versionLine = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    versionLine:SetPoint("TOPLEFT", parent, "TOPLEFT", (C.PAD or 10) + 44, -31)
-    -- The second header row, under the buttons: one line across the window.
-    versionLine:SetWidth(W - (C.PAD or 10) * 2 - 44)
+    versionLine:SetPoint("TOPLEFT", parent, "TOPLEFT", PAD + 46, -32)
+    versionLine:SetWidth(W - PAD * 2 - 210)
     versionLine:SetJustifyH("LEFT")
     if versionLine.SetWordWrap then versionLine:SetWordWrap(false) end
     TB.SetTextColor(versionLine, color("faint"))
@@ -680,14 +743,14 @@ CreateHeader = function(parent)
     glow:SetVertexColor(0.78, 0.53, 0.14, 0.10)
     glow:SetPoint("TOPLEFT", parent, "TOPLEFT", 1, -2)
     glow:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -1, -2)
-    glow:SetHeight(49)
+    glow:SetHeight(51)
 
     local close = CreateFrame("Button", nil, parent, "UIPanelCloseButton")
-    TB.StyleCloseButton(close, -8, -8)
+    TB.StyleCloseButton(close, -10, -10, 20)
 
     -- Mini mode: swap this window for the small fight bar.
     local mini = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"), "mode")
-    mini:SetWidth(40); mini:SetHeight(18)
+    mini:SetWidth(44); mini:SetHeight(20)
     mini:SetPoint("RIGHT", close, "LEFT", -4, 0)
     mini:SetText("Mini")
     setButtonTooltip(mini, "Swap this window for a small bar with the fight buttons. Its + button brings the window back. Also /tbfm mini.", "Mini mode")
@@ -695,7 +758,7 @@ CreateHeader = function(parent)
     TB.miniButton = mini
     -- Info: the server's version and switches (ServerInfo.lua).
     local info = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"), "mode")
-    info:SetWidth(40); info:SetHeight(18)
+    info:SetWidth(44); info:SetHeight(20)
     info:SetPoint("RIGHT", mini, "LEFT", -4, 0)
     info:SetText("Info")
     setButtonTooltip(info, "What this server has switched on: dungeon runs, hiring, world buffs and more.", "Server info")
@@ -703,7 +766,7 @@ CreateHeader = function(parent)
     TB.infoButton = info
     -- Settings: window size, minimap button, mini bar (Settings.lua).
     local gear = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"), "mode")
-    gear:SetWidth(20); gear:SetHeight(18)
+    gear:SetWidth(24); gear:SetHeight(20)
     gear:SetPoint("RIGHT", info, "LEFT", -4, 0)
     local gearIcon = gear:CreateTexture(nil, "ARTWORK")
     gearIcon:SetTexture("Interface\\Icons\\INV_Misc_Gear_01")
@@ -713,9 +776,7 @@ CreateHeader = function(parent)
     setButtonTooltip(gear, "Window size, minimap button and mini bar options. Also /tbfm settings.", "Settings")
     gear:SetScript("OnClick", function(self, button) if TB.ToggleSettings then TB.ToggleSettings() end end)
     TB.settingsButton = gear
-    -- Issue #33: the mouse-enabled drag bar spans the header corner over these
-    -- buttons and eats their clicks in the 1.12 client. End the bar left of
-    -- Mini and raise both buttons above it; the rest of the header still drags.
+    -- End the drag bar left of Settings so top-right clicks stay crisp.
     dragBar:ClearAllPoints()
     dragBar:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
     dragBar:SetPoint("BOTTOMRIGHT", gear, "BOTTOMLEFT", -6, 0)
@@ -749,11 +810,11 @@ local function createRosterClassChips(parent)
     local x = 0
     for i = 1, #CLASS_CHIP_IDS do
         local id = CLASS_CHIP_IDS[i]
-        local width = (id == nil) and 34 or 24
+        local width = (id == nil) and 36 or 26
         local chip = TB.UI.CreateTogglePill(parent, (id == nil) and "All" or nil, width, 20, {
             point = "TOPLEFT",
             x = x,
-            y = -24,
+            y = -28,
             tip = (id == nil) and "Show every class" or ("Show only " .. ((C.CLASS_NAMES and C.CLASS_NAMES[id]) or "this class") .. " bots"),
             tipTitle = classChipLabel(id),
             onClick = function(self, button)
@@ -776,7 +837,7 @@ local function createRosterClassChips(parent)
         end
         chip.classId = id
         table.insert(chips, chip)
-        x = x + width + 2
+        x = x + width + 3
     end
     local caption = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     caption:SetPoint("LEFT", chips[#chips], "RIGHT", 8, 0)
@@ -789,7 +850,7 @@ end
 
 CreateFilterRow = function(parent)
     local search = CreateFrame("EditBox", "TortoiseBotsManagerSearch", parent, "InputBoxTemplate")
-    search:SetWidth(180); search:SetHeight(20)
+    search:SetWidth(190); search:SetHeight(22)
     search:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
     search:SetAutoFocus(false)
     search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
@@ -802,7 +863,7 @@ CreateFilterRow = function(parent)
     TB.StyleEditBox(search, "Search by name")
 
     local clear = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"), "mode")
-    clear:SetWidth(42); clear:SetHeight(20)
+    clear:SetWidth(52); clear:SetHeight(22)
     clear:SetPoint("LEFT", search, "RIGHT", 4, 0)
     clear:SetText("Clear")
     clear:SetScript("OnClick", function(self, button)
@@ -814,8 +875,8 @@ CreateFilterRow = function(parent)
     TB.searchClear = clear
 
     local count = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    count:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -2, -5)
-    count:SetWidth(200)
+    count:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -2, -6)
+    count:SetWidth(220)
     count:SetJustifyH("RIGHT")
     TB.SetTextColor(count, color("muted"))
     TB.countLabel = count
@@ -826,8 +887,6 @@ end
 -- reverses. The marker shows the active column and direction.
 local function paintRosterHeaders(parent)
     local sort = TB.rosterSort or { key = "status", dir = 1 }
-    -- Buttons own their text through the client FontString; the created
-    -- label keeps the column width while the button frames the click area.
     for _, btn in ipairs(parent.headerBtns or {}) do
         local fs = btn.headerLabel
         if fs then
@@ -849,7 +908,7 @@ end
 local function createRosterColumnHeaders(parent)
     local checkAll = CreateFrame("CheckButton", "TortoiseBotsManagerCheckAll", parent, "UICheckButtonTemplate")
     checkAll:SetWidth(20); checkAll:SetHeight(20)
-    checkAll:SetPoint("TOPLEFT", parent, "TOPLEFT", 5, -48)
+    checkAll:SetPoint("TOPLEFT", parent, "TOPLEFT", 5, -54)
     TB.StyleCheckButton(checkAll)
     setButtonTooltip(checkAll, "Select or deselect all bots")
     checkAll:SetScript("OnClick", function(self, button)
@@ -860,16 +919,16 @@ local function createRosterColumnHeaders(parent)
 
     local left = 46
     local headers = {
-        { text = "Name", width = (C.ROSTER_NAME_W or 112) - 17, sortKey = "name" },
-        { text = "Class", width = C.ROSTER_CLASS_W or 70, sortKey = "class" },
-        { text = "Status", width = C.ROSTER_STATUS_W or 138, sortKey = "status" },
-        { text = "Last location", width = 88, sortKey = nil },
+        { text = "Name", width = (C.ROSTER_NAME_W or 114) - 17, sortKey = "name" },
+        { text = "Class", width = C.ROSTER_CLASS_W or 72, sortKey = "class" },
+        { text = "Status", width = C.ROSTER_STATUS_W or 144, sortKey = "status" },
+        { text = "Last location", width = C.ROSTER_LOC_W or 114, sortKey = nil },
     }
     parent.headerBtns = {}
     local x = left
     for _, header in ipairs(headers) do
         local btn = CreateFrame("Button", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        btn:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -48)
+        btn:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -54)
         btn:SetWidth(header.width)
         btn:SetHeight(16)
         btn:RegisterForClicks("LeftButtonUp")
@@ -898,11 +957,9 @@ end
 CreateScroll = function(parent)
     createRosterColumnHeaders(parent)
     local scroll = CreateFrame("ScrollFrame", "TortoiseBotsManagerScroll", parent, "FauxScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -68)
-    -- The scroll bar hangs 6px right of the frame: keep frame + bar
-    -- inside the content width so the bar never leaves the window.
-    scroll:SetWidth(W - (C.PAD or 10) * 2 - 22)
-    scroll:SetHeight(ROW_N * ROW_H + 4)
+    scroll:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -74)
+    scroll:SetWidth(CONTENT_W - 24)
+    scroll:SetHeight(ROW_N * ROW_H + 2)
     scroll:SetScript("OnVerticalScroll", function(self, offset) FauxScrollFrame_OnVerticalScroll(self, offset, ROW_H, TB.Refresh) end)
     TB.scroll = scroll
 
@@ -913,7 +970,7 @@ end
 
 CreateRow = function(parent, scroll, index)
     local row = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    row:SetWidth(W - (C.PAD or 10) * 2 - 22)
+    row:SetWidth(CONTENT_W - 24)
     row:SetHeight(ROW_H - 2)
     row:SetPoint("TOPLEFT", scroll, "TOPLEFT", 0, -(index - 1) * ROW_H)
     TB.ApplySurface(row, "row")
@@ -938,9 +995,10 @@ CreateRow = function(parent, scroll, index)
     row.classIcon:SetWidth(16); row.classIcon:SetHeight(16)
     row.classIcon:SetPoint("LEFT", row.check, "RIGHT", 2, 0)
 
-    local nameWidth = (C.ROSTER_NAME_W or 112) - 17
-    local classWidth = C.ROSTER_CLASS_W or 70
-    local statusWidth = C.ROSTER_STATUS_W or 138
+    local nameWidth = (C.ROSTER_NAME_W or 114) - 17
+    local classWidth = C.ROSTER_CLASS_W or 72
+    local statusWidth = C.ROSTER_STATUS_W or 144
+    local locWidth = C.ROSTER_LOC_W or 114
     row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     row.name:SetPoint("LEFT", row.classIcon, "RIGHT", 3, 0)
     row.name:SetWidth(nameWidth)
@@ -958,7 +1016,7 @@ CreateRow = function(parent, scroll, index)
 
     row.location = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.location:SetPoint("LEFT", row.status, "RIGHT", C.GAP_BTN or 4, 0)
-    row.location:SetWidth(88)
+    row.location:SetWidth(locWidth)
     row.location:SetJustifyH("LEFT")
     TB.SetTextColor(row.location, color("muted"))
 
@@ -1006,16 +1064,13 @@ end
 
 CreateRosterBar = function(parent)
     local bar = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    bar:SetPoint("TOPLEFT", TB.scroll, "BOTTOMLEFT", 0, -6)
-    bar:SetWidth(W - (C.PAD or 10) * 2)
-    bar:SetHeight(58)
+    bar:SetPoint("TOPLEFT", TB.scroll, "BOTTOMLEFT", 0, -8)
+    bar:SetWidth(CONTENT_W)
+    bar:SetHeight(56)
 
-    -- Top line: how many are picked, and the two group-wide helpers that
-    -- need no selection. Bottom line: the five selection actions, equal
-    -- width across the bar.
     local selection = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     selection:SetPoint("LEFT", bar, "LEFT", 2, 15)
-    selection:SetWidth(150)
+    selection:SetWidth(160)
     selection:SetJustifyH("LEFT")
     TB.selectionLabel = selection
     TB.SetTextColor(selection, color("muted"))
@@ -1029,7 +1084,8 @@ CreateRosterBar = function(parent)
         return b
     end
 
-    local BW, GAP = 92, 5
+    local GAP = 4
+    local BW = math.floor((CONTENT_W - GAP * 4) / 5)
     local login  = button("Login", BW, "login", "add", "Log in selected offline owned bots; on an alt-bot playing alone, take it back as your companion")
     login:SetPoint("LEFT", bar, "LEFT", 0, -13)
     local logout = button("Logout", BW, "logout", "logout", "Log out selected online owned bots")
@@ -1040,15 +1096,15 @@ CreateRosterBar = function(parent)
     kick:SetPoint("LEFT", invite, "RIGHT", GAP, 0)
     local summon = button("Summon", BW, "summon", "summon", "Summon selected online bots")
     summon:SetPoint("LEFT", kick, "RIGHT", GAP, 0)
-    local altsummary = TB.UI.CreateButton(bar, "Alt summary", 88, 18, {
+    local altsummary = TB.UI.CreateButton(bar, "Alt summary", 96, 20, {
         onClick = function(self, button)
             if TB.RequestAltSummary then TB.RequestAltSummary() end
         end,
         tip = "Ask each alt-bot playing on its own what it did while you were away. The answers appear in the Log tab, one line per alt-bot.",
     })
     altsummary.flatKind = "mode"; TB.PaintButton(altsummary)
-    altsummary:SetPoint("LEFT", bar, "LEFT", W - (C.PAD or 10) * 2 - 88, 15)
-    local fill = TB.UI.CreateButton(bar, "Fill party", 72, 18, {
+    altsummary:SetPoint("LEFT", bar, "LEFT", CONTENT_W - 96, 15)
+    local fill = TB.UI.CreateButton(bar, "Fill party", 86, 20, {
         onClick = function(self, button)
             local names = TB.GetFillPartyNames and TB.GetFillPartyNames() or {}
             if #names > 0 and TB.QueueRosterBatch then
@@ -1060,7 +1116,7 @@ CreateRosterBar = function(parent)
         tip = "Invite online bots until the party is full (5). Needs no selection.",
     })
     fill.flatKind = "mode"; TB.PaintButton(fill)
-    fill:SetPoint("LEFT", bar, "LEFT", W - (C.PAD or 10) * 2 - 88 - GAP - 72, 15)
+    fill:SetPoint("LEFT", bar, "LEFT", CONTENT_W - 96 - GAP - 86, 15)
 
     TB.lifecycleButtons = { login = login, logout = logout, invite = invite, kick = kick, summon = summon, fill = fill, altsummary = altsummary }
     TB.rosterBar = bar
@@ -1086,6 +1142,8 @@ function TB.RunActionIntent(intent)
         TB.SetStance(string.sub(intent, 8))
     elseif intent == "ready" then
         TB.SendReadyCheck()
+    elseif intent == "raid ready" then
+        if TB.StartRaidReady then TB.StartRaidReady() end
     elseif intent == "totem party drop" then
         TB.SendTotemDrop()
     elseif intent == "downtime" then
@@ -1131,11 +1189,24 @@ TB.UI.CreateActionButton = makeActionButton
 
 -- ── Per-card builders for Actions (Fight & Camp) ───────────────────────────
 
-local function BuildScopeCard(parent)
+local function applyScopeGearButton(button)
+    local hasInventory = serverHasCap("inventory")
+    if not button or button._scopeGearCap == hasInventory then return end
+    button._scopeGearCap = hasInventory
+    if hasInventory then
+        button:SetText("Gear & bags")
+        setButtonTooltip(button, "Open the targeted bot's gear, bags and behaviour.", "Gear & bags")
+    else
+        button:SetText("Bot controls")
+        setButtonTooltip(button, "Open the targeted bot's behaviour, spells and errands.", "Bot controls")
+    end
+end
+
+local function BuildScopeCard(parent, isPrimary, scopeKind)
     local scopeCard = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     scopeCard:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    scopeCard:SetWidth(W - (C.PAD or 10) * 2)
-    scopeCard:SetHeight(32)
+    scopeCard:SetWidth(CONTENT_W)
+    scopeCard:SetHeight(34)
     TB.ApplySurface(scopeCard, "card")
     -- Who gets the orders: a gold edge on the left, the scope in bright text
     -- and a muted line on how to change it.
@@ -1150,20 +1221,16 @@ local function BuildScopeCard(parent)
     scopeIcon:SetPoint("LEFT", scopeCard, "LEFT", 9, 0)
     scopeIcon:SetTexture("Interface\\Icons\\INV_Misc_GroupNeedMore")
     scopeIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    TB.scopeIcon = scopeIcon
 
     local hint = scopeCard:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     hint:SetPoint("LEFT", scopeIcon, "RIGHT", 8, 0)
     hint:SetJustifyH("LEFT")
-    TB.scopeHint = hint
     TB.SetTextColor(hint, color("text"))
 
     local note = scopeCard:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     note:SetPoint("LEFT", hint, "RIGHT", 8, 0)
-    note:SetWidth(250)
     note:SetJustifyH("LEFT")
     TB.SetTextColor(note, color("faint"))
-    TB.scopeNote = note
 
     -- Shown while one of your bots is targeted: opens its gear/bags panel.
     local gearButton = TB.UI.CreateButton(scopeCard, "Gear & bags", 104, 22, {
@@ -1176,13 +1243,53 @@ local function BuildScopeCard(parent)
         tipTitle = "Gear & bags",
         onClick = function(self, button)
             local _, name = targetScope()
-            if name and TB.OpenBotPanel then TB.OpenBotPanel(name) end
+            if name and TB.OpenBotPanel then
+                TB.OpenBotPanel(name, serverHasCap("inventory") and "gear" or "behavior")
+            end
         end,
     })
+    applyScopeGearButton(gearButton)
     gearButton:Hide()
-    TB.scopeGearButton = gearButton
+
+    if isPrimary ~= false then
+        TB.scopeIcon = scopeIcon
+        TB.scopeHint = hint
+        TB.scopeNote = note
+        TB.scopeGearButton = gearButton
+    end
+    TB.scopeCards = TB.scopeCards or {}
+    table.insert(TB.scopeCards, {
+        card = scopeCard,
+        icon = scopeIcon,
+        hint = hint,
+        note = note,
+        gearButton = gearButton,
+        kind = scopeKind,
+    })
 
     return scopeCard
+end
+
+local function ccPlacedMark(markId)
+    local owner = TB.GetCcOwner and TB.GetCcOwner(markId) or nil
+    if owner then return true end
+    local icon = C.CC_MARK_ICONS and C.CC_MARK_ICONS[markId]
+    if not icon or not GetRaidTargetIndex then return false end
+    local units = { "target", "player" }
+    for i = 1, (TB.PartyCount and TB.PartyCount() or 0) do table.insert(units, "party" .. i) end
+    for i = 1, (TB.RaidCount and TB.RaidCount() or 0) do table.insert(units, "raid" .. i) end
+    for _, unit in ipairs(units) do
+        if (unit == "player" or not UnitExists or UnitExists(unit)) then
+            local ok, index = pcall(GetRaidTargetIndex, unit)
+            if ok and index == icon then return true end
+        end
+    end
+    return false
+end
+
+function TB.CcMarkReady(markId)
+    if hasValidEnemyTarget() then return true end
+    return ccPlacedMark(markId)
 end
 
 local function BuildCcMenu(parent, buttons)
@@ -1245,8 +1352,9 @@ local function BuildCcMenu(parent, buttons)
             relPoint = "LEFT",
             x = 164,
             y = 0,
-            tip = "Assign " .. mark.label .. " to the next online bot by name",
+            tip = "Assign " .. mark.label .. " to the next online bot by name (needs an enemy target or a placed mark)",
             onClick = function(self, button)
+                if not TB.CcMarkReady(markId) then return end
                 local cands = TB.GetCcCandidates and TB.GetCcCandidates() or {}
                 if #cands == 0 then return end
                 local current = TB.GetCcOwner and TB.GetCcOwner(markId) or nil
@@ -1304,6 +1412,15 @@ local function BuildCcMenu(parent, buttons)
             if row then
                 local owner = TB.GetCcOwner and TB.GetCcOwner(mark.id) or nil
                 row.ownerText:SetText(owner or "-")
+                local ready = TB.CcMarkReady(mark.id)
+                row.cycle.ready = ready
+                if ready then
+                    row.cycle:Enable()
+                    TB.SetDisabledReason(row.cycle, nil)
+                else
+                    row.cycle:Disable()
+                    TB.SetDisabledReason(row.cycle, "Needs an enemy target or a placed mark.")
+                end
             end
         end
     end
@@ -1326,32 +1443,33 @@ end
 
 local function BuildEngageCard(parent, buttons)
     -- Fight: Combat (attack, stop, interrupt, flee)
-    local card = TB.UI.CreateCard(parent, "COMBAT", W - (C.PAD or 10) * 2, 48, { y = -40, line = true })
-    local btnY = -22
-    buttons.attack    = makeActionButton(card, "attack", 110, 8, btnY)
-    buttons.stop      = makeActionButton(card, "stop", 110, 126, btnY)
-    buttons.interrupt = makeActionButton(card, "interrupt", 110, 244, btnY)
-    buttons.flee      = makeActionButton(card, "flee", 110, 362, btnY)
-    buttons.attack:SetHeight(22); buttons.stop:SetHeight(22)
-    buttons.interrupt:SetHeight(22); buttons.flee:SetHeight(22)
+    local card = TB.UI.CreateCard(parent, "COMBAT", CONTENT_W, 56, { y = -42, line = true })
+    local btnY = -24
+    local w4 = gridWidth(4, 6)
+    buttons.attack    = makeActionButton(card, "attack", w4, gridX(1, 4, 6), btnY)
+    buttons.stop      = makeActionButton(card, "stop", w4, gridX(2, 4, 6), btnY)
+    buttons.interrupt = makeActionButton(card, "interrupt", w4, gridX(3, 4, 6), btnY)
+    buttons.flee      = makeActionButton(card, "flee", w4, gridX(4, 4, 6), btnY)
+    buttons.attack:SetHeight(24); buttons.stop:SetHeight(24)
+    buttons.interrupt:SetHeight(24); buttons.flee:SetHeight(24)
     return card
 end
 
 local function BuildPullCard(parent, buttons)
     -- Pull & Focus: pull, pullback with timers, focus skull, cc mark cover
-    -- the button row; End pull sits in the timer row as the small
-    -- "stop pulling" escape next to the timing controls.
-    local card = TB.UI.CreateCard(parent, "PULL & FOCUS", W - (C.PAD or 10) * 2, 68, { y = -96, line = true })
-    local btnY = -22
-    buttons.pull      = makeActionButton(card, "pull", 110, 8, btnY)
-    buttons.pullback  = makeActionButton(card, "pullback", 110, 126, btnY)
+    -- the button row; End pull and Self pull sit in the timer row.
+    local card = TB.UI.CreateCard(parent, "PULL & FOCUS", CONTENT_W, 84, { y = -106, line = true })
+    local btnY = -24
+    local w4 = gridWidth(4, 6)
+    buttons.pull      = makeActionButton(card, "pull", w4, gridX(1, 4, 6), btnY)
+    buttons.pullback  = makeActionButton(card, "pullback", w4, gridX(2, 4, 6), btnY)
 
     buttons.pullTimer = TB.UI.CreateStepper(card, {
         relTo = buttons.pull,
         point = "TOPLEFT",
         relPoint = "BOTTOMLEFT",
-        x = 1,
-        y = -2,
+        x = 6,
+        y = -6,
         tip = "Seconds the other bots wait before joining a Pull (0-60, shift-click = 5).",
         tipTitle = "Pull timer",
         get = function()
@@ -1371,8 +1489,8 @@ local function BuildPullCard(parent, buttons)
         relTo = buttons.pullback,
         point = "TOPLEFT",
         relPoint = "BOTTOMLEFT",
-        x = 1,
-        y = -2,
+        x = 6,
+        y = -6,
         tip = "Seconds the other bots wait after the tank is back from a Pull back (0-60, shift-click = 5).",
         tipTitle = "Pull timer",
         get = function()
@@ -1390,24 +1508,20 @@ local function BuildPullCard(parent, buttons)
 
     TB.pullTimers = { pull = buttons.pullTimer, pullback = buttons.pullbackTimer }
 
-    buttons.endPull = makeActionButton(card, "end pull", 110, 244, -46)
-    buttons.endPull:SetHeight(18)
-    -- 12px icon inside the 18px button: the 3px top/bottom button bevels
-    -- leave 12px of interior, so a 16px icon would bleed onto the borders.
+    buttons.endPull = makeActionButton(card, "end pull", w4, gridX(3, 4, 6), -54)
+    buttons.endPull:SetHeight(22)
     if buttons.endPull.icon then
-        buttons.endPull.icon:SetWidth(12); buttons.endPull.icon:SetHeight(12)
+        buttons.endPull.icon:SetWidth(14); buttons.endPull.icon:SetHeight(14)
     end
-    -- Engage sits beside End pull in the timer row: you pull yourself, so
-    -- it needs no enemy target, only the engage capability.
-    buttons.engage = makeActionButton(card, "engage", 110, 362, -46)
-    buttons.engage:SetHeight(18)
+    buttons.engage = makeActionButton(card, "engage", w4, gridX(4, 4, 6), -54)
+    buttons.engage:SetHeight(22)
     if buttons.engage.icon then
-        buttons.engage.icon:SetWidth(12); buttons.engage.icon:SetHeight(12)
+        buttons.engage.icon:SetWidth(14); buttons.engage.icon:SetHeight(14)
     end
-    buttons.focusSkull = makeActionButton(card, "focus skull", 110, 244, btnY)
-    buttons.ccMoon     = makeActionButton(card, "cc moon", 110, 362, btnY)
-    buttons.pull:SetHeight(22); buttons.pullback:SetHeight(22)
-    buttons.focusSkull:SetHeight(22); buttons.ccMoon:SetHeight(22)
+    buttons.focusSkull = makeActionButton(card, "focus skull", w4, gridX(3, 4, 6), btnY)
+    buttons.ccMoon     = makeActionButton(card, "cc moon", w4, gridX(4, 4, 6), btnY)
+    buttons.pull:SetHeight(24); buttons.pullback:SetHeight(24)
+    buttons.focusSkull:SetHeight(24); buttons.ccMoon:SetHeight(24)
     buttons.ccMoon:SetText("CC Mark")
     buttons.ccMoon:SetScript("OnClick", function(self, button) TB.ToggleCcMenu() end)
     buttons.ccMark     = buttons.ccMoon
@@ -1416,35 +1530,42 @@ local function BuildPullCard(parent, buttons)
 end
 
 local function BuildMoveCard(parent, buttons)
-    -- Move: six orders plus stance pills inline on one row.
-    local card = TB.UI.CreateCard(parent, "MOVE", W - (C.PAD or 10) * 2, TB.UI.Grid.CARD_MOVE_H or 76, { y = -172, line = true })
+    -- Move: six orders plus melee stance pills cleanly separated in two rows.
+    local card = TB.UI.CreateCard(parent, "MOVE & STANCE", CONTENT_W, TB.UI.Grid.CARD_MOVE_H or 82, { y = -198, line = true })
     local btnY = -24
-    buttons.follow   = makeActionButton(card, "follow", 74, 8, btnY)
-    buttons.stay     = makeActionButton(card, "stay", 74, 85, btnY)
-    buttons.come     = makeActionButton(card, "come", 74, 162, btnY)
+    local w6 = gridWidth(6, 4)
+    buttons.follow   = makeActionButton(card, "follow", w6, gridX(1, 6, 4), btnY)
+    buttons.stay     = makeActionButton(card, "stay", w6, gridX(2, 6, 4), btnY)
+    buttons.come     = makeActionButton(card, "come", w6, gridX(3, 6, 4), btnY)
     buttons.hold     = buttons.come
-    buttons.guard    = makeActionButton(card, "guard", 74, 239, btnY)
-    buttons.free     = makeActionButton(card, "free", 74, 316, btnY)
-    buttons.use      = makeActionButton(card, "use", 74, 393, btnY)
-    buttons.follow:SetHeight(20); buttons.stay:SetHeight(20); buttons.come:SetHeight(20)
-    buttons.guard:SetHeight(20); buttons.free:SetHeight(20); buttons.use:SetHeight(20)
+    buttons.guard    = makeActionButton(card, "guard", w6, gridX(4, 6, 4), btnY)
+    buttons.free     = makeActionButton(card, "free", w6, gridX(5, 6, 4), btnY)
+    buttons.use      = makeActionButton(card, "use", w6, gridX(6, 6, 4), btnY)
+    for _, key in ipairs({ "follow", "stay", "come", "guard", "free", "use" }) do
+        local b = buttons[key]
+        if b then
+            b:SetHeight(22)
+            if b.icon then b.icon:SetWidth(14); b.icon:SetHeight(14) end
+        end
+    end
     TB.stancePills = {}
     local stanceIds = { "near", "tank", "turnback", "behind" }
     local stanceLabels = { near = "Near", tank = "Tank", turnback = "Turnback", behind = "Behind" }
-    -- The melee stance pills get a caption so the row reads as a choice.
     local stanceCaption = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    stanceCaption:SetPoint("TOPLEFT", card, "TOPLEFT", 9, -51)
-    stanceCaption:SetWidth(56)
+    stanceCaption:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -57)
+    stanceCaption:SetWidth(52)
     stanceCaption:SetJustifyH("LEFT")
     stanceCaption:SetText("Melee")
     TB.SetTextColor(stanceCaption, color("muted"))
     card.stanceCaption = stanceCaption
+    local stanceW = math.floor(((CONTENT_W - CARD_INSET) - 68 - 3 * 5) / 4)
     for i, id in ipairs(stanceIds) do
         local def = TB.GetActionDefinition and TB.GetActionDefinition("stance " .. id)
         local label = stanceLabels[id] or id
-        local btn = TB.UI.CreateTogglePill(card, label, 98, 20, {
-            x = 65 + (i - 1) * 102,
-            y = -46,
+        local btn = TB.UI.CreateTogglePill(card, label, stanceW, 20, {
+            x = 68 + (i - 1) * (stanceW + 5),
+            y = -53,
+            intent = "stance " .. id,
             tip = ((def and def.tip) or (TB.ActionTooltip and TB.ActionTooltip("stance " .. id)) or "")
                 .. " Right-click: pin it to the mini bar.",
             tipTitle = (label .. " stance"),
@@ -1456,6 +1577,7 @@ local function BuildMoveCard(parent, buttons)
                 end
             end,
         })
+        btn.actionIntent = "stance " .. id
         btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
         TB.stancePills[id] = btn
     end
@@ -1464,22 +1586,39 @@ local function BuildMoveCard(parent, buttons)
 end
 
 local function BuildSwitchesCard(parent, buttons)
-    -- Party switches: state comes from the server (TBM:BOTSTATE) and shows
-    -- as the button's look: lit gold when on, dimmed when off, gold text
-    -- with "~" when the bots disagree. One row of five compact buttons.
-    local card = TB.UI.CreateCard(parent, "PARTY SWITCHES", W - (C.PAD or 10) * 2, TB.UI.Grid.CARD_SWITCH_H or 48, { y = -252, line = true })
-    local btnY = -22
+    local card = TB.UI.CreateCard(parent, "PARTY SWITCHES", CONTENT_W, TB.UI.Grid.CARD_SWITCH_H or 56, { y = -288, line = true })
+    local btnY = -24
     TB.toggleButtons = {}
     local switchIdx = 1
     for _, def in ipairs(C.ACTION_DEFINITIONS or {}) do
         if def.section == "switch" then
-            local btn = makeActionButton(card, def.intent, 91, 8 + (switchIdx - 1) * 93, btnY)
-            btn:SetHeight(22)
+            local btn = makeActionButton(card, def.intent, 103, 8 + (switchIdx - 1) * 108, btnY)
+            btn:SetHeight(24)
             if btn.icon then btn.icon:Show() end
+            -- Status lamp mirrors the BotPanel chips: green on, grey off,
+            -- amber mixed/unknown. Enabled-off stays bright; grey text is
+            -- reserved for controls that cannot be clicked.
+            local lamp = btn:CreateTexture(nil, "OVERLAY")
+            lamp:SetWidth(5); lamp:SetHeight(5)
+            lamp:SetPoint("RIGHT", btn, "RIGHT", -6, 0)
+            TB.SetColorTexture(lamp, 0.45, 0.45, 0.45, 1)
+            btn.lamp = lamp
+            local fs = btn.GetFontString and btn:GetFontString()
+            if fs and fs.SetPoint then
+                fs:ClearAllPoints()
+                fs:SetPoint("CENTER", btn, "CENTER", 0, 0)
+            end
             btn.toggle = { key = def.toggle, intent = def.intent, send = def.send, label = def.label, tip = def.tip }
             btn:SetScript("OnEnter", function(self, motion)
                 if not GameTooltip then return end
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+                if reason then
+                    GameTooltip:SetText(reason, 1, 0.82, 0)
+                    GameTooltip:AddLine(self.toggle.tip, 0.65, 0.65, 0.65, 1)
+                    GameTooltip:Show()
+                    return
+                end
                 GameTooltip:SetText(self.toggle.label, 1, 0.82, 0)
                 GameTooltip:AddLine(self.toggle.tip, 1, 1, 1, 1)
                 local st = self.switchState
@@ -1504,76 +1643,78 @@ local function BuildSwitchesCard(parent, buttons)
 end
 
 local function BuildTacticsCard(parent, buttons)
-    -- Combat tactics: one-shot strategy orders (kiting, auto-mark, focus
-    -- fire, fear). The server confirms each via "Strategy change" text.
-    local card = TB.UI.CreateCard(parent, "TACTICS", W - (C.PAD or 10) * 2, TB.UI.Grid.CARD_TACTIC_H or 48, { y = -308, line = true })
-    buttons.tacticKite = makeActionButton(card, "strategy ~kite", 110, 8, -22)
-    buttons.tacticMark = makeActionButton(card, "strategy ~mark rti", 110, 126, -22)
-    buttons.tacticFocus = makeActionButton(card, "strategy ~focus", 110, 244, -22)
-    buttons.tacticAoeFear = makeActionButton(card, "strategy ~aoe fear", 110, 362, -22)
-    buttons.tacticKite:SetHeight(22)
-    buttons.tacticMark:SetHeight(22)
-    buttons.tacticFocus:SetHeight(22)
-    buttons.tacticAoeFear:SetHeight(22)
+    local card = TB.UI.CreateCard(parent, "TACTICS", CONTENT_W, TB.UI.Grid.CARD_TACTIC_H or 56, { y = -352, line = true })
+    local w4 = gridWidth(4, 6)
+    buttons.tacticKite = makeActionButton(card, "strategy ~kite", w4, gridX(1, 4, 6), -24)
+    buttons.tacticMark = makeActionButton(card, "strategy ~mark rti", w4, gridX(2, 4, 6), -24)
+    buttons.tacticFocus = makeActionButton(card, "strategy ~focus", w4, gridX(3, 4, 6), -24)
+    buttons.tacticAoeFear = makeActionButton(card, "strategy ~aoe fear", w4, gridX(4, 4, 6), -24)
+    buttons.tacticKite:SetHeight(24)
+    buttons.tacticMark:SetHeight(24)
+    buttons.tacticFocus:SetHeight(24)
+    buttons.tacticAoeFear:SetHeight(24)
     return card
 end
 
 local function BuildRestCard(campFrame, buttons)
-    -- Camp chores: Rest, ready, repair, sell, train, release, rebuff, reset, downtime.
-    local card = TB.UI.CreateCard(campFrame, "REST, REPAIR & TRAIN", W - (C.PAD or 10) * 2, 146, { y = -18, line = true })
+    local card = TB.UI.CreateCard(campFrame, "REST, REPAIR & TRAIN", CONTENT_W,
+        TB.UI.Grid.CARD_REST_H or 152, { y = -42, line = true })
     local btnY = -24
-    -- Rows by errand: recover, town chores, fixes; Downtime (own alts
-    -- only) gets the last row with a line saying what it does.
-    buttons.rest    = makeActionButton(card, "rest", 150, 8, btnY)
-    buttons.ready   = makeActionButton(card, "ready", 150, 165, btnY)
-    buttons.rebuff  = makeActionButton(card, "rebuff", 150, 322, btnY)
-    buttons.repair  = makeActionButton(card, "repair", 150, 8, -54)
-    buttons.sell    = makeActionButton(card, "sell", 150, 165, -54)
-    buttons.learn   = makeActionButton(card, "learn", 150, 322, -54)
-    buttons.release = makeActionButton(card, "release", 150, 8, -84)
+    local w3 = gridWidth(3, 7)
+    buttons.rest    = makeActionButton(card, "rest", w3, gridX(1, 3, 7), btnY)
+    buttons.ready   = makeActionButton(card, "ready", w3, gridX(2, 3, 7), btnY)
+    buttons.rebuff  = makeActionButton(card, "rebuff", w3, gridX(3, 3, 7), btnY)
+    buttons.repair  = makeActionButton(card, "repair", w3, gridX(1, 3, 7), -52)
+    buttons.sell    = makeActionButton(card, "sell", w3, gridX(2, 3, 7), -52)
+    buttons.learn   = makeActionButton(card, "learn", w3, gridX(3, 3, 7), -52)
+    buttons.release = makeActionButton(card, "release", w3, gridX(1, 3, 7), -80)
     buttons.release.tooltipExtra = function(self)
         if TB.DeathIntent and TB.DeathIntent() == "corpse run" then
             return "Now: ghosts run back to their corpses."
         end
         return nil
     end
-    buttons.resetTactics = makeActionButton(card, "strategy reset", 150, 165, -84)
-    buttons.totem = makeActionButton(card, "totem party drop", 150, 322, -84)
-    buttons.downtime = makeActionButton(card, "downtime", 150, 8, -114)
+    buttons.resetTactics = makeActionButton(card, "strategy reset", w3, gridX(2, 3, 7), -80)
+    buttons.totem = makeActionButton(card, "totem party drop", w3, gridX(3, 3, 7), -80)
+    buttons.downtime = makeActionButton(card, "downtime", w3, gridX(1, 3, 7), -108)
+    buttons.raidReady = makeActionButton(card, "raid ready", w3, gridX(2, 3, 7), -108)
     local downtimeNote = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    downtimeNote:SetPoint("LEFT", buttons.downtime, "RIGHT", 10, 0)
-    downtimeNote:SetWidth(296)
+    downtimeNote:SetPoint("TOPLEFT", card, "TOPLEFT", gridX(3, 3, 7), -110)
+    downtimeNote:SetWidth(w3)
     downtimeNote:SetJustifyH("LEFT")
-    downtimeNote:SetText("Own alts: trainer, vendor and repair, then back to you.")
+    downtimeNote:SetText("Downtime: alts train, repair and return.")
     TB.SetTextColor(downtimeNote, color("faint"))
     card.downtimeNote = downtimeNote
+    TB.downtimeNote = downtimeNote
     return card
 end
 
 local function BuildFormationCard(campFrame)
-    -- Formation pills with a line describing the active one, two rows of five.
-    local card = TB.UI.CreateCard(campFrame, "FORMATION", W - (C.PAD or 10) * 2, 100, { y = -168, line = true })
+    local card = TB.UI.CreateCard(campFrame, "FORMATION", CONTENT_W, 104, { y = -202, line = true })
     local pills = {}
     local formationTips = {}
+    local formW = gridWidth(5, 6)
     for i, def in ipairs(C.FORMATIONS or {}) do
         local id = def.id
         local row = (i > 5) and 1 or 0
         local col = (i > 5) and (i - 6) or (i - 1)
         formationTips[id] = def.label .. ": " .. def.tip
-        local btn = TB.UI.CreateTogglePill(card, def.label, 90, 20, {
-            x = 8 + col * 93,
+        local btn = TB.UI.CreateTogglePill(card, def.label, formW, 20, {
+            x = gridX(col + 1, 5, 6),
             y = -26 - row * 24,
+            intent = "formation " .. id,
             tip = def.tip .. " Applies to the whole party, or only the targeted bot.",
             tipTitle = def.label,
             onClick = function(self, button)
                 TB.SetFormation(id)
             end,
         })
+        btn.actionIntent = "formation " .. id
         pills[id] = btn
     end
     local formDesc = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    formDesc:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -78)
-    formDesc:SetWidth(460); formDesc:SetJustifyH("LEFT")
+    formDesc:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -80)
+    formDesc:SetWidth(CONTENT_W - 20); formDesc:SetJustifyH("LEFT")
     TB.SetTextColor(formDesc, color("muted"))
 
     TB.formationPills = pills
@@ -1589,11 +1730,10 @@ local function BuildFormationCard(campFrame)
 end
 
 local function BuildQuestsCard(campFrame, buttons)
-    -- Party quests: accept/share loop over grouped bots, grind toggles the
-    -- autonomous grind strategy for the whole party.
-    local card = TB.UI.CreateCard(campFrame, "QUESTS", W - (C.PAD or 10) * 2, 58, { y = -272, line = true })
-    buttons.acceptQuest = TB.UI.CreateButton(card, "Accept", 150, 26, {
-        x = 8, y = -24,
+    local card = TB.UI.CreateCard(campFrame, "QUESTS", CONTENT_W, 60, { y = -314, line = true })
+    local w3 = gridWidth(3, 7)
+    buttons.acceptQuest = TB.UI.CreateButton(card, "Accept", w3, 26, {
+        x = gridX(1, 3, 7), y = -24,
         icon = "Interface\\Icons\\INV_Misc_Book_08",
         tip = "Accept the quest you were offered on every grouped bot.",
         tipTitle = "Accept",
@@ -1601,8 +1741,9 @@ local function BuildQuestsCard(campFrame, buttons)
             TB.SendQuestOrders("accept")
         end,
     })
-    buttons.shareQuest = TB.UI.CreateButton(card, "Share", 150, 26, {
-        x = 165, y = -24,
+    buttons.acceptQuest.feedbackKey = "quest:accept"
+    buttons.shareQuest = TB.UI.CreateButton(card, "Share", w3, 26, {
+        x = gridX(2, 3, 7), y = -24,
         icon = "Interface\\Icons\\INV_Letter_15",
         tip = "Share your tracked quests with every grouped bot.",
         tipTitle = "Share",
@@ -1610,7 +1751,13 @@ local function BuildQuestsCard(campFrame, buttons)
             TB.SendQuestOrders("share")
         end,
     })
-    buttons.grind = makeActionButton(card, "strategy +grind", 150, 322, -24)
+    buttons.shareQuest.feedbackKey = "quest:share"
+    buttons.grind = makeActionButton(card, "strategy +grind", w3, gridX(3, 3, 7), -24)
+    local grindLamp = buttons.grind:CreateTexture(nil, "OVERLAY")
+    grindLamp:SetWidth(5); grindLamp:SetHeight(5)
+    grindLamp:SetPoint("RIGHT", buttons.grind, "RIGHT", -6, 0)
+    TB.SetColorTexture(grindLamp, 0.45, 0.45, 0.45, 1)
+    buttons.grind.lamp = grindLamp
     return card
 end
 
@@ -1626,28 +1773,23 @@ TB.UI.BuildFormationCard = BuildFormationCard
 TB.UI.BuildQuestsCard    = BuildQuestsCard
 
 CreateActions = function(parent)
+    TB.scopeCards = {}
     local frame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     frame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    frame:SetWidth(W - (C.PAD or 10) * 2)
-    frame:SetHeight(300)
+    frame:SetWidth(CONTENT_W)
+    frame:SetHeight(CONTENT_H)
 
-    -- Scope Banner Card
-    BuildScopeCard(frame)
+    BuildScopeCard(frame, true)
 
     -- Camp: the between-fights view, a sibling of the Fight view.
     local campFrame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     campFrame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    campFrame:SetWidth(W - (C.PAD or 10) * 2)
-    campFrame:SetHeight(300)
-    local campHint = campFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    campHint:SetPoint("TOPLEFT", campFrame, "TOPLEFT", 6, 0)
-    campHint:SetWidth(468); campHint:SetJustifyH("LEFT")
-    TB.SetTextColor(campHint, color("muted"))
-    TB.campScopeHint = campHint
+    campFrame:SetWidth(CONTENT_W)
+    campFrame:SetHeight(CONTENT_H)
+    BuildScopeCard(campFrame, false)
 
     local buttons = {}
 
-    -- Build cards for Fight view
     BuildCcMenu(frame, buttons)
     TB.fightCards = {
         engage = BuildEngageCard(frame, buttons),
@@ -1657,16 +1799,16 @@ CreateActions = function(parent)
         tactics = BuildTacticsCard(frame, buttons),
     }
 
-    -- Build cards for Camp view
     BuildRestCard(campFrame, buttons)
     BuildFormationCard(campFrame)
     BuildQuestsCard(campFrame, buttons)
 
     local campTip = campFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    campTip:SetPoint("TOPLEFT", campFrame, "TOPLEFT", 6, -342)
-    campTip:SetWidth(468); campTip:SetJustifyH("LEFT")
-    campTip:SetText("Gear, bags and per-bot habits: bag icon on the Party tab, or target a bot and use Gear & bags on Fight.")
+    campTip:SetPoint("TOPLEFT", campFrame, "TOPLEFT", 6, -384)
+    campTip:SetWidth(CONTENT_W - 12); campTip:SetJustifyH("LEFT")
+    campTip:SetText("Gear, bags & per-bot habits: bag icon on Party, or target a bot above for Gear & bags.")
     TB.SetTextColor(campTip, color("muted"))
+    TB.campTip = campTip
     TB.campFrame = campFrame
     TB.actionButtons = buttons
     TB.actions = buttons
@@ -1679,7 +1821,7 @@ CreateStatusBar = function(parent)
     TB.SetColorTexture(strip, 0, 0, 0, 0.28)
     strip:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", 1, 1)
     strip:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -1, 1)
-    strip:SetHeight(23)
+    strip:SetHeight(25)
     local line = parent:CreateTexture(nil, "BORDER")
     local hl = TB.Theme("hairline")
     TB.SetColorTexture(line, hl[1], hl[2], hl[3], hl[4])
@@ -1687,17 +1829,28 @@ CreateStatusBar = function(parent)
     line:SetPoint("BOTTOMRIGHT", strip, "TOPRIGHT", 0, 0)
     line:SetHeight(1)
     local dot = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    dot:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", C.PAD or 10, 7)
+    dot:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", PAD, 8)
     dot:SetText("|cff757575○|r")
     TB.statusDot = dot
 
     local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    fs:SetPoint("LEFT", dot, "RIGHT", 4, 0)
-    fs:SetWidth(W - (C.PAD or 10) * 2 - 20)
+    fs:SetPoint("LEFT", dot, "RIGHT", 5, 0)
+    fs:SetWidth(W - PAD * 2 - 20 - 80)
     fs:SetJustifyH("LEFT")
     TB.SetTextColor(fs, color("muted"))
     fs:SetText("Ready.")
     TB.statusText = fs
+
+    local sync = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"), "mode")
+    sync:SetWidth(54); sync:SetHeight(20)
+    sync:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -PAD, 3)
+    sync:SetText("Sync")
+    setButtonTooltip(sync, "Re-run the server handshake and refresh the roster.", "Sync with server")
+    sync:SetScript("OnClick", function()
+        if TB.SyncHandshake then TB.SyncHandshake() end
+    end)
+    TB.syncButton = sync
+    TB.handshakeSyncButton = sync
 end
 
 -- ── public ──────────────────────────────────────────────────────────────────
@@ -1721,79 +1874,124 @@ function TB.InitUI()
 
     CreateStatusBar(main)
 
-    -- Tab bar: flat text tabs spread across the full width; the open tab is
-    -- bright with a gold underline, the others muted. One hairline under
-    -- the whole bar separates navigation from content.
-    local tabBar = CreateFrame("Frame", nil, main, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    tabBar:SetPoint("TOPLEFT", main, "TOPLEFT", C.PAD or 10, -54)
-    tabBar:SetWidth(W - (C.PAD or 10) * 2)
-    tabBar:SetHeight(24)
-    local tabLine = tabBar:CreateTexture(nil, "BACKGROUND")
-    TB.SetColorTexture(tabLine, 1, 1, 1, 0.08)
-    tabLine:SetPoint("BOTTOMLEFT", tabBar, "BOTTOMLEFT", 0, 0)
-    tabLine:SetPoint("BOTTOMRIGHT", tabBar, "BOTTOMRIGHT", 0, 0)
-    tabLine:SetHeight(1)
+    -- Left navigation rail: four task-oriented sections separated by a crisp
+    -- vertical hairline from the main content canvas.
+    local navBar = CreateFrame("Frame", nil, main, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    navBar:SetPoint("TOPLEFT", main, "TOPLEFT", PAD, -58)
+    navBar:SetWidth(NAV_W)
+    navBar:SetHeight(CONTENT_H)
+    local navLine = navBar:CreateTexture(nil, "BORDER")
+    local hl = TB.Theme("hairline")
+    TB.SetColorTexture(navLine, hl[1], hl[2], hl[3], hl[4])
+    navLine:SetPoint("TOPRIGHT", navBar, "TOPRIGHT", 0, 0)
+    navLine:SetPoint("BOTTOMRIGHT", navBar, "BOTTOMRIGHT", 0, 0)
+    navLine:SetWidth(1)
 
-    local function makeTab(label, offset)
-        local button = CreateFrame("Button", nil, tabBar, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        button:SetWidth(76); button:SetHeight(24)
-        button:SetPoint("LEFT", tabBar, "LEFT", offset, 0)
-        button:EnableMouse(true); button:RegisterForClicks("LeftButtonUp")
-        local fill = button:CreateTexture(nil, "BACKGROUND")
-        if not TB.SetMediaTexture(fill, "gradient") then TB.SetColorTexture(fill, 1, 1, 1, 1) end
-        fill:SetPoint("TOPLEFT", button, "TOPLEFT", 1, 0)
-        fill:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", -1, 0)
-        fill:SetVertexColor(COL.accent[1], COL.accent[2], COL.accent[3], 0.0)
-        button.fill = fill
-        local text = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        text:SetPoint("CENTER", button, "CENTER", 0, 0)
-        if text.SetFont then text:SetFont("Fonts\\FRIZQT__.TTF", 11) end
-        text:SetText(label)
-        button.text = text
-        local underline = button:CreateTexture(nil, "ARTWORK")
-        TB.SetColorTexture(underline, COL.accentHi[1], COL.accentHi[2], COL.accentHi[3], 1)
-        underline:SetPoint("BOTTOMLEFT", button, "BOTTOMLEFT", 6, 0)
-        underline:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", -6, 0)
-        underline:SetHeight(2)
-        underline:Hide()
-        button.underline = underline
-        local highlight = button:CreateTexture(nil, "HIGHLIGHT")
-        highlight:SetPoint("TOPLEFT", button, "TOPLEFT", 1, 0)
-        highlight:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", -1, 1)
-        TB.SetColorTexture(highlight, 1, 1, 1, 0.05)
+    local navCollapsed = (TortoiseBotsDB and TortoiseBotsDB.navCollapsed) and true or false
+
+    local function makeNavHeader(label)
+        local fs = navBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        fs:SetWidth(NAV_W - 12)
+        fs:SetHeight(14)
+        fs:SetJustifyH("LEFT")
+        fs:SetText(label)
+        TB.SetTextColor(fs, color("title"))
+        return fs
+    end
+
+    local NAV_DESC = {
+        actions = "Combat orders, pulls, movement and party switches",
+        camp = "Rest, repair, train, formations and quests",
+        raid = "Encounter helpers and bot raid tactics",
+        party = "Party roles, vitals and bot shortcuts",
+        armory = "Gear readiness, stats and equipped slots",
+        hire = "Hire a companion or a raid roster",
+        roster = "Owned bots and alts, invites and grouping",
+        guild = "Claimed guild bots, orders and bank access",
+        dungeon = "Automated dungeon runs and live run controls",
+        loot = "Group loot and roll history",
+        log = "Chronological bot and server activity",
+    }
+
+    local function makeNavItem(label, iconPath, key)
+        local button = CreateFrame("Button", nil, navBar, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        button:SetWidth(NAV_W - 8)
+        button:SetHeight(NAV_ROW_H)
+        button:EnableMouse(true)
+        button:RegisterForClicks("LeftButtonUp")
+        TB.StyleNavItem(button, iconPath, label)
+        local desc = NAV_DESC[key] or ""
+        button.navTitle = label
+        button.navDesc = desc
+        if button.SetMotionScriptsWhileDisabled then button:SetMotionScriptsWhileDisabled(true) end
+        button:SetScript("OnEnter", function(self, motion)
+            if not GameTooltip then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            local reason = self.contextReason or (TB.DisabledReason and TB.DisabledReason(self)) or nil
+            if reason then
+                GameTooltip:SetText(reason)
+                if desc ~= "" then GameTooltip:AddLine(desc, 0.65, 0.65, 0.65, 1) end
+            else
+                GameTooltip:SetText(label)
+                if desc ~= "" then GameTooltip:AddLine(desc, 0.9, 0.9, 0.9, 1) end
+            end
+            GameTooltip:Show()
+        end)
+        button:SetScript("OnLeave", function(self) if GameTooltip then GameTooltip:Hide() end end)
         return button
     end
 
-    -- Tabs by kind of work: Fight (in a pull), Camp (between pulls), Party
-    -- (who does what), Hire (only while the server allows hiring anywhere),
-    -- Guild (claimed bots), Armory (gear readiness, only while the server
-    -- sends its snapshot), Roster (who is logged in), Raid (raid only),
-    -- Dungeon (only while the server runs the dungeon run leader), Positions
-    -- (place, rally and fall back), Loot (only
-    -- while the server keeps loot history), Log.
-    local tabActions = makeTab("Fight", 0)
-    local tabCamp = makeTab("Camp", 80)
-    local tabParty = makeTab("Party", 160)
-    local tabHire = makeTab("Hire", 240)
-    local tabGuild = makeTab("Guild", 320)
-    local tabArmory = makeTab("Armory", 360)
-    local tabRoster = makeTab("Roster", 400)
-    local tabRaid = makeTab("Raid", 480)
-    local tabDungeon = makeTab("Dungeon", 560)
-    local tabPositions = makeTab("Positions", 600)
-    local tabLoot = makeTab("Loot", 640)
-    local tabLog = makeTab("Log", 720)
+    local navSections = {
+        { header = makeNavHeader("COMMAND"), items = { "actions", "camp", "raid" } },
+        { header = makeNavHeader("GROUP"),   items = { "party", "armory", "hire" } },
+        { header = makeNavHeader("BOTS & GUILD"), items = { "roster", "guild" } },
+        { header = makeNavHeader("ACTIVITIES"),     items = { "dungeon", "loot", "log" } },
+    }
+
+    local tabActions = makeNavItem("Fight", "Interface\\Icons\\Ability_Warrior_OffensiveStance", "actions")
+    local tabCamp    = makeNavItem("Camp", "Interface\\Icons\\INV_Misc_Food_15", "camp")
+    local tabParty   = makeNavItem("Party", "Interface\\Icons\\INV_Misc_GroupNeedMore", "party")
+    local tabHire    = makeNavItem("Hire", "Interface\\Icons\\INV_Misc_Coin_02", "hire")
+    local tabGuild   = makeNavItem("Guild", "Interface\\Icons\\INV_Shirt_GuildTabard_01", "guild")
+    local tabArmory  = makeNavItem("Armory", "Interface\\Icons\\INV_Chest_Plate06", "armory")
+    local tabRoster  = makeNavItem("Roster", "Interface\\Icons\\INV_Letter_18", "roster")
+    local tabRaid    = makeNavItem("Raid", "Interface\\Icons\\INV_Misc_Head_Dragon_01", "raid")
+    local tabDungeon = makeNavItem("Dungeon", "Interface\\Icons\\INV_Misc_Key_14", "dungeon")
+    local tabLoot    = makeNavItem("Loot", "Interface\\Icons\\INV_Box_01", "loot")
+    local tabLog     = makeNavItem("Log", "Interface\\Icons\\INV_Misc_Book_09", "log")
+
+    local navToggle = TB.StyleButton(CreateFrame("Button", nil, navBar, "UIPanelButtonTemplate"), "mode")
+    navToggle:SetWidth(24); navToggle:SetHeight(20)
+    navToggle:SetPoint("BOTTOMLEFT", navBar, "BOTTOMLEFT", 4, 4)
+    navToggle:SetText("<")
+    navToggle:SetScript("OnClick", function(self, button)
+        if TB.SetNavCollapsed then TB.SetNavCollapsed(not navCollapsed) end
+    end)
+    navToggle:SetScript("OnEnter", function(self, motion)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(navCollapsed and "Expand navigation" or "Collapse navigation")
+        GameTooltip:AddLine(navCollapsed and "Show the tab names again." or "Show icons only to give the content more room.",
+            0.9, 0.9, 0.9, 1)
+        GameTooltip:Show()
+    end)
+    navToggle:SetScript("OnLeave", function(self) if GameTooltip then GameTooltip:Hide() end end)
+    TB.navToggle = navToggle
+
     local content = CreateFrame("Frame", nil, main, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    content:SetPoint("TOPLEFT", tabBar, "BOTTOMLEFT", 0, -4)
-    content:SetWidth(W - (C.PAD or 10) * 2)
-    content:SetHeight(360)
+    content:SetPoint("TOPLEFT", navBar, "TOPRIGHT", PAD, 0)
+    content:SetWidth(CONTENT_W)
+    content:SetHeight(CONTENT_H)
+    main.navBar = navBar
+    main.content = content
+    TB.mainContent = content
 
     local actionsFrame = CreateActions(content)
     local campFrame = TB.campFrame
     local rosterFrame = CreateFrame("Frame", nil, content, BackdropTemplateMixin and "BackdropTemplate" or nil)
     rosterFrame:SetPoint("TOPLEFT", content, "TOPLEFT", 0, 0)
-    rosterFrame:SetWidth(W - (C.PAD or 10) * 2)
-    rosterFrame:SetHeight(325)
+    rosterFrame:SetWidth(CONTENT_W)
+    rosterFrame:SetHeight(CONTENT_H)
     CreateFilterRow(rosterFrame)
     CreateScroll(rosterFrame)
     CreateRosterBar(rosterFrame)
@@ -1802,8 +2000,8 @@ function TB.InitUI()
     local function CreatePartyView(parent)
         local partyFrame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
         partyFrame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-        partyFrame:SetWidth(W - (C.PAD or 10) * 2)
-        partyFrame:SetHeight(325)
+        partyFrame:SetWidth(CONTENT_W)
+        partyFrame:SetHeight(CONTENT_H)
 
         local title = partyFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         title:SetPoint("TOPLEFT", partyFrame, "TOPLEFT", 4, -3)
@@ -1812,6 +2010,8 @@ function TB.InitUI()
 
         local subtitle = partyFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         subtitle:SetPoint("LEFT", title, "RIGHT", 8, 0)
+        subtitle:SetWidth(CONTENT_W - 104)
+        subtitle:SetJustifyH("LEFT")
         subtitle:SetText("Pick each bot's role · click a row to target it")
         TB.SetTextColor(subtitle, color("faint"))
         partyFrame.title = title
@@ -1819,30 +2019,29 @@ function TB.InitUI()
 
         local emptyMsg = partyFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         emptyMsg:SetPoint("CENTER", partyFrame, "CENTER", 0, -20)
-        emptyMsg:SetWidth(380)
+        emptyMsg:SetWidth(420)
         emptyMsg:SetJustifyH("CENTER")
         emptyMsg:SetText("|cff888888No other party members.\nInvite your bots from the Roster tab to manage party roles.|r")
         partyFrame.emptyMsg = emptyMsg
 
-        local inviteBtn = TB.UI.CreateButton(partyFrame, "Invite from Roster", 140, 22, {
+        local inviteBtn = TB.UI.CreateButton(partyFrame, "Invite from Roster", 148, 24, {
             tip = "Open the Roster tab to invite your bots into the party.",
             tipTitle = "Invite from Roster",
             onClick = function(self, button)
                 if TB.ShowTab then TB.ShowTab("roster") end
             end,
         })
-        inviteBtn:SetPoint("CENTER", partyFrame, "CENTER", 0, -62)
+        inviteBtn:SetPoint("CENTER", partyFrame, "CENTER", 0, -64)
         partyFrame.inviteButton = inviteBtn
 
-        -- Row: class icon, name and level on the left; the role picker as
-        -- one segmented control; on the right the CC mark, Summon and the
-        -- gear & bags button, all on the row's centre line.
+        -- Row: class icon, name and level on the left; role picker above the
+        -- vitals bars; CC mark, Summon and Gear & bags on the right.
         local rows = {}
         for i = 1, 5 do
             local row = CreateFrame("Frame", nil, partyFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            row:SetWidth(W - (C.PAD or 10) * 2)
-            row:SetHeight(52)
-            row:SetPoint("TOPLEFT", partyFrame, "TOPLEFT", 0, -(i - 1) * 56 - 22)
+            row:SetWidth(CONTENT_W)
+            row:SetHeight(60)
+            row:SetPoint("TOPLEFT", partyFrame, "TOPLEFT", 0, -(i - 1) * 64 - 22)
             row:EnableMouse(true)
             TB.ApplySurface(row, "row")
 
@@ -1853,37 +2052,37 @@ function TB.InitUI()
             TB.SetColorTexture(row.accent, COL.accent[1], COL.accent[2], COL.accent[3], 0.95)
 
             local classIcon = row:CreateTexture(nil, "ARTWORK")
-            classIcon:SetWidth(30); classIcon:SetHeight(30)
+            classIcon:SetWidth(32); classIcon:SetHeight(32)
             classIcon:SetPoint("LEFT", row, "LEFT", 10, 0)
             row.classIcon = classIcon
 
             local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 48, -10)
-            nameText:SetWidth(100)
+            nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 50, -12)
+            nameText:SetWidth(110)
             nameText:SetJustifyH("LEFT")
             row.nameText = nameText
 
             local descText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            descText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 48, 10)
-            descText:SetWidth(100)
+            descText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 50, 12)
+            descText:SetWidth(110)
             descText:SetJustifyH("LEFT")
             TB.SetTextColor(descText, color("muted"))
             row.descText = descText
 
             -- Vitals from the client alone (the server never sends them):
-            -- thin HP and mana bars along the row bottom, under the role
-            -- picker. Mana hides for classes without any.
+            -- thin HP and mana bars along the row bottom, clear of the role
+            -- picker above. Mana hides for classes without any.
             local hpBar = CreateFrame("StatusBar", nil, row, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            hpBar:SetWidth(150); hpBar:SetHeight(6)
-            hpBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 150, 8)
+            hpBar:SetWidth(172); hpBar:SetHeight(6)
+            hpBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 166, 10)
             hpBar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
             hpBar:SetMinMaxValues(0, 100)
             hpBar:SetValue(100)
             row.hpBar = hpBar
 
             local manaBar = CreateFrame("StatusBar", nil, row, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            manaBar:SetWidth(150); manaBar:SetHeight(5)
-            manaBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 150, 1)
+            manaBar:SetWidth(172); manaBar:SetHeight(5)
+            manaBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 166, 3)
             manaBar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
             manaBar:SetStatusBarColor(COL.blue[1], COL.blue[2], COL.blue[3])
             manaBar:SetMinMaxValues(0, 100)
@@ -1898,13 +2097,27 @@ function TB.InitUI()
                 y = 0,
                 icon = "Interface\\Buttons\\Button-Backpack-Up",
                 onClick = function(self, button)
-                    if row.partyName and TB.OpenBotPanel then TB.OpenBotPanel(row.partyName) end
+                    if row.partyName and TB.OpenBotPanel then
+                        if serverHasCap("inventory") then
+                            TB.OpenBotPanel(row.partyName)
+                        else
+                            TB.OpenBotPanel(row.partyName, "behavior")
+                        end
+                    end
                 end,
                 onEnter = function(self, motion)
+                    local hasInventory = serverHasCap("inventory")
+                    local botName = row.partyName or "this bot"
                     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                    GameTooltip:SetText("Gear & bags")
-                    GameTooltip:AddLine("Open " .. (row.partyName or "this bot") .. "'s gear, bags and behaviour.",
-                        0.9, 0.9, 0.9, 1)
+                    if hasInventory then
+                        GameTooltip:SetText("Gear & bags")
+                        GameTooltip:AddLine("Open " .. botName .. "'s gear, bags and behaviour.",
+                            0.9, 0.9, 0.9, 1)
+                    else
+                        GameTooltip:SetText("Bot controls")
+                        GameTooltip:AddLine("Open " .. botName .. "'s behaviour, spells and errands.",
+                            0.9, 0.9, 0.9, 1)
+                    end
                     GameTooltip:Show()
                 end,
                 onLeave = function(self) GameTooltip:Hide() end,
@@ -1935,7 +2148,7 @@ function TB.InitUI()
             ccIcon:SetWidth(18); ccIcon:SetHeight(18)
             -- The CC mark keeps its own slot left of Summon, so no role
             -- picker (four-role Druids included) can cover it.
-            ccIcon:SetPoint("RIGHT", row, "RIGHT", -64, 0)
+            ccIcon:SetPoint("RIGHT", row, "RIGHT", -66, 0)
             ccIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
             ccIcon:Hide()
             row.ccIcon = ccIcon
@@ -1960,7 +2173,7 @@ function TB.InitUI()
                 TB.StyleButton(btn)
                 btn:SetWidth(74)
                 btn:SetHeight(22)
-                btn:SetPoint("LEFT", row, "LEFT", 150 + (b - 1) * 76, 0)
+                btn:SetPoint("LEFT", row, "LEFT", 166 + (b - 1) * 76, 7)
                 -- Roles are a choice: outlined, the picked one filled gold.
                 btn.flatKind = "mode"
                 TB.PaintButton(btn)
@@ -2007,10 +2220,10 @@ function TB.InitUI()
         end
         partyFrame.rows = rows
 
-        partyFrame.summonPartyBtn = TB.UI.CreateButton(partyFrame, "Summon Party", 100, 22, {
+        partyFrame.summonPartyBtn = TB.UI.CreateButton(partyFrame, "Summon Party", 116, 24, {
             point = "TOPLEFT",
-            x = 6,
-            y = -306,
+            x = 0,
+            y = -348,
             onClick = function(self, button)
                 local names = {}
                 local count = TB.PartyCount()
@@ -2027,10 +2240,18 @@ function TB.InitUI()
             tip = "Summon every bot in your party to you. Works out of combat.",
         })
 
-        partyFrame.summonRaidBtn = TB.UI.CreateButton(partyFrame, "Summon Raid", 100, 22, {
+        partyFrame.blessingBtn = TB.UI.CreateButton(partyFrame, "Blessings", 116, 24, {
             point = "TOPLEFT",
-            x = 112,
-            y = -306,
+            x = 0,
+            y = -348,
+            onClick = function(self, button) TB.ToggleBlessings() end,
+            tip = "Set which blessing each paladin bot gives each class in your group.",
+        })
+        partyFrame.blessingBtn:Hide()
+        partyFrame.summonRaidBtn = TB.UI.CreateButton(partyFrame, "Summon Raid", 116, 24, {
+            point = "TOPLEFT",
+            x = 0,
+            y = -348,
             onClick = function(self, button)
                 local names = {}
                 local count = TB.RaidCount()
@@ -2046,24 +2267,38 @@ function TB.InitUI()
             end,
             tip = "Summon every bot in your raid to you. Works out of combat.",
         })
-
-        partyFrame.botsBtn = TB.UI.CreateButton(partyFrame, "Bots", 100, 22, {
+        partyFrame.summonRaidBtn:Disable()
+        TB.SetDisabledReason(partyFrame.summonRaidBtn, "Join a raid to summon the raid.")
+        partyFrame.dungeonBtn = TB.UI.CreateButton(partyFrame, "Dungeon", 116, 24, {
             point = "TOPLEFT",
-            x = 218,
-            y = -306,
-            onClick = function(self, button) TB.ToggleBots() end,
-            tip = "One row per party bot with its fight switches; open any bot's full panel from there.",
+            x = 0,
+            y = -348,
+            onClick = function(self, button)
+                if TB.ToggleDungeonTeleportMenu then TB.ToggleDungeonTeleportMenu(self) end
+            end,
+            tip = "Teleport you and every bot in your party to a dungeon's meeting stone or entrance. Needs a full group of 5.",
+            tipTitle = "Dungeon teleport",
         })
-        partyFrame.botsBtn:Hide()
-        partyFrame.blessingBtn = TB.UI.CreateButton(partyFrame, "Blessings", 100, 22, {
-            point = "TOPLEFT",
-            x = 324,
-            y = -306,
-            onClick = function(self, button) TB.ToggleBlessings() end,
-            tip = "Set which blessing each paladin bot gives each class in your group.",
-        })
-        partyFrame.blessingBtn:Hide()
+        -- Flag-gated: hidden until the server advertises dungeon-teleport.
+        partyFrame.dungeonBtn:Hide()
+        partyFrame.dungeonBtn:Disable()
+        TB.SetDisabledReason(partyFrame.dungeonBtn, nil)
         return partyFrame
+    end
+
+    local function layoutPartyBar(frame)
+        if not frame then return end
+        local x = 0
+        for _, btn in ipairs({ frame.summonPartyBtn, frame.summonRaidBtn, frame.blessingBtn, frame.dungeonBtn }) do
+            if btn and ((btn.IsShown and btn:IsShown()) or btn:IsVisible()) then
+                btn:ClearAllPoints()
+                btn:SetPoint("TOPLEFT", frame, "TOPLEFT", x, -348)
+                x = x + (btn.width or 116) + 6
+            end
+        end
+    end
+    TB.LayoutPartyBar = function()
+        if TB.partyFrame then layoutPartyBar(TB.partyFrame) end
     end
 
     local partyFrame = CreatePartyView(content)
@@ -2071,61 +2306,47 @@ function TB.InitUI()
     local function CreateRaidView(parent)
         local raidFrame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
         raidFrame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-        raidFrame:SetWidth(W - (C.PAD or 10) * 2)
-        raidFrame:SetHeight(330)
+        raidFrame:SetWidth(CONTENT_W)
+        raidFrame:SetHeight(CONTENT_H)
 
-        local intro = raidFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        intro:SetPoint("TOPLEFT", raidFrame, "TOPLEFT", 6, 0)
-        intro:SetWidth(468); intro:SetJustifyH("LEFT")
-        intro:SetText("Orders go to your bots in this raid. Target one of your bots to send an order to that bot only.")
-        TB.SetTextColor(intro, color("muted"))
+        BuildScopeCard(raidFrame, false, "raid")
 
         local function card(titleText, y, height)
-            return TB.UI.CreateCard(raidFrame, titleText, W - (C.PAD or 10) * 2, height, { y = y, line = true })
+            return TB.UI.CreateCard(raidFrame, titleText, CONTENT_W, height, { y = y, line = true })
         end
         local function button(parent, label, width, x, y, intent, tip)
-            return TB.UI.CreateButton(parent, label, width, 24, { x = x, y = y, intent = intent, tip = tip })
+            local b = TB.UI.CreateButton(parent, label, width, 24, { x = x, y = y, intent = intent, tip = tip })
+            b.actionIntent = intent
+            return b
         end
         local function note(parent, text, y)
             local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             fs:SetPoint("TOPLEFT", parent, "TOPLEFT", 8, y)
-            fs:SetWidth(464); fs:SetJustifyH("LEFT")
+            fs:SetWidth(CONTENT_W - 16); fs:SetJustifyH("LEFT")
             fs:SetText(text)
             TB.SetTextColor(fs, color("muted"))
             return fs
         end
 
-        local encounters = card("ENCOUNTER HELPERS", -18, 78)
-        raidFrame.tankface = button(encounters, "Tank face away", 180, 8, -24, "raid tankface",
+        local encounters = card("ENCOUNTER HELPERS", -42, 84)
+        local raidCol = gridWidth(2, 8)
+        raidFrame.tankface = button(encounters, "Tank face away", raidCol, gridX(1, 2, 8), -24, "raid tankface",
             "Target the dragon (Onyxia and other dragons): tank bots turn it away so breath and cleave miss the raid.")
-        raidFrame.douse = button(encounters, "Douse runes", 180, 196, -24, "raid douse",
+        raidFrame.douse = button(encounters, "Douse runes", raidCol, gridX(2, 2, 8), -24, "raid douse",
             "Molten Core: bots douse the nearby runes with Aqual or Eternal Quintessence (they must carry one).")
-        note(encounters, "Bots switch to boss tactics on their own in supported raids; these are the manual extras.", -54)
+        note(encounters, "Bots switch to boss tactics on their own in supported raids; these are the manual extras.", -56)
 
-        local custom = card("TURTLE CUSTOM RAIDS", -100, 78)
-        raidFrame.customToggle = button(custom, "Custom tactics: ?", 180, 8, -24, nil,
-            "Scripted boss moves for Emerald Sanctum, Lower Karazhan and Karazhan Crypt. Turn off to steer the bots yourself.")
-        raidFrame.customToggle.lamp = raidFrame.customToggle:CreateTexture(nil, "OVERLAY")
-        raidFrame.customToggle.lamp:SetWidth(8); raidFrame.customToggle.lamp:SetHeight(8)
-        raidFrame.customToggle.lamp:SetPoint("RIGHT", raidFrame.customToggle, "RIGHT", -9, 0)
-        raidFrame.customToggle:SetScript("OnClick", function(self, button)
-            local state = TB.GetRaidCustomState and TB.GetRaidCustomState()
-            TB.SendActionIntent(state == "on" and "raid custom off" or "raid custom on")
-        end)
-        raidFrame.customCheck = button(custom, "Check", 90, 196, -24, "raid custom status",
-            "Ask every bot whether custom raid tactics are on.")
-        note(custom, "Your server may have custom raid tactics turned off.", -54)
-
-        local status = card("BOT RAID TACTICS", -182, 146)
-        raidFrame.statusButton = button(status, "Check bots", 120, 8, -24, nil,
+        local status = card("BOT RAID TACTICS", -134, CONTENT_H - 134 - 4)
+        raidFrame.statusButton = button(status, "Check bots", gridWidth(2, 8), gridX(1, 2, 8), -24, nil,
             "List the boss tactics each bot has loaded for this raid.")
+        raidFrame.statusButton.actionIntent = "raid status"
         raidFrame.statusButton:SetScript("OnClick", function(self, button)
             if TB.ClearRaidStatus then TB.ClearRaidStatus() end
             TB.SendActionIntent("raid status")
         end)
         local list = status:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        list:SetPoint("TOPLEFT", status, "TOPLEFT", 10, -56)
-        list:SetWidth(460); list:SetJustifyH("LEFT")
+        list:SetPoint("TOPLEFT", status, "TOPLEFT", 10, -54)
+        list:SetWidth(CONTENT_W - 20); list:SetJustifyH("LEFT")
         if list.SetJustifyV then list:SetJustifyV("TOP") end
         list:SetText("")
         raidFrame.statusList = list
@@ -2159,12 +2380,12 @@ end
     local function CreateGuildView(parent)
         local guildFrame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
         guildFrame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-        guildFrame:SetWidth(W - (C.PAD or 10) * 2)
-        guildFrame:SetHeight(325)
+        guildFrame:SetWidth(CONTENT_W)
+        guildFrame:SetHeight(CONTENT_H)
 
         -- Top search / count row
         local search = CreateFrame("EditBox", "TortoiseBotsManagerGuildSearch", guildFrame, "InputBoxTemplate")
-        search:SetWidth(150); search:SetHeight(20)
+        search:SetWidth(180); search:SetHeight(22)
         search:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 0, 0)
         search:SetAutoFocus(false)
         search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
@@ -2177,8 +2398,8 @@ end
         TB.StyleEditBox(search, "Search guild bots")
 
         local clear = TB.StyleButton(CreateFrame("Button", nil, guildFrame, "UIPanelButtonTemplate"), "mode")
-        clear:SetWidth(42); clear:SetHeight(20)
-        clear:SetPoint("LEFT", search, "RIGHT", 4, 0)
+        clear:SetWidth(48); clear:SetHeight(22)
+        clear:SetPoint("LEFT", search, "RIGHT", 6, 0)
         clear:SetText("Clear")
         clear:SetScript("OnClick", function(self, button)
             search:SetText("")
@@ -2189,7 +2410,7 @@ end
 
         local count = guildFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         count:SetPoint("TOPRIGHT", guildFrame, "TOPRIGHT", -2, -5)
-        count:SetWidth(240)
+        count:SetWidth(260)
         count:SetJustifyH("RIGHT")
         TB.SetTextColor(count, color("muted"))
         guildFrame.countLabel = count
@@ -2197,7 +2418,7 @@ end
         -- Column headers
         local checkAll = CreateFrame("CheckButton", "TortoiseBotsManagerGuildCheckAll", guildFrame, "UICheckButtonTemplate")
         checkAll:SetWidth(20); checkAll:SetHeight(20)
-        checkAll:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 4, -44)
+        checkAll:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 4, -50)
         TB.StyleCheckButton(checkAll)
         setButtonTooltip(checkAll, "Select or deselect all claimed bots")
         checkAll:SetScript("OnClick", function(self, button)
@@ -2206,26 +2427,57 @@ end
         end)
         guildFrame.checkAll = checkAll
 
+        local GUILD_NAME_X, GUILD_NAME_W = 46, 86
+        local GUILD_LVL_X, GUILD_LVL_W = 136, 66
+        local GUILD_GEAR_X, GUILD_GEAR_W = 206, 54
+        local GUILD_STATUS_X, GUILD_STATUS_W = 264, 76
+        local GUILD_ROLE_W, GUILD_ORD_W, GUILD_MORE_W = 84, 50, 32
+        local GUILD_GAP, GUILD_RIGHT_PAD = 4, 6
+        local GUILD_MORE_RIGHT = -GUILD_RIGHT_PAD
+        local GUILD_ORD_RIGHT = -(GUILD_RIGHT_PAD + GUILD_MORE_W + GUILD_GAP)
+        local GUILD_ROLE_RIGHT = -(GUILD_RIGHT_PAD + GUILD_MORE_W + GUILD_GAP
+            + GUILD_ORD_W + GUILD_GAP)
+        local function layoutGuildHeaders(rowWidth)
+            rowWidth = rowWidth or CONTENT_W
+            local roleX = rowWidth + GUILD_ROLE_RIGHT - GUILD_ROLE_W
+            local orderX = rowWidth + GUILD_ORD_RIGHT - GUILD_ORD_W
+            local xs = {
+                name = GUILD_NAME_X, level = GUILD_LVL_X, gear = GUILD_GEAR_X,
+                status = GUILD_STATUS_X, role = roleX, order = orderX,
+            }
+            for _, btn in ipairs(guildFrame.headerBtns or {}) do
+                local x = xs[btn.headerKey]
+                if x then
+                    btn:ClearAllPoints()
+                    btn:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", x, -50)
+                end
+            end
+        end
+        guildFrame.layoutHeaders = layoutGuildHeaders
+
         local headers = {
-            { text = "Name", width = 76, x = 46, sortKey = "name" },
-            { text = "Level", width = 60, x = 124, sortKey = "level" },
-            { text = "Gear", width = 50, x = 186, sortKey = nil },
-            { text = "Status", width = 64, x = 238, sortKey = "status" },
-            { text = "Role", width = 74, x = 304, sortKey = nil, center = true },
-            { text = "Order", width = 42, x = 380, sortKey = nil, center = true },
+            { key = "name", text = "Name", width = GUILD_NAME_W, x = GUILD_NAME_X, sortKey = "name" },
+            { key = "level", text = "Level", width = GUILD_LVL_W, x = GUILD_LVL_X, sortKey = "level" },
+            { key = "gear", text = "Gear", width = GUILD_GEAR_W, x = GUILD_GEAR_X, sortKey = nil },
+            { key = "status", text = "Status", width = GUILD_STATUS_W, x = GUILD_STATUS_X, sortKey = "status" },
+            { key = "role", text = "Role", width = GUILD_ROLE_W,
+                x = CONTENT_W + GUILD_ROLE_RIGHT - GUILD_ROLE_W, sortKey = nil, center = true },
+            { key = "order", text = "Order", width = GUILD_ORD_W,
+                x = CONTENT_W + GUILD_ORD_RIGHT - GUILD_ORD_W, sortKey = nil, center = true },
         }
         guildFrame.headerBtns = {}
         for _, h in ipairs(headers) do
             local btn = CreateFrame("Button", nil, guildFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            btn:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", h.x, -44)
+            btn:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", h.x, -50)
             btn:SetWidth(h.width)
             btn:SetHeight(16)
             btn:RegisterForClicks("LeftButtonUp")
             local fs = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            fs:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, -5)
+            fs:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, -4)
             fs:SetWidth(h.width)
             fs:SetJustifyH(h.center and "CENTER" or "LEFT")
             btn.headerText = h.text
+            btn.headerKey = h.key
             btn.headerLabel = fs
             if h.sortKey then
                 btn.sortKey = h.sortKey
@@ -2238,32 +2490,31 @@ end
             end
             table.insert(guildFrame.headerBtns, btn)
         end
+        layoutGuildHeaders(CONTENT_W)
         paintGuildHeaders(guildFrame)
 
         -- Guild bank access bots can reach: rank, bank tabs, gold. Red when
         -- a bank tab is denied or gold is off; grey when the server leaves
         -- ranks alone or no bank is unlocked yet.
         local access = guildFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        access:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 2, -29)
-        access:SetWidth(W - (C.PAD or 10) * 2 - 130)
+        access:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 2, -31)
+        access:SetWidth(CONTENT_W - 88)
         access:SetJustifyH("LEFT")
         TB.SetTextColor(access, color("muted"))
         guildFrame.accessLine = access
 
         local rankBtn = TB.StyleButton(CreateFrame("Button", nil, guildFrame, "UIPanelButtonTemplate"), "mode")
-        rankBtn:SetWidth(56); rankBtn:SetHeight(18)
-        rankBtn:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", W - (C.PAD or 10) * 2 - 56, -25)
-        rankBtn:SetText("Rank")
+        rankBtn:SetWidth(72); rankBtn:SetHeight(20)
+        rankBtn:SetPoint("TOPRIGHT", guildFrame, "TOPRIGHT", 0, -27)
+        rankBtn:SetText("Bot rank")
         setButtonTooltip(rankBtn, "Change the guild rank bots get", "Bots' rank")
         rankBtn:SetScript("OnClick", function(self, button)
             if TB.OpenOrderRankMenu then TB.OpenOrderRankMenu(self) end
         end)
         guildFrame.rankBtn = rankBtn
-        local GUILD_ROW_H = 36
-        local GUILD_ROW_N = 7
         local scroll = CreateFrame("ScrollFrame", "TortoiseBotsManagerGuildScroll", guildFrame, "FauxScrollFrameTemplate")
-        scroll:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 0, -64)
-        scroll:SetWidth(W - (C.PAD or 10) * 2 - 22)
+        scroll:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 0, -70)
+        scroll:SetWidth(CONTENT_W - 24)
         scroll:SetHeight(GUILD_ROW_N * GUILD_ROW_H + 4)
         scroll:SetScript("OnVerticalScroll", function(self, offset)
             FauxScrollFrame_OnVerticalScroll(self, offset, GUILD_ROW_H, TB.RefreshGuildView)
@@ -2338,7 +2589,7 @@ end
         local rows = {}
         for i = 1, GUILD_ROW_N do
             local row = CreateFrame("Frame", nil, guildFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            row:SetWidth(W - (C.PAD or 10) * 2 - 22)
+            row:SetWidth(CONTENT_W - 24)
             row:SetHeight(GUILD_ROW_H - 2)
             row:SetPoint("TOPLEFT", scroll, "TOPLEFT", 0, -(i - 1) * GUILD_ROW_H)
             TB.ApplySurface(row, "row")
@@ -2362,30 +2613,30 @@ end
             end)
 
             row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            row.name:SetPoint("LEFT", row, "LEFT", 46, 8)
-            row.name:SetWidth(76)
+            row.name:SetPoint("LEFT", row, "LEFT", GUILD_NAME_X, 10)
+            row.name:SetWidth(GUILD_NAME_W)
             row.name:SetJustifyH("LEFT")
 
             row.lvlClass = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            row.lvlClass:SetPoint("LEFT", row, "LEFT", 124, 8)
-            row.lvlClass:SetWidth(60)
+            row.lvlClass:SetPoint("LEFT", row, "LEFT", GUILD_LVL_X, 10)
+            row.lvlClass:SetWidth(GUILD_LVL_W)
             row.lvlClass:SetJustifyH("LEFT")
 
             row.gearBadge = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            row.gearBadge:SetPoint("LEFT", row, "LEFT", 186, 8)
-            row.gearBadge:SetWidth(50)
+            row.gearBadge:SetPoint("LEFT", row, "LEFT", GUILD_GEAR_X, 10)
+            row.gearBadge:SetWidth(GUILD_GEAR_W)
             row.gearBadge:SetJustifyH("LEFT")
 
             row.status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            row.status:SetPoint("LEFT", row, "LEFT", 238, 8)
-            row.status:SetWidth(64); row.status:SetHeight(12)
+            row.status:SetPoint("LEFT", row, "LEFT", GUILD_STATUS_X, 10)
+            row.status:SetWidth(GUILD_STATUS_W); row.status:SetHeight(12)
             row.status:SetJustifyH("LEFT")
 
             -- Guild order line: the bot's current order and its progress
             -- (TB.OrderRowText); the Order/Cancel buttons sit at its right.
             row.orderLine = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            row.orderLine:SetPoint("LEFT", row, "LEFT", 46, -8)
-            row.orderLine:SetWidth(330)
+            row.orderLine:SetPoint("LEFT", row, "LEFT", 46, -11)
+            row.orderLine:SetWidth(352)
             row.orderLine:SetJustifyH("LEFT")
 
             local bagBtn = TB.UI.CreateIconButton(row, 18, {
@@ -2397,36 +2648,56 @@ end
                 icon = "Interface\\Buttons\\Button-Backpack-Up",
                 onClick = function(self, button)
                     local entry = self:GetParent().entry
-                    if entry and TB.OpenBotPanel then TB.OpenBotPanel(entry.name, "inv") end
+                    if entry and TB.OpenBotPanel then
+                        TB.OpenBotPanel(entry.name, serverHasCap("inventory") and "gear" or "behavior")
+                    end
                 end,
                 onEnter = function(self, motion)
                     local entry = self:GetParent().entry
+                    local botName = entry and entry.name or "this bot"
                     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                    GameTooltip:SetText("Gear & Bags")
-                    GameTooltip:AddLine("Open " .. (entry and entry.name or "this bot") .. "'s gear, bags and paperdoll.", 0.9, 0.9, 0.9, 1)
+                    if serverHasCap("inventory") then
+                        GameTooltip:SetText("Gear & Bags")
+                        GameTooltip:AddLine("Open " .. botName .. "'s gear, bags and paperdoll.", 0.9, 0.9, 0.9, 1)
+                    else
+                        GameTooltip:SetText("Bot controls")
+                        GameTooltip:AddLine("Open " .. botName .. "'s behaviour, spells and errands.", 0.9, 0.9, 0.9, 1)
+                    end
                     GameTooltip:Show()
                 end,
                 onLeave = function(self) GameTooltip:Hide() end,
             })
             row.bagBtn = bagBtn
 
+            -- Combat role picker: guild bots outside the party have no other
+            -- place to change role, so the row cycles it here.
             local roleBtn = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"))
             roleBtn.flatKind = "mode"
-            roleBtn:SetWidth(74); roleBtn:SetHeight(16)
-            roleBtn:SetPoint("LEFT", row, "LEFT", 304, 8)
-            roleBtn:SetText("Role")
+            roleBtn:SetWidth(GUILD_ROLE_W); roleBtn:SetHeight(18)
+            roleBtn:SetPoint("RIGHT", row, "RIGHT", GUILD_ROLE_RIGHT, 10)
+            roleBtn:SetText("—")
             roleBtn:SetScript("OnClick", function(self, button)
                 local entry = self:GetParent().entry
                 if not entry then return end
+                local roles = TB.Roles.GetClassRoles(entry.classId) or {}
+                if #roles == 0 then return end
                 TB.Roles.CycleBotRole(entry.name, entry.classId)
                 if TB.RefreshGuildView then TB.RefreshGuildView() end
             end)
             roleBtn:SetScript("OnEnter", function(self, motion)
                 local entry = self:GetParent().entry
                 if not entry then return end
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+                if reason then
+                    GameTooltip:SetText(reason, 1, 0.82, 0)
+                    GameTooltip:AddLine("A spec change resets the bot's behaviour switches to the spec's defaults.",
+                        0.65, 0.65, 0.65, 1)
+                    GameTooltip:Show()
+                    return
+                end
                 local _, current = TB.Roles.GetBotRole(entry.name, entry.classId)
                 local curLabel = current and current.label or "Default"
-                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                 GameTooltip:SetText("Combat Role: " .. curLabel)
                 GameTooltip:AddLine("Click to cycle to the next combat role.", 0.9, 0.9, 0.9, 1)
                 GameTooltip:AddLine("A spec change resets the bot's behaviour switches to the spec's defaults.", 0.9, 0.9, 0.9, 1)
@@ -2436,8 +2707,8 @@ end
             row.roleBtn = roleBtn
 
             local ordBtn = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"))
-            ordBtn:SetWidth(42); ordBtn:SetHeight(16)
-            ordBtn:SetPoint("LEFT", row, "LEFT", 380, 8)
+            ordBtn:SetWidth(GUILD_ORD_W); ordBtn:SetHeight(18)
+            ordBtn:SetPoint("RIGHT", row, "RIGHT", GUILD_ORD_RIGHT, 10)
             ordBtn:SetText("Order")
             ordBtn:SetScript("OnClick", function(self, button)
                 local entry = self:GetParent().entry
@@ -2449,8 +2720,8 @@ end
             -- The "..." button opens the row's right-click menu for mouse
             -- users; the same actions stay one right-click away on the row.
             local moreBtn = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"))
-            moreBtn:SetWidth(32); moreBtn:SetHeight(16)
-            moreBtn:SetPoint("LEFT", row, "LEFT", 424, 8)
+            moreBtn:SetWidth(GUILD_MORE_W); moreBtn:SetHeight(18)
+            moreBtn:SetPoint("RIGHT", row, "RIGHT", GUILD_MORE_RIGHT, 10)
             moreBtn:SetText("...")
             moreBtn:SetScript("OnClick", function(self, button)
                 local entry = self:GetParent().entry
@@ -2464,8 +2735,8 @@ end
             -- click sends "order <bot> meet" like the other order commands.
             local meetBtn = TB.StyleButton(CreateFrame("Button", nil, row, "UIPanelButtonTemplate"))
             meetBtn.flatKind = "primary"
-            meetBtn:SetWidth(76); meetBtn:SetHeight(16)
-            meetBtn:SetPoint("LEFT", row, "LEFT", 380, -8)
+            meetBtn:SetWidth(120); meetBtn:SetHeight(18)
+            meetBtn:SetPoint("RIGHT", row, "RIGHT", -GUILD_RIGHT_PAD, -11)
             meetBtn:SetText("Meet")
             meetBtn:SetScript("OnClick", function(self, button)
                 local entry = self:GetParent().entry
@@ -2486,8 +2757,10 @@ end
                 return nil
             end
             row.meetBtn = meetBtn
-            row.lineItems = { { row.name, 46 }, { row.lvlClass, 124 }, { row.gearBadge, 186 }, { row.status, 238 },
-                { roleBtn, 304 }, { ordBtn, 380 }, { moreBtn, 424 } }
+            row.lineItems = { { row.name, GUILD_NAME_X }, { row.lvlClass, GUILD_LVL_X },
+                { row.gearBadge, GUILD_GEAR_X }, { row.status, GUILD_STATUS_X } }
+            row.actionItems = { { row.roleBtn, GUILD_ROLE_RIGHT }, { row.ordBtn, GUILD_ORD_RIGHT },
+                { row.moreBtn, GUILD_MORE_RIGHT } }
 
             local hl = row:CreateTexture(nil, "HIGHLIGHT")
             hl:SetAllPoints(row)
@@ -2519,20 +2792,20 @@ end
 
         -- Bottom Guild Action Bar
         local bar = CreateFrame("Frame", nil, guildFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        bar:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 0, -(64 + GUILD_ROW_N * GUILD_ROW_H + 6))
-        bar:SetWidth(W - (C.PAD or 10) * 2)
+        bar:SetPoint("TOPLEFT", guildFrame, "TOPLEFT", 0, -(70 + GUILD_ROW_N * GUILD_ROW_H + 8))
+        bar:SetWidth(CONTENT_W)
         bar:SetHeight(26)
 
         local selection = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         selection:SetPoint("LEFT", bar, "LEFT", 2, 0)
-        selection:SetWidth(62)
+        selection:SetWidth(66)
         selection:SetJustifyH("LEFT")
         TB.SetTextColor(selection, color("muted"))
         guildFrame.selectionLabel = selection
 
         local inviteBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
-        inviteBtn:SetWidth(62); inviteBtn:SetHeight(24)
-        inviteBtn:SetPoint("LEFT", bar, "LEFT", 66, 0)
+        inviteBtn:SetWidth(64); inviteBtn:SetHeight(24)
+        inviteBtn:SetPoint("LEFT", bar, "LEFT", 70, 0)
         inviteBtn:SetText("Invite")
         setButtonTooltip(inviteBtn, "Invite selected online claimed bots to your party. A full party becomes a raid.")
         inviteBtn:SetScript("OnClick", function(self, button)
@@ -2550,7 +2823,7 @@ end
         guildFrame.inviteBtn = inviteBtn
 
         local summonBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
-        summonBtn:SetWidth(66); summonBtn:SetHeight(24)
+        summonBtn:SetWidth(68); summonBtn:SetHeight(24)
         summonBtn:SetPoint("LEFT", inviteBtn, "RIGHT", 5, 0)
         summonBtn:SetText("Summon")
         setButtonTooltip(summonBtn, "Summon selected online claimed bots to your position")
@@ -2565,17 +2838,17 @@ end
         guildFrame.summonBtn = summonBtn
 
         local syncBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
-        syncBtn:SetWidth(52); syncBtn:SetHeight(24)
+        syncBtn:SetWidth(64); syncBtn:SetHeight(24)
         syncBtn:SetPoint("LEFT", summonBtn, "RIGHT", 5, 0)
-        syncBtn:SetText("Sync")
-        setButtonTooltip(syncBtn, "Sync claimed guild bots and roster from server")
+        syncBtn:SetText("Refresh")
+        setButtonTooltip(syncBtn, "Refresh claimed guild bots and roster from the server.")
         syncBtn:SetScript("OnClick", function(self, button)
             if TB.PollList then TB.PollList(true) end
         end)
         guildFrame.syncBtn = syncBtn
 
         local fillBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
-        fillBtn:SetWidth(66); fillBtn:SetHeight(24)
+        fillBtn:SetWidth(70); fillBtn:SetHeight(24)
         fillBtn:SetPoint("LEFT", syncBtn, "RIGHT", 5, 0)
         fillBtn:SetText("Fill raid")
         setButtonTooltip(fillBtn, "Invite online claimed bots until the raid is full (40). Needs no selection.")
@@ -2594,7 +2867,7 @@ end
         guildFrame.fillBtn = fillBtn
 
         local activeBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
-        activeBtn:SetWidth(56); activeBtn:SetHeight(24)
+        activeBtn:SetWidth(62); activeBtn:SetHeight(24)
         activeBtn:SetPoint("LEFT", fillBtn, "RIGHT", 5, 0)
         activeBtn:SetText("Orders")
         setButtonTooltip(activeBtn, "See every order the guild bots are working on, and what each one is doing now.\n\n" .. (TB.EXPERIMENTAL_TIP or ""), "Active orders (experimental)")
@@ -2609,7 +2882,7 @@ end
 
         local orderBtn = TB.StyleButton(CreateFrame("Button", nil, bar, "UIPanelButtonTemplate"))
         orderBtn.flatKind = "primary"
-        orderBtn:SetWidth(86); orderBtn:SetHeight(24)
+        orderBtn:SetWidth(90); orderBtn:SetHeight(24)
         orderBtn:SetPoint("LEFT", activeBtn, "RIGHT", 5, 0)
         orderBtn:SetText("Guild order")
         setButtonTooltip(orderBtn, "Pick a recipe, see which guild bots know it, then order.\n\n" .. (TB.EXPERIMENTAL_TIP or ""), "Guild order (experimental)")
@@ -2618,6 +2891,38 @@ end
         end)
         guildFrame.orderBtn = orderBtn
         guildFrame.guildBar = bar
+        local function layoutGuildBar()
+            local buttons = {}
+            for _, b in ipairs({ guildFrame.inviteBtn, guildFrame.summonBtn, guildFrame.syncBtn,
+                guildFrame.fillBtn, guildFrame.activeBtn, guildFrame.orderBtn }) do
+                if b and ((b.IsShown and b:IsShown()) or b:IsVisible()) then
+                    table.insert(buttons, b)
+                end
+            end
+            local available = CONTENT_W - 70
+            local baseTotal, gaps = 0, math.max(0, #buttons - 1) * 5
+            for _, b in ipairs(buttons) do
+                if not b.baseWidth then b.baseWidth = b.width or 60 end
+                baseTotal = baseTotal + b.baseWidth
+            end
+            local extra = available - baseTotal - gaps
+            if extra < 0 then extra = 0 end
+            local each = #buttons > 0 and math.floor(extra / #buttons) or 0
+            local rem = #buttons > 0 and (extra - each * #buttons) or 0
+            local prev
+            for i, b in ipairs(buttons) do
+                b:SetWidth(b.baseWidth + each + (i <= rem and 1 or 0))
+                b:ClearAllPoints()
+                if prev then
+                    b:SetPoint("LEFT", prev, "RIGHT", 5, 0)
+                else
+                    b:SetPoint("LEFT", bar, "LEFT", 70, 0)
+                end
+                prev = b
+            end
+        end
+        guildFrame.layoutBar = layoutGuildBar
+        layoutGuildBar()
         return guildFrame
     end
 
@@ -2627,13 +2932,13 @@ end
     local function CreateLogView(parent)
         local logFrame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
         logFrame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-        logFrame:SetWidth(W - (C.PAD or 10) * 2)
-        logFrame:SetHeight(325)
+        logFrame:SetWidth(CONTENT_W)
+        logFrame:SetHeight(CONTENT_H)
 
         TB.UI.CreateHeading(logFrame, "Bot activity", "Bot messages and server replies, newest first")
 
         local clearBtn = TB.StyleButton(CreateFrame("Button", nil, logFrame, "UIPanelButtonTemplate"), "mode")
-        clearBtn:SetWidth(56); clearBtn:SetHeight(18)
+        clearBtn:SetWidth(60); clearBtn:SetHeight(20)
         clearBtn:SetPoint("TOPRIGHT", logFrame, "TOPRIGHT", 0, 2)
         clearBtn:SetText("Clear")
         setButtonTooltip(clearBtn, "Clear recorded activity history")
@@ -2644,11 +2949,11 @@ end
         end)
 
 
-        local LOG_ROW_H = 18
-        local LOG_ROW_N = 16
+        local LOG_ROW_H = 20
+        local LOG_ROW_N = 18
         local scroll = CreateFrame("ScrollFrame", "TortoiseBotsManagerLogScroll", logFrame, "FauxScrollFrameTemplate")
-        scroll:SetPoint("TOPLEFT", logFrame, "TOPLEFT", 0, -22)
-        scroll:SetWidth(W - (C.PAD or 10) * 2 - 22)
+        scroll:SetPoint("TOPLEFT", logFrame, "TOPLEFT", 0, -24)
+        scroll:SetWidth(CONTENT_W - 24)
         scroll:SetHeight(LOG_ROW_N * LOG_ROW_H + 4)
         scroll:SetScript("OnVerticalScroll", function(self, offset)
             FauxScrollFrame_OnVerticalScroll(self, offset, LOG_ROW_H, TB.RefreshLogView)
@@ -2658,28 +2963,28 @@ end
         local rows = {}
         for i = 1, LOG_ROW_N do
             local row = CreateFrame("Frame", nil, logFrame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-            row:SetWidth(W - (C.PAD or 10) * 2 - 22)
+            row:SetWidth(CONTENT_W - 24)
             row:SetHeight(LOG_ROW_H)
             row:SetPoint("TOPLEFT", scroll, "TOPLEFT", 0, -(i - 1) * LOG_ROW_H)
             TB.UI.StripeRow(row, i)
 
             local timeText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            timeText:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -3)
-            timeText:SetWidth(40)
+            timeText:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -4)
+            timeText:SetWidth(42)
             timeText:SetJustifyH("LEFT")
             TB.SetTextColor(timeText, color("faint"))
             row.timeText = timeText
 
             local tagText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            tagText:SetPoint("LEFT", timeText, "RIGHT", 2, 0)
-            tagText:SetWidth(30)
+            tagText:SetPoint("LEFT", timeText, "RIGHT", 4, 0)
+            tagText:SetWidth(32)
             tagText:SetJustifyH("LEFT")
             tagText:SetText("|cffb08a48Bot|r")
             row.tagText = tagText
 
             local msgText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             msgText:SetPoint("LEFT", tagText, "RIGHT", 4, 0)
-            msgText:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+            msgText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
             msgText:SetJustifyH("LEFT")
             msgText:SetHeight(14)
             row.msgText = msgText
@@ -2690,7 +2995,7 @@ end
 
         local emptyMsg = logFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         emptyMsg:SetPoint("CENTER", scroll, "CENTER", 0, 0)
-        emptyMsg:SetWidth(W - (C.PAD or 10) * 2 - 40)
+        emptyMsg:SetWidth(CONTENT_W - 40)
         emptyMsg:SetJustifyH("CENTER")
         emptyMsg:SetText("No activity yet. Bot messages and server replies land here.")
         TB.SetTextColor(emptyMsg, color("muted"))
@@ -2701,7 +3006,6 @@ end
 
     local logFrame = CreateLogView(content)
     local dungeonFrame = TB.CreateRunTab(content)
-    local positionsFrame = TB.CreatePositionsTab and TB.CreatePositionsTab(content) or nil
     local lootFrame = TB.CreateLootTab and TB.CreateLootTab(content) or nil
     local hireFrame = TB.CreateHireTab and TB.CreateHireTab(content) or nil
 
@@ -2709,8 +3013,11 @@ end
         if not TB.logScroll or not TB.logRows then return end
         local history = TB.GetLogHistory and TB.GetLogHistory() or {}
         local total = #history
-        local LOG_ROW_H = 18
-        local LOG_ROW_N = 16
+        local LOG_ROW_H = 20
+        local LOG_ROW_N = 18
+        local listW = total <= LOG_ROW_N and CONTENT_W or (CONTENT_W - 24)
+        TB.logScroll:SetWidth(listW)
+        for _, row in ipairs(TB.logRows) do row:SetWidth(listW) end
         FauxScrollFrame_Update(TB.logScroll, total, LOG_ROW_N, LOG_ROW_H)
         local offset = (FauxScrollFrame_GetOffset and FauxScrollFrame_GetOffset(TB.logScroll)) or 0
         for i = 1, LOG_ROW_N do
@@ -2810,8 +3117,7 @@ end
                 end
                 local movement = unit ~= "player" and TB.MovementLabel and TB.MovementLabel(name) or nil
                 row.descText:SetText(lvlText .. (state and (" · " .. state) or (movement and (" · " .. movement) or (" " .. (className or "")))))
-                if unit ~= "player" and TB.GetBotState and TB.GetBotState(name)
-                    and TB.HasServerCapability and TB.HasServerCapability("inventory") then
+                if unit ~= "player" and TB.GetBotState and TB.GetBotState(name) then
                     row.bagButton:Show()
                 else
                     row.bagButton:Hide()
@@ -2874,7 +3180,7 @@ end
                     local role = roles[b]
                     btn:ClearAllPoints()
                     btn:SetWidth(roleWidth)
-                    btn:SetPoint("LEFT", row, "LEFT", 150 + (b - 1) * roleStep, 0)
+                    btn:SetPoint("LEFT", row, "LEFT", 166 + (b - 1) * roleStep, 7)
                     if role then
                         local isSelected = currentRole == role.id
                         local shown = TB.Roles.ShortLabel and TB.Roles.ShortLabel(role.label) or role.label
@@ -2904,9 +3210,19 @@ end
                             setButtonTooltip(btn, "Set " .. capturedName .. " to " .. capturedRole.label ..
                                 ". The server rebuilds the bot's kit: its behaviour switches go back to the spec's defaults.")
                         end
+                        local roleTarget = isPlayer and "self"
+                            or (TB.NormalizeName(capturedName) or capturedName)
+                        local sentToken = TB.Roles.GetSentRoleToken
+                            and TB.Roles.GetSentRoleToken(isPlayer and "self" or capturedName, capturedRole)
+                        btn.feedbackKey = sentToken
+                            and ("role:" .. roleTarget .. ":" .. string.lower(sentToken))
+                            or ("role:" .. roleTarget)
                         if TB.Forever then
                             local roleCmd = "role " .. (isPlayer and "self" or capturedName) .. " " .. playerRoleToken
                             TB.Forever.GateControl(btn, roleCmd)
+                        end
+                        if TB.SetButtonFeedback and TB.ActionFeedbackState then
+                            TB.SetButtonFeedback(btn, TB.ActionFeedbackState(btn.feedbackKey))
                         end
                         btn:Show()
                     else
@@ -2933,8 +3249,30 @@ end
             TB.partyFrame.emptyMsg:Hide()
             if TB.partyFrame.inviteButton then TB.partyFrame.inviteButton:Hide() end
         end
-        if TB.UpdateBotsButton then TB.UpdateBotsButton() end
+        if TB.partyFrame.summonPartyBtn then
+            local btn = TB.partyFrame.summonPartyBtn
+            if partyCount > 0 then
+                btn:Enable()
+                TB.SetDisabledReason(btn, nil)
+            else
+                btn:Disable()
+                TB.SetDisabledReason(btn, "No bots in your party.")
+            end
+        end
+        if TB.partyFrame.summonRaidBtn then
+            local btn = TB.partyFrame.summonRaidBtn
+            btn:Show()
+            if (TB.RaidCount and TB.RaidCount() or 0) > 0 then
+                btn:Enable()
+                TB.SetDisabledReason(btn, nil)
+            else
+                btn:Disable()
+                TB.SetDisabledReason(btn, "Join a raid to summon the raid.")
+            end
+        end
         if TB.UpdateBlessingButton then TB.UpdateBlessingButton() end
+        if TB.UpdateDungeonTeleportButton then TB.UpdateDungeonTeleportButton() end
+        if TB.LayoutPartyBar then TB.LayoutPartyBar() end
     end
 
     function TB.RefreshGuildView()
@@ -2978,11 +3316,24 @@ end
             local orderCap = TB.HasOrderCapability and TB.HasOrderCapability() or false
             local access = orderCap and TB.GetOrderAccess and TB.GetOrderAccess() or nil
             local mayOrder = orderCap and TB.CanGiveOrders and TB.CanGiveOrders() or false
-            if orderCap and access and access.canSetRank and access.rankIndex and mayOrder then
+            if orderCap then
                 frame.rankBtn:Show()
-                frame.rankBtn:Enable()
+                if access and access.canSetRank and access.rankIndex and mayOrder then
+                    frame.rankBtn:Enable()
+                    TB.SetDisabledReason(frame.rankBtn, nil)
+                else
+                    frame.rankBtn:Disable()
+                    local why
+                    if not mayOrder then why = "Needs guild officer-note permission."
+                    elseif not access then why = "Waiting for the server..."
+                    elseif not access.canSetRank then why = "You cannot change the bots' guild rank."
+                    elseif not access.rankIndex then why = "No bot rank is set." end
+                    TB.SetDisabledReason(frame.rankBtn, why)
+                end
             else
                 frame.rankBtn:Hide()
+                frame.rankBtn:Disable()
+                TB.SetDisabledReason(frame.rankBtn, nil)
             end
         end
 
@@ -2998,17 +3349,22 @@ end
         if frame.scroll then frame.scroll:Show() end
         if frame.guildBar then frame.guildBar:Show() end
 
-        FauxScrollFrame_Update(frame.scroll, total, 7, 36)
+        local listW = total <= GUILD_ROW_N and CONTENT_W or (CONTENT_W - 24)
+        if frame.scroll then frame.scroll:SetWidth(listW) end
+        if frame.layoutHeaders then frame.layoutHeaders(listW) end
+        FauxScrollFrame_Update(frame.scroll, total, GUILD_ROW_N, GUILD_ROW_H)
         local offset = (FauxScrollFrame_GetOffset and FauxScrollFrame_GetOffset(frame.scroll)) or 0
 
         local allSelected = total > 0
-        for i = 1, 7 do
+        for i = 1, 6 do
             local row = frame.rows[i]
             local idx = offset + i
             if idx <= total then
                 local entry = allBots[idx]
                 row.entry = entry
                 row.claimedName = entry.name
+                row:SetWidth(listW)
+                if row.orderLine then row.orderLine:SetWidth(math.max(160, listW - 176)) end
                 local isSelected = TB.IsClaimedSelected and TB.IsClaimedSelected(entry.name) or false
                 if not isSelected then allSelected = false end
                 row.check:SetChecked(isSelected)
@@ -3053,12 +3409,16 @@ end
                 -- No order: one centred line. An order adds its progress line
                 -- below and lifts the rest of the row to make room.
                 local hasOrderLine = orderCap and order and TB.OrderRowText and true or false
-                local lineY = hasOrderLine and 8 or 0
+                local lineY = hasOrderLine and 10 or 0
                 if row.lineItems and row.lineY ~= lineY then
                     row.lineY = lineY
                     for _, item in ipairs(row.lineItems) do
                         item[1]:ClearAllPoints()
                         item[1]:SetPoint("LEFT", row, "LEFT", item[2], lineY)
+                    end
+                    for _, item in ipairs(row.actionItems or {}) do
+                        item[1]:ClearAllPoints()
+                        item[1]:SetPoint("RIGHT", row, "RIGHT", item[2], lineY)
                     end
                 end
                 if row.orderLine then
@@ -3073,17 +3433,33 @@ end
                 if row.ordBtn then
                     if orderCap then
                         row.ordBtn:Show()
-                        if mayOrder then row.ordBtn:Enable() else row.ordBtn:Disable() end
+                        if mayOrder then
+                            row.ordBtn:Enable()
+                            TB.SetDisabledReason(row.ordBtn, nil)
+                        else
+                            row.ordBtn:Disable()
+                            TB.SetDisabledReason(row.ordBtn, "Needs guild officer-note permission.")
+                        end
                     else
                         row.ordBtn:Hide()
+                        row.ordBtn:Disable()
+                        TB.SetDisabledReason(row.ordBtn, nil)
                     end
                 end
                 if row.moreBtn then
                     if TB.BuildGuildRowMenu and TB.BuildGuildRowMenu(entry.name, function() end) > 1 then
                         row.moreBtn:Show()
-                        if orderCap and order and not mayOrder then row.moreBtn:Disable() else row.moreBtn:Enable() end
+                        if orderCap and order and not mayOrder then
+                            row.moreBtn:Disable()
+                            TB.SetDisabledReason(row.moreBtn, "Needs guild officer-note permission.")
+                        else
+                            row.moreBtn:Enable()
+                            TB.SetDisabledReason(row.moreBtn, nil)
+                        end
                     else
                         row.moreBtn:Hide()
+                        row.moreBtn:Disable()
+                        TB.SetDisabledReason(row.moreBtn, nil)
                     end
                 end
                 local showMeet = orderCap and order and TB.OrderNeedsMeet
@@ -3095,17 +3471,53 @@ end
                 if row.meetBtn then
                     if showMeet then
                         row.meetBtn:Show()
-                        if mayOrder and meetOk then row.meetBtn:Enable() else row.meetBtn:Disable() end
+                        if mayOrder and meetOk then
+                            row.meetBtn:Enable()
+                            TB.SetDisabledReason(row.meetBtn, nil)
+                        else
+                            row.meetBtn:Disable()
+                            TB.SetDisabledReason(row.meetBtn, (not mayOrder)
+                                and "Needs guild officer-note permission." or meetWhy)
+                        end
                         row.meetBtn.meetWhy = meetWhy
                     else
                         row.meetBtn:Hide()
+                        TB.SetDisabledReason(row.meetBtn, nil)
                     end
                 end
 
-                -- Role button label
+                -- Role button label: empty roles read as an em dash, never "Role".
+                local classRoles = TB.Roles.GetClassRoles(entry.classId) or {}
                 local _, currentRole = TB.Roles.GetBotRole(entry.name, entry.classId)
-                local roleLabel = currentRole and currentRole.label or "Role"
-                row.roleBtn:SetText(TB.Roles.ShortLabel and TB.Roles.ShortLabel(roleLabel) or roleLabel)
+                local roleLabel = currentRole and (TB.Roles.ShortLabel and TB.Roles.ShortLabel(currentRole.label) or currentRole.label) or "—"
+                row.roleBtn:SetText(roleLabel)
+                local roleTarget = TB.NormalizeName(entry.name) or entry.name
+                local sentToken = currentRole and TB.Roles.GetSentRoleToken
+                    and TB.Roles.GetSentRoleToken(entry.name, currentRole) or nil
+                if currentRole then
+                    row.roleBtn.feedbackKey = sentToken
+                        and ("role:" .. roleTarget .. ":" .. string.lower(sentToken))
+                        or ("role:" .. roleTarget)
+                else
+                    row.roleBtn.feedbackKey = nil
+                end
+                if TB.Forever and TB.Forever.GateControl then
+                    TB.Forever.GateControl(row.roleBtn, "role " .. entry.name .. " tank")
+                end
+                if #classRoles == 0 then
+                    row.roleBtn:Disable()
+                    TB.SetDisabledReason(row.roleBtn, "No combat roles for this class.")
+                elseif not row.roleBtn._foreverMarked then
+                    row.roleBtn:Enable()
+                    TB.SetDisabledReason(row.roleBtn, nil)
+                else
+                    TB.SetDisabledReason(row.roleBtn, nil)
+                end
+                if TB.SetButtonFeedback and TB.ActionFeedbackState then
+                    TB.SetButtonFeedback(row.roleBtn, row.roleBtn.feedbackKey
+                        and TB.ActionFeedbackState(row.roleBtn.feedbackKey) or nil)
+                end
+                if row.bagBtn then row.bagBtn:Show() end
 
                 row:Show()
             else
@@ -3122,25 +3534,57 @@ end
             frame.selectionLabel:SetText(selCount .. " selected")
         end
         if frame.inviteBtn then
-            if selCount > 0 then frame.inviteBtn:Enable() else frame.inviteBtn:Disable() end
+            if selCount > 0 then
+                frame.inviteBtn:Enable()
+                TB.SetDisabledReason(frame.inviteBtn, nil)
+            else
+                frame.inviteBtn:Disable()
+                local eligible = TB.GetEligibleClaimedNames and TB.GetEligibleClaimedNames("invite") or {}
+                TB.SetDisabledReason(frame.inviteBtn, #eligible > 0 and "Select a guild bot first." or "No online bot is ready to invite.")
+            end
         end
         if frame.summonBtn then
-            if selCount > 0 then frame.summonBtn:Enable() else frame.summonBtn:Disable() end
+            if selCount > 0 then
+                frame.summonBtn:Enable()
+                TB.SetDisabledReason(frame.summonBtn, nil)
+            else
+                frame.summonBtn:Disable()
+                TB.SetDisabledReason(frame.summonBtn, "Select a guild bot first.")
+            end
         end
         if frame.fillBtn then
             local fillable = TB.GetFillRaidNames and TB.GetFillRaidNames() or {}
-            if #fillable > 0 then frame.fillBtn:Enable() else frame.fillBtn:Disable() end
+            if #fillable > 0 then
+                frame.fillBtn:Enable()
+                TB.SetDisabledReason(frame.fillBtn, nil)
+            else
+                frame.fillBtn:Disable()
+                TB.SetDisabledReason(frame.fillBtn, "No online bot needs an invite.")
+            end
+        end
+        if frame.activeBtn then
+            local orderCap = TB.HasOrderCapability and TB.HasOrderCapability() or false
+            if orderCap then frame.activeBtn:Show() else frame.activeBtn:Hide() end
         end
         if frame.orderBtn then
             local orderCap = TB.HasOrderCapability and TB.HasOrderCapability() or false
             local mayOrder = orderCap and TB.CanGiveOrders and TB.CanGiveOrders() or false
             if orderCap then
                 frame.orderBtn:Show()
-                if mayOrder then frame.orderBtn:Enable() else frame.orderBtn:Disable() end
+                if mayOrder then
+                    frame.orderBtn:Enable()
+                    TB.SetDisabledReason(frame.orderBtn, nil)
+                else
+                    frame.orderBtn:Disable()
+                    TB.SetDisabledReason(frame.orderBtn, "Needs guild officer-note permission.")
+                end
             else
                 frame.orderBtn:Hide()
+                frame.orderBtn:Disable()
+                TB.SetDisabledReason(frame.orderBtn, nil)
             end
         end
+        if frame.layoutBar then frame.layoutBar() end
     end
 
     local tabs = {
@@ -3153,56 +3597,119 @@ end
         { name = "roster",  tab = tabRoster,  frame = rosterFrame },
         { name = "raid",    tab = tabRaid,    frame = raidFrame },
         { name = "dungeon", tab = tabDungeon, frame = dungeonFrame },
-        { name = "positions", tab = tabPositions, frame = positionsFrame },
         { name = "loot",    tab = tabLoot,    frame = lootFrame },
         { name = "log",     tab = tabLog,     frame = logFrame },
     }
+    local tabByName = {}
+    for _, t in ipairs(tabs) do
+        tabByName[t.name] = t
+    end
 
     local function inRaid()
         return (TB.RaidCount()) > 0
     end
 
+    -- Flag-gated tabs are hidden and listed in the Server features panel.
     local function tabShown(name)
-        if name == "raid" then return inRaid() end
         if name == "dungeon" then return serverHasCap("dungeon-run") end
         if name == "loot" then return serverHasCap("loot-log") end
         -- The Armory tab exists only while the server answers its snapshot.
         if name == "armory" then return armoryFrame ~= nil and serverHasCap("armory") end
-        -- Hiring is normally a recruiter in an inn. The Hire tab shows whenever
-        -- `hiring` is enabled on the server; when `hire-anywhere` is off, the
-        -- tab explains the server flags instead of hiding.
-        if name == "hire" then return serverHasCap("hiring") or serverHasCap("hire-anywhere") end
+        if name == "hire" then
+            if TB.HasHiringTabCapability then return TB.HasHiringTabCapability() end
+            return serverHasCap("hiring") or serverHasCap("hire-anywhere")
+        end
         return true
     end
 
-    -- Responsive tab bar layout: adjusts width and stride to fit 6 to 12 tabs.
+    -- Context-gated tabs stay visible; they are disabled with an explanation
+    -- when the player's situation does not allow them.
+    local function tabAvailable(name)
+        if name == "raid" then return inRaid() end
+        return true
+    end
+
+    -- Stack visible sections and nav buttons vertically inside the left rail;
+    -- sections with zero visible destinations collapse cleanly.
     local function layoutTabs()
-        local visibleCount = 0
-        for _, t in ipairs(tabs) do
-            if tabShown(t.name) then
-                visibleCount = visibleCount + 1
+        local collapsed = navCollapsed
+        local activeName = TortoiseBotsDB and TortoiseBotsDB.activeTab
+        local y = -2
+        for _, section in ipairs(navSections) do
+            local visible = {}
+            for _, itemName in ipairs(section.items) do
+                local t = tabByName[itemName]
+                if t and tabShown(t.name) then
+                    table.insert(visible, t)
+                elseif t then
+                    t.tab:Hide()
+                end
             end
-        end
-        -- Equal shares of the full bar width, whatever the count.
-        local barW = W - (C.PAD or 10) * 2
-        local tabW = math.floor(barW / math.max(visibleCount, 1))
-        local step = tabW
-        local x = math.floor((barW - tabW * visibleCount) / 2)
-        for _, t in ipairs(tabs) do
-            if tabShown(t.name) then
-                t.tab:ClearAllPoints()
-                t.tab:SetPoint("LEFT", tabBar, "LEFT", x, 0)
-                t.tab:SetWidth(tabW)
-                t.tab:Show()
-                x = x + step
+            if #visible > 0 then
+                if collapsed then
+                    section.header:Hide()
+                else
+                    section.header:ClearAllPoints()
+                    section.header:SetPoint("TOPLEFT", navBar, "TOPLEFT", 6, y)
+                    section.header:Show()
+                    y = y - 14
+                end
+                for _, t in ipairs(visible) do
+                    t.tab:ClearAllPoints()
+                    t.tab:SetPoint("TOPLEFT", navBar, "TOPLEFT", collapsed and 4 or 0, y)
+                    t.tab:SetWidth(collapsed and (NAV_COLLAPSED_W - 8) or (NAV_W - 8))
+                    if t.tab.navLabel then
+                        if collapsed then t.tab.navLabel:Hide() else t.tab.navLabel:Show() end
+                    end
+                    local avail = tabAvailable(t.name)
+                    local reason = nil
+                    if t.name == "raid" and not avail then
+                        reason = "Join a raid to use the Raid tab."
+                    end
+                    local isActive = t.name == activeName and avail
+                    if isActive then
+                        t.tab.contextReason = nil
+                        t.tab.contextDisabled = false
+                        if TB.SetDisabledReason then TB.SetDisabledReason(t.tab, nil) end
+                        t.tab:Disable()
+                        if TB.SetButtonActive then TB.SetButtonActive(t.tab, true) end
+                    else
+                        t.tab.contextReason = reason
+                        t.tab.contextDisabled = not avail
+                        if TB.SetDisabledReason then TB.SetDisabledReason(t.tab, reason) end
+                        if avail then t.tab:Enable() else t.tab:Disable() end
+                    end
+                    t.tab:Show()
+                    y = y - NAV_ROW_H
+                end
+                y = y - 6
             else
-                t.tab:Hide()
+                section.header:Hide()
             end
         end
     end
 
+    local function applyNavState()
+        local railW = navCollapsed and NAV_COLLAPSED_W or NAV_W
+        local mainW = W - (NAV_W - railW)
+        navBar:SetWidth(railW)
+        if main.SetWidth then main:SetWidth(mainW) end
+        if TB.versionLine and TB.versionLine.SetWidth then
+            TB.versionLine:SetWidth(mainW - PAD * 2 - 210)
+        end
+        if TB.statusText and TB.statusText.SetWidth then
+            TB.statusText:SetWidth(mainW - PAD * 2 - 20 - 80)
+        end
+        navToggle:ClearAllPoints()
+        navToggle:SetPoint("BOTTOMLEFT", navBar, "BOTTOMLEFT", 4, 4)
+        navToggle:SetWidth(navCollapsed and (NAV_COLLAPSED_W - 8) or 24)
+        navToggle:SetText(navCollapsed and ">" or "<")
+        if navLine and navLine.SetWidth then navLine:SetWidth(1) end
+        layoutTabs()
+    end
+
     local function showTab(name)
-        if not tabShown(name) then name = "actions" end
+        if not tabShown(name) or not tabAvailable(name) then name = "actions" end
         local known = false
         for _, t in ipairs(tabs) do
             if t.name == name then known = true end
@@ -3212,16 +3719,14 @@ end
         for _, t in ipairs(tabs) do
             if t.name == name then
                 t.frame:Show()
-                t.tab.text:SetTextColor(1, 0.94, 0.80)
-                t.tab.underline:Show()
-                t.tab.fill:SetVertexColor(COL.accent[1], COL.accent[2], COL.accent[3], 0.14)
+                t.tab.contextDisabled = false
+                if TB.SetButtonActive then TB.SetButtonActive(t.tab, true) end
                 t.tab:Disable()
             else
                 t.frame:Hide()
-                t.tab.text:SetTextColor(COL.muted[1], COL.muted[2], COL.muted[3])
-                t.tab.underline:Hide()
-                t.tab.fill:SetVertexColor(COL.accent[1], COL.accent[2], COL.accent[3], 0)
-                t.tab:Enable()
+                t.tab.contextDisabled = not tabAvailable(t.name)
+                if TB.SetButtonActive then TB.SetButtonActive(t.tab, false) end
+                if tabAvailable(t.name) then t.tab:Enable() else t.tab:Disable() end
             end
         end
         if name == "roster" then
@@ -3245,19 +3750,27 @@ end
         elseif name == "log" then
             if TB.RefreshLogView then TB.RefreshLogView() end
         elseif name == "loot" then
+            if TB.NoteLootViewOpened then TB.NoteLootViewOpened() end
             if TB.RefreshLootView then TB.RefreshLootView() end
         elseif name == "raid" then
             if TB.RefreshRaidView then TB.RefreshRaidView() end
         elseif name == "dungeon" then
             if TB.RefreshRunTab then TB.RefreshRunTab() end
-        elseif name == "positions" then
-            if TB.RefreshPositionsTab then TB.RefreshPositionsTab() end
         else
             TB.Refresh()
         end
         TortoiseBotsDB.activeTab = name
     end
 
+    TB.SetNavCollapsed = function(collapsed)
+        navCollapsed = collapsed and true or false
+        TortoiseBotsDB = TortoiseBotsDB or {}
+        TortoiseBotsDB.navCollapsed = navCollapsed
+        applyNavState()
+    end
+    TB.GetNavCollapsed = function() return navCollapsed end
+
+    applyNavState()
     local initial = (TortoiseBotsDB and TortoiseBotsDB.activeTab) or "actions"
     showTab(initial)
     for _, t in ipairs(tabs) do
@@ -3265,22 +3778,33 @@ end
         t.tab:SetScript("OnClick", function(self, button) showTab(tabName) end)
     end
 
-    -- Joining or leaving a raid adds or removes the Raid tab; the server's
-    -- dungeon-run, loot-log, hire-anywhere and armory capabilities do the
-    -- same for the Dungeon, Loot, Hire and Armory tabs.
+    -- The Raid tab stays visible and is disabled (with an explanation) while
+    -- outside a raid. The server's dungeon-run, loot-log, hiring and armory
+    -- capabilities hide and show their tabs instead.
     TB.UpdateRaidTab = function()
         local current = TortoiseBotsDB and TortoiseBotsDB.activeTab
-        if current and not tabShown(current) then
+        if current and (not tabShown(current) or (current == "raid" and not inRaid())) then
             showTab("actions")
         else
             layoutTabs()
+        end
+        if current then
+            -- Keep the active tab's open state after layoutTabs.
+            local active = nil
+            for _, t in ipairs(tabs) do
+                if t.name == current and tabShown(current) and tabAvailable(current) then active = t end
+            end
+            if active then
+                active.tab.contextDisabled = false
+                active.tab:Disable()
+                if TB.SetButtonActive then TB.SetButtonActive(active.tab, true) end
+            end
         end
     end
 
     TB.ShowTab = showTab
     TB.tabActions, TB.tabParty, TB.tabRoster, TB.tabLog = tabActions, tabParty, tabRoster, tabLog
     TB.tabDungeon, TB.dungeonFrame = tabDungeon, dungeonFrame
-    TB.tabPositions, TB.positionsFrame = tabPositions, positionsFrame
     TB.tabLoot, TB.lootFrame = tabLoot, lootFrame
     TB.tabHire, TB.hireFrame = tabHire, hireFrame
     TB.tabGuild, TB.guildFrame = tabGuild, guildFrame
@@ -3376,6 +3900,9 @@ RefreshCounts = function()
 end
 
 RefreshRows = function(rows)
+    local listW = #rows <= ROW_N and CONTENT_W or (CONTENT_W - 24)
+    if TB.scroll then TB.scroll:SetWidth(listW) end
+    for _, row in ipairs(TB.rows or {}) do row:SetWidth(listW) end
     FauxScrollFrame_Update(TB.scroll, #rows, ROW_N, ROW_H)
     local offset = FauxScrollFrame_GetOffset(TB.scroll) or 0
     for i = 1, ROW_N do
@@ -3462,54 +3989,48 @@ RefreshRosterSelection = function()
             if action == "login" then command = "add"
             elseif action == "kick" then command = "uninvite" end
             local busy = TB.IsRosterBatchActive and TB.IsRosterBatchActive(command)
-            if not busy and serverSupports(command) and #eligible > 0 then
+            local allowed = not TB.Forever
+                or (TB.Forever.Available and TB.Forever.Available(command))
+                or (TB.Forever.Native and TB.Forever.Native(command))
+            if not busy and allowed and not button._foreverMarked
+                and serverSupports(command) and #eligible > 0 then
                 button:Enable()
+                TB.SetDisabledReason(button, nil)
             else
                 button:Disable()
+                if not button._foreverMarked then
+                    if busy then TB.SetDisabledReason(button, "Waiting for the server...")
+                    elseif #eligible == 0 then TB.SetDisabledReason(button, "Select an eligible bot first.")
+                    else TB.SetDisabledReason(button, nil) end
+                end
             end
         end
         local fillBtn = TB.lifecycleButtons.fill
         if fillBtn then
             local fillable = TB.GetFillPartyNames and TB.GetFillPartyNames() or {}
             local busy = TB.IsRosterBatchActive and TB.IsRosterBatchActive("invite")
-            if not busy and serverSupports("invite") and #fillable > 0 then
+            local allowed = not TB.Forever
+                or (TB.Forever.Available and TB.Forever.Available("invite Alpha"))
+                or (TB.Forever.Native and TB.Forever.Native("invite Alpha"))
+            if not busy and allowed and not fillBtn._foreverMarked
+                and serverSupports("invite") and #fillable > 0 then
                 fillBtn:Enable()
+                TB.SetDisabledReason(fillBtn, nil)
             else
                 fillBtn:Disable()
+                if not fillBtn._foreverMarked then
+                    if busy then TB.SetDisabledReason(fillBtn, "Waiting for the server...")
+                    elseif #fillable == 0 then TB.SetDisabledReason(fillBtn, "No online bot outside the party.")
+                    else TB.SetDisabledReason(fillBtn, nil) end
+                end
             end
         end
     end
 end
 
-local function updateWipBanner(frame, show)
-    if not frame then return end
-    if not frame._wipBanner then
-        if not show then return end
-        local banner = CreateFrame("Frame", nil, frame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        banner:SetPoint("TOPLEFT", frame, "TOPLEFT", 4, -78)
-        banner:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -78)
-        banner:SetHeight(28)
-        if frame.GetFrameLevel and banner.SetFrameLevel then
-            banner:SetFrameLevel(frame:GetFrameLevel() + 5)
-        end
-        TB.ApplySurface(banner, "card")
-        local text = banner:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        text:SetPoint("CENTER", banner, "CENTER", 0, 0)
-        text:SetWidth(450)
-        text:SetJustifyH("CENTER")
-        text:SetText("|cffffd200Not currently available — TortoiseBotsForever is still being ported (WIP).|r")
-        frame._wipBanner = banner
-    end
-    if show then frame._wipBanner:Show() else frame._wipBanner:Hide() end
-end
-
-local function gateControl(F, control, cmd, restoreOnly)
+local function gateControl(F, control, cmd)
     if not control then return end
-    if restoreOnly or F.Native(cmd) then
-        F.RestoreAvailable(control)
-    else
-        F.GateControl(control, cmd or "")
-    end
+    F.GateControl(control, cmd or "")
 end
 
 local function toggleForeverCmd(key, btn)
@@ -3523,169 +4044,334 @@ local function toggleForeverCmd(key, btn)
     return "behavior party " .. tostring(key) .. " on"
 end
 
-function TB.RefreshForeverGating(restoreOnly)
+function TB.RefreshForeverGating()
     local F = TB.Forever
     if not F then return end
-    local wip = (not restoreOnly) and (not F.Native())
+    local ready = F.HandshakeReady and F.HandshakeReady() or (F.Native and F.Native()) or false
 
     for _, btn in pairs(TB.actionButtons or {}) do
         if btn.Enable and btn.Disable then
-            local cmd = btn.foreverCmd or (btn.actionIntent and intentToForeverCmd(btn.actionIntent)) or ""
-            gateControl(F, btn, cmd, restoreOnly)
+            if btn.actionIntent == "raid ready" then
+                local extra = "Needs invite, summon, formation, or ready check support from the server."
+                if not ready then
+                    F.SetUnavailable(btn, F.UnavailableReason and F.UnavailableReason() or F.WAIT_TEXT or "Waiting for server…", extra)
+                elseif TB.RaidReadyAvailable and not TB.RaidReadyAvailable() then
+                    F.SetUnavailable(btn, F.UNSUPPORTED_TEXT or "Not supported by this server", extra)
+                else
+                    F.RestoreAvailable(btn)
+                end
+            else
+                local cmd = btn.foreverCmd or (btn.actionIntent and intentToForeverCmd(btn.actionIntent)) or ""
+                F.GateControl(btn, cmd)
+            end
         end
     end
     for key, btn in pairs(TB.toggleButtons or {}) do
-        gateControl(F, btn, toggleForeverCmd(key, btn), restoreOnly)
+        gateControl(F, btn, toggleForeverCmd(key, btn))
     end
     for id, btn in pairs(TB.stancePills or {}) do
-        gateControl(F, btn, "action stance " .. tostring(id), restoreOnly)
+        gateControl(F, btn, "action stance " .. tostring(id))
     end
     for id, btn in pairs(TB.formationPills or {}) do
-        gateControl(F, btn, "formation " .. tostring(id), restoreOnly)
+        gateControl(F, btn, "formation " .. tostring(id))
     end
     for _, stepper in pairs(TB.pullTimers or {}) do
-        gateControl(F, stepper.minus, "action pull 5", restoreOnly)
-        gateControl(F, stepper.plus, "action pull 5", restoreOnly)
+        gateControl(F, stepper.minus, "action pull 5")
+        gateControl(F, stepper.plus, "action pull 5")
     end
     if TB.lifecycleButtons then
         local lifecycleCmds = { invite = "invite Alpha", fill = "invite Alpha", altsummary = "alts" }
         for key, cmd in pairs(lifecycleCmds) do
-            gateControl(F, TB.lifecycleButtons[key], cmd, restoreOnly)
+            gateControl(F, TB.lifecycleButtons[key], cmd)
         end
     end
-    gateControl(F, TB.infoButton, "features", restoreOnly)
+    gateControl(F, TB.infoButton, "features")
     if TB.raidFrame then
-        for _, key in ipairs({ "tankface", "douse", "customToggle", "customCheck", "statusButton" }) do
-            gateControl(F, TB.raidFrame[key], "raid", restoreOnly)
-        end
+        gateControl(F, TB.raidFrame.tankface, "action raid tankface")
+        gateControl(F, TB.raidFrame.douse, "action raid douse")
+        gateControl(F, TB.raidFrame.statusButton, "action raid status")
     end
     if TB.guildFrame then
-        gateControl(F, TB.guildFrame.rankBtn, "order rank 1", restoreOnly)
-        gateControl(F, TB.guildFrame.orderBtn, "order Alpha craft 1 1", restoreOnly)
-        gateControl(F, TB.guildFrame.activeBtn, "order list", restoreOnly)
+        gateControl(F, TB.guildFrame.rankBtn, "order rank 1")
+        gateControl(F, TB.guildFrame.orderBtn, "order Alpha craft 1 1")
+        gateControl(F, TB.guildFrame.activeBtn, "order list")
         for _, row in ipairs(TB.guildFrame.rows or {}) do
-            gateControl(F, row.ordBtn, "order " .. (row.claimedName or "Alpha") .. " craft 1 1", restoreOnly)
-            gateControl(F, row.meetBtn, "order " .. (row.claimedName or "Alpha") .. " meet", restoreOnly)
+            gateControl(F, row.ordBtn, "order " .. (row.claimedName or "Alpha") .. " craft 1 1")
+            gateControl(F, row.meetBtn, "order " .. (row.claimedName or "Alpha") .. " meet")
         end
     end
     if TB.ccMenu then
-        gateControl(F, TB.ccMenu.clearAll, "action cc clear", restoreOnly)
-    end
-
-    if not restoreOnly then
-        local bannerCmds = {
-            { frame = TB.rosterFrame, cmd = "roster" },
-            { frame = TB.guildFrame, cmd = "order" },
-            { frame = TB.lootFrame, cmd = "lootlog" },
-            { frame = TB.dungeonFrame, cmd = "run" },
-            { frame = TB.raidFrame, cmd = "raid" },
-        }
-        for _, entry in ipairs(bannerCmds) do
-            updateWipBanner(entry.frame, wip and not F.Native(entry.cmd))
-        end
+        gateControl(F, TB.ccMenu.clearAll, "action cc clear")
     end
 end
 
 function TB.RefreshActionControls()
     if not TB.actionButtons then return end
-    if TB.Forever and TB.Forever.Native() then
-        TB.RefreshForeverGating(true)
-    end
+    if TB.RefreshForeverGating then TB.RefreshForeverGating() end
+    RefreshRosterSelection()
     local hasEnemyTarget = hasValidEnemyTarget()
     local targetOnly = { "attack", "pull", "pullback", "interrupt" }
     for _, key in ipairs(targetOnly) do
-        if hasEnemyTarget then TB.actionButtons[key]:Enable() else TB.actionButtons[key]:Disable() end
+        local btn = TB.actionButtons[key]
+        if hasEnemyTarget and not btn._foreverMarked then
+            btn:Enable()
+            TB.SetDisabledReason(btn, nil)
+        else
+            btn:Disable()
+            if not btn._foreverMarked then
+                TB.SetDisabledReason(btn, "Select a living enemy target first.")
+            end
+        end
     end
     TB.RefreshToggleButtons()
     TB.RefreshDeathButton()
     if TB.RefreshCampControls then TB.RefreshCampControls() end
-    -- Flee and downtime are newer server intents: disable them on servers
-    -- that do not advertise the capability rather than let the click fail.
-    -- Engage hides entirely without its capability (you pull yourself, so it
-    -- needs no enemy target either).
+    -- Feature flags hide their controls entirely and are listed in the
+    -- Server features panel; they are never shown disabled.
     if TB.actionButtons.flee then
-        if serverHasCap("flee") then TB.actionButtons.flee:Enable() else TB.actionButtons.flee:Disable() end
+        if serverHasCap("flee") then
+            TB.actionButtons.flee:Show()
+            if not TB.actionButtons.flee._foreverMarked then
+                TB.actionButtons.flee:Enable()
+                TB.SetDisabledReason(TB.actionButtons.flee, nil)
+            end
+        else
+            TB.actionButtons.flee:Hide()
+            TB.actionButtons.flee:Disable()
+        end
     end
     if TB.actionButtons.engage then
-        if serverHasCap("engage") then TB.actionButtons.engage:Show() else TB.actionButtons.engage:Hide() end
+        if serverHasCap("engage") then
+            TB.actionButtons.engage:Show()
+            if not TB.actionButtons.engage._foreverMarked then
+                TB.actionButtons.engage:Enable()
+                TB.SetDisabledReason(TB.actionButtons.engage, nil)
+            end
+        else
+            TB.actionButtons.engage:Hide()
+            TB.actionButtons.engage:Disable()
+        end
     end
     if TB.actionButtons.downtime then
-        if serverHasCap("downtime") then TB.actionButtons.downtime:Enable() else TB.actionButtons.downtime:Disable() end
+        local hasDowntime = serverHasCap("downtime")
+        if hasDowntime then
+            TB.actionButtons.downtime:Show()
+            if not TB.actionButtons.downtime._foreverMarked then
+                TB.actionButtons.downtime:Enable()
+                TB.SetDisabledReason(TB.actionButtons.downtime, nil)
+            else
+                TB.actionButtons.downtime:Disable()
+            end
+        else
+            TB.actionButtons.downtime:Hide()
+            TB.actionButtons.downtime:Disable()
+        end
+        local note = TB.downtimeNote
+            or (TB.actionButtons.downtime.GetParent and TB.actionButtons.downtime:GetParent()
+                and TB.actionButtons.downtime:GetParent().downtimeNote)
+        if note then
+            if hasDowntime then note:Show() else note:Hide() end
+        end
+        local raidReady = TB.actionButtons.raidReady
+        if raidReady then
+            local card = note and note.GetParent and note:GetParent() or nil
+            if card then
+                raidReady:ClearAllPoints()
+                raidReady:SetPoint("TOPLEFT", card, "TOPLEFT",
+                    hasDowntime and gridX(2, 3, 7) or gridX(1, 3, 7), -108)
+            end
+        end
+    end
+    if TB.actionButtons.totem then
+        local totemBtn = TB.actionButtons.totem
+        if serverHasCap("totem") then
+            totemBtn:Show()
+            if not totemBtn._foreverMarked then
+                totemBtn:Enable()
+                TB.SetDisabledReason(totemBtn, nil)
+            end
+        else
+            totemBtn:Hide()
+            totemBtn:Disable()
+            TB.SetDisabledReason(totemBtn, nil)
+        end
     end
     if TB.actionButtons.use then
         local useFuture = TB.Forever and TB.Forever.Future and TB.Forever.Future.use
-        if serverHasCap("use-object") or (useFuture and useFuture.on) then TB.actionButtons.use:Show() else TB.actionButtons.use:Hide() end
+        if serverHasCap("use-object") or (useFuture and useFuture.on) then
+            TB.actionButtons.use:Show()
+        else
+            TB.actionButtons.use:Hide()
+            TB.actionButtons.use:Disable()
+        end
+    end
+    local hasPullTimers = serverHasCap("pull-seconds")
+    for _, stepper in pairs(TB.pullTimers or {}) do
+        if stepper.Show then
+            if hasPullTimers then stepper:Show() else stepper:Hide() end
+        end
+        for _, part in ipairs({ stepper.minus, stepper.plus, stepper.label }) do
+            if part and part.Show then
+                if hasPullTimers then part:Show() else part:Hide() end
+            end
+        end
     end
     if TB.UpdateFormationPills then TB.UpdateFormationPills() end
     if TB.UpdateStancePills then TB.UpdateStancePills() end
     if TB.PaintActionFeedback then TB.PaintActionFeedback() end
 
     local scope, botName = targetScope()
-    if TB.scopeIcon then
-        if scope == "party" then
-            TB.scopeIcon:SetTexture("Interface\\Icons\\INV_Misc_GroupNeedMore")
+    local partyHint = TB.GetActionScopeHint()
+    local showGear = botName and true or false
+    if TB.campTip then
+        if serverHasCap("inventory") then
+            TB.campTip:SetText("Gear, bags & per-bot habits: bag icon on Party, or target a bot above for Gear & bags.")
         else
-            TB.scopeIcon:SetTexture("Interface\\Icons\\INV_Misc_Head_Human_01")
+            TB.campTip:SetText("Per-bot habits: bag icon on Party, or target a bot above for Bot controls.")
         end
     end
-    if TB.scopeHint then
-        TB.scopeHint:SetText(TB.GetActionScopeHint())
-        TB.SetTextColor(TB.scopeHint, color("text"))
-    end
-    if TB.scopeNote then
-        TB.scopeNote:SetText(scope == "party" and "Target one of your bots to command it alone."
-            or "Only this bot gets the orders below.")
-    end
-    if TB.campScopeHint then
-        TB.campScopeHint:SetText(botName and ("Orders go to " .. botName .. " only (your target).")
-            or "Orders go to your whole party. Target one of your bots to send them to that bot only.")
-    end
-    if TB.RefreshMiniBar then TB.RefreshMiniBar() end
-    if TB.scopeGearButton then
-        if botName and serverHasCap("inventory") then TB.scopeGearButton:Show() else TB.scopeGearButton:Hide() end
-    end
-    if TB.RefreshForeverGating then TB.RefreshForeverGating() end
-end
-
--- Repaints the waiting / answer state onto every action button: one call
--- paints the main window; the mini bar icons paint themselves on refresh.
--- An optional intent repaints just that button (called right after a send
--- or a reply lands, between refreshes). Expired entries repaint as normal.
-function TB.PaintActionFeedback(onlyIntent)
-    if not TB.actionButtons then return end
-    if not TB.SetButtonFeedback then return end
-    if not TB.ActionFeedbackState then return end
-    if onlyIntent then
-        for _, btn in pairs(TB.actionButtons) do
-            if btn.actionIntent == onlyIntent then
-                TB.SetButtonFeedback(btn, TB.ActionFeedbackState(onlyIntent))
+    for _, sc in ipairs(TB.scopeCards or {}) do
+        local hintText, noteText, iconTex
+        if scope ~= "party" then
+            iconTex = "Interface\\Icons\\INV_Misc_Head_Human_01"
+            hintText = "Target: " .. tostring(botName)
+            noteText = "Only this bot gets the orders below."
+        elseif sc.kind == "raid" then
+            iconTex = "Interface\\Icons\\INV_Misc_GroupNeedMore"
+            if TB.RaidCount and TB.RaidCount() > 0 then
+                hintText = "Raid actions"
+                noteText = "Orders go to your bots in this raid. Target one of your bots to command it alone."
+            else
+                hintText = partyHint
+                noteText = partyHint == "No bots in scope" and "Invite or summon a bot to give orders."
+                    or "Target one of your bots to command it alone."
+            end
+        else
+            iconTex = "Interface\\Icons\\INV_Misc_GroupNeedMore"
+            hintText = partyHint
+            if hintText == "No bots in scope" then
+                noteText = "Invite or summon a bot to give orders."
+            else
+                noteText = "Target one of your bots to command it alone."
             end
         end
-        return
+        if sc.icon then sc.icon:SetTexture(iconTex) end
+        if sc.hint then
+            sc.hint:SetText(hintText)
+            TB.SetTextColor(sc.hint, color("text"))
+        end
+        if sc.note then
+            sc.note:SetText(noteText)
+            sc.note:ClearAllPoints()
+            sc.note:SetPoint("LEFT", sc.hint, "RIGHT", 8, 0)
+            if showGear and sc.gearButton then
+                sc.note:SetPoint("RIGHT", sc.gearButton, "LEFT", -8, 0)
+            elseif sc.card then
+                sc.note:SetPoint("RIGHT", sc.card, "RIGHT", -10, 0)
+            end
+        end
+        if sc.gearButton then
+            applyScopeGearButton(sc.gearButton)
+            if showGear then sc.gearButton:Show() else sc.gearButton:Hide() end
+        end
     end
-    for _, btn in pairs(TB.actionButtons) do
-        if btn.actionIntent then
-            TB.SetButtonFeedback(btn, TB.ActionFeedbackState(btn.actionIntent))
+    if TB.ccMenu and TB.ccMenu.Update then TB.ccMenu.Update() end
+    if TB.RefreshMiniBar then TB.RefreshMiniBar() end
+end
+
+local function normalizeFeedbackKey(key)
+    if not key then return nil end
+    return TB.ActionFeedbackKey and (TB.ActionFeedbackKey(key) or key) or key
+end
+
+local function paintButtonListFeedback(map, onlyKey)
+    if not map then return end
+    for _, btn in pairs(map) do
+        local key = normalizeFeedbackKey(btn.actionIntent or btn.feedbackKey)
+        if key and (not onlyKey or key == onlyKey) then
+            TB.SetButtonFeedback(btn, TB.ActionFeedbackState(key))
         end
     end
 end
 
--- An on/off button's look: lit gold and white text when on, dimmed grey
--- text when off, gold text with "~" when the bots disagree. Colour codes in
--- the text hold through hover and press.
+-- Repaints the waiting / answer state onto every order button across the
+-- main window, floating drawers, and mini bar. An optional intent repaints
+-- just matching controls between full refreshes.
+function TB.PaintActionFeedback(onlyIntent)
+    if not TB.SetButtonFeedback or not TB.ActionFeedbackState then return end
+    local onlyKey = normalizeFeedbackKey(onlyIntent)
+    paintButtonListFeedback(TB.actionButtons, onlyKey)
+    paintButtonListFeedback(TB.toggleButtons, onlyKey)
+    paintButtonListFeedback(TB.stancePills, onlyKey)
+    paintButtonListFeedback(TB.formationPills, onlyKey)
+    if TB.raidFrame then
+        for _, key in ipairs({ "tankface", "douse", "statusButton" }) do
+            local btn = TB.raidFrame[key]
+            local intent = normalizeFeedbackKey(btn and (btn.actionIntent or btn.feedbackKey))
+            if intent and (not onlyKey or intent == onlyKey) then
+                TB.SetButtonFeedback(btn, TB.ActionFeedbackState(intent))
+            end
+        end
+    end
+    if TB.hireFrame and TB.hireFrame.hireBtn then
+        if not onlyKey or onlyKey == "hire" then
+            TB.SetButtonFeedback(TB.hireFrame.hireBtn, TB.ActionFeedbackState("hire"))
+        end
+    end
+    if TB.hireFrame and TB.hireFrame.raidView and TB.hireFrame.raidView.hireRaidBtn then
+        local raidHire = TB.hireFrame.raidView.hireRaidBtn
+        local key = normalizeFeedbackKey(raidHire.feedbackKey or "hire")
+        if not onlyKey or onlyKey == key then
+            TB.SetButtonFeedback(raidHire, TB.ActionFeedbackState(key))
+        end
+    end
+    if TB.partyFrame and TB.partyFrame.rows then
+        for _, row in ipairs(TB.partyFrame.rows) do
+            for _, btn in ipairs(row.roleButtons or {}) do
+                local key = normalizeFeedbackKey(btn.feedbackKey)
+                if key and (not onlyKey or key == onlyKey) then
+                    TB.SetButtonFeedback(btn, TB.ActionFeedbackState(key))
+                end
+            end
+        end
+    end
+    if TB.guildFrame and TB.guildFrame.rows then
+        for _, row in ipairs(TB.guildFrame.rows) do
+            local btn = row.roleBtn
+            local key = btn and normalizeFeedbackKey(btn.feedbackKey)
+            if key and (not onlyKey or key == onlyKey) then
+                TB.SetButtonFeedback(btn, TB.ActionFeedbackState(key))
+            end
+        end
+    end
+    for _, btn in ipairs(TB.runFeedbackButtons or {}) do
+        local key = normalizeFeedbackKey(btn.feedbackKey)
+        if key and (not onlyKey or key == onlyKey) then
+            TB.SetButtonFeedback(btn, TB.ActionFeedbackState(key))
+        end
+    end
+    if TB.PaintBotPanelFeedback then TB.PaintBotPanelFeedback(onlyKey) end
+end
+
+-- An on/off button's look: gold fill when on, bright text off, gold text
+-- with "~" when mixed, plus a status lamp. Muted grey text means disabled.
 local function paintSwitch(btn, label, state, cmd)
     btn.switchState = state
     if TB.Forever and not TB.Forever.Available(cmd or "") then
         btn:SetText("|cff5a5a5a" .. label .. "|r")
+        if btn.lamp then TB.SetColorTexture(btn.lamp, 0.30, 0.30, 0.31, 1) end
         TB.SetButtonActive(btn, false)
         return
     end
     if state == "on" then
         btn:SetText("|cffffffff" .. label .. "|r")
+        if btn.lamp then TB.SetColorTexture(btn.lamp, 0.30, 0.90, 0.45, 1) end
     elseif state == "mixed" then
         btn:SetText("|cffffd200" .. label .. " ~|r")
+        if btn.lamp then TB.SetColorTexture(btn.lamp, 0.95, 0.72, 0.28, 1) end
     else
-        btn:SetText("|cff8a8a8a" .. label .. "|r")
+        btn:SetText("|cffd8d3c8" .. label .. "|r")
+        if btn.lamp then TB.SetColorTexture(btn.lamp, 0.45, 0.45, 0.45, 1) end
     end
     TB.SetButtonActive(btn, state == "on")
 end
@@ -3697,8 +4383,16 @@ function TB.RefreshToggleButtons()
         local state = TB.GetPartyToggleState and TB.GetPartyToggleState(key) or nil
         if key == "aoe" and not state and TB.aoeEnabled then state = "on" end
         paintSwitch(btn, btn.toggle.label, state, cmd)
-        local wip = TB.Forever and not TB.Forever.Available(cmd)
-        if wip or (TB.togglePending and TB.togglePending[key]) then btn:Disable() else btn:Enable() end
+        local unavailable = (TB.Forever and not TB.Forever.Available(cmd)) or btn._foreverMarked
+        if unavailable or (TB.togglePending and TB.togglePending[key]) then
+            btn:Disable()
+            if not btn._foreverMarked and TB.togglePending and TB.togglePending[key] then
+                TB.SetDisabledReason(btn, "Waiting for the server...")
+            end
+        else
+            btn:Enable()
+            TB.SetDisabledReason(btn, nil)
+        end
         if btn.actionIntent and TB.SetButtonFeedback and TB.ActionFeedbackState then
             TB.SetButtonFeedback(btn, TB.ActionFeedbackState(btn.actionIntent))
         end
@@ -3720,7 +4414,7 @@ function TB.RefreshCampControls()
     if not TB.actionButtons then return end
     if TB.actionButtons.grind then
         local state = TB.GetGrindState and TB.GetGrindState() or nil
-        paintSwitch(TB.actionButtons.grind, "Grind", state == "on" and "on" or "off")
+        paintSwitch(TB.actionButtons.grind, "Grind", state == "on" and "on" or "off", "strategy +grind")
         if TB.actionButtons.grind.actionIntent and TB.SetButtonFeedback and TB.ActionFeedbackState then
             TB.SetButtonFeedback(TB.actionButtons.grind, TB.ActionFeedbackState(TB.actionButtons.grind.actionIntent))
         end
@@ -3749,27 +4443,23 @@ function TB.RefreshDeathButton()
     if not btn then return end
     local intent = TB.DeathIntent()
     btn:SetText(intent == "corpse run" and "Corpse run" or "Release")
-    if intent then btn:Enable() else btn:Disable() end
+    if intent and not btn._foreverMarked then
+        btn:Enable()
+        TB.SetDisabledReason(btn, nil)
+    else
+        btn:Disable()
+        if not btn._foreverMarked then
+            TB.SetDisabledReason(btn, "No party bot is dead or a ghost.")
+        end
+    end
 end
 
 -- ── raid tab model ──────────────────────────────────────────────────────────
 local raidStatus = {}     -- [bot] = "molten core,onyxia" | "outdoor"
-local raidCustom = {}     -- [bot] = "on" | "off"
-local raidCustomAll = nil -- last party-wide custom on/off ACK
 
 function TB.ClearRaidStatus()
     for key in pairs(raidStatus) do raidStatus[key] = nil end
     if TB.RefreshRaidView then TB.RefreshRaidView() end
-end
-
-function TB.GetRaidCustomState()
-    local on, off = false, false
-    for _, v in pairs(raidCustom) do
-        if v == "on" then on = true else off = true end
-    end
-    if not on and not off then return raidCustomAll end
-    if on and off then return "mixed" end
-    return on and "on" or "off"
 end
 
 -- ACK routing from Comms.ParseActionMessage for the raid-only intents.
@@ -3784,37 +4474,19 @@ function TB.OnRaidAck(packet)
         if TB.RefreshRaidView then TB.RefreshRaidView() end
         return true
     end
-    if intent == "raid custom status" and botName then
-        raidCustom[TB.NormalizeName(botName)] = packet.executor == "off" and "off" or "on"
-        if TB.SetStatus then TB.SetStatus("Custom tactics: " .. (TB.GetRaidCustomState() or "?"), "ok") end
-        if TB.RefreshRaidView then TB.RefreshRaidView() end
-        return true
-    end
-    if intent == "raid custom on" or intent == "raid custom off" then
-        for key in pairs(raidCustom) do raidCustom[key] = nil end
-        raidCustomAll = intent == "raid custom on" and "on" or "off"
-        if TB.RefreshRaidView then TB.RefreshRaidView() end
-    end
     return false
 end
 
 function TB.RefreshRaidView()
     local frame = TB.raidFrame
     if not frame then return end
-    local state = TB.GetRaidCustomState()
-    local word = state == "on" and "On" or (state == "off" and "Off" or (state == "mixed" and "Mixed" or "?"))
-    frame.customToggle:SetText("Custom tactics: " .. word)
-    if state == "on" then TB.SetColorTexture(frame.customToggle.lamp, 0.30, 0.90, 0.45, 1)
-    elseif state == "off" then TB.SetColorTexture(frame.customToggle.lamp, 0.45, 0.45, 0.45, 1)
-    else TB.SetColorTexture(frame.customToggle.lamp, 0.95, 0.72, 0.28, 1) end
-
     local names = {}
     for name in pairs(raidStatus) do table.insert(names, name) end
     table.sort(names)
     local lines = {}
     for i, name in ipairs(names) do
-        if i > 6 then
-            table.insert(lines, "|cff9d9d9d… and " .. (#names - 6) .. " more|r")
+        if i > 15 then
+            table.insert(lines, "|cff9d9d9d… and " .. (#names - 15) .. " more|r")
             break
         end
         local tactics = raidStatus[name]
@@ -3840,6 +4512,8 @@ function TB.Refresh()
     if TB.guildFrame and TB.guildFrame:IsVisible() and TB.RefreshGuildView then
         TB.RefreshGuildView()
     end
+    if TB.RefreshRunTab then TB.RefreshRunTab() end
+    if TB.RefreshServerInfo then TB.RefreshServerInfo() end
 end
 
 function TB.Toggle()

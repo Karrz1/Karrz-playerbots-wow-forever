@@ -17,12 +17,12 @@ local TB = TortoiseBots
 local C = TB.C or {}
 local COL = C.COLOR or {}
 
-local ROW_H = 24
-local ROW_N = 9
-local STRIP_W = 13
+local ROW_H = 26
+local ROW_N = 11
+local STRIP_W = 14
 local STRIP_GAP = 1
-local STRIP_X = 206
-local STRIP_TEXT_W = 452
+local STRIP_X = 224
+local STRIP_TEXT_W = ((TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552) - 24
 local ROLE_ICONS = {
     tank = "Interface\\Icons\\Ability_Defend",
     healer = "Interface\\Icons\\Spell_Holy_FlashHeal",
@@ -481,25 +481,25 @@ local function createArmoryRow(parent, scroll, index)
 
     row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     row.name:SetPoint("LEFT", row, "LEFT", 7, 0)
-    row.name:SetWidth(60); row.name:SetJustifyH("LEFT")
+    row.name:SetWidth(70); row.name:SetJustifyH("LEFT")
 
     row.roleIcon = row:CreateTexture(nil, "ARTWORK")
-    row.roleIcon:SetWidth(13); row.roleIcon:SetHeight(13)
-    row.roleIcon:SetPoint("LEFT", row, "LEFT", 69, 0)
+    row.roleIcon:SetWidth(14); row.roleIcon:SetHeight(14)
+    row.roleIcon:SetPoint("LEFT", row, "LEFT", 79, 0)
     row.roleIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
     row.spec = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.spec:SetPoint("LEFT", row, "LEFT", 86, 0)
-    row.spec:SetWidth(42); row.spec:SetJustifyH("LEFT")
+    row.spec:SetPoint("LEFT", row, "LEFT", 96, 0)
+    row.spec:SetWidth(46); row.spec:SetJustifyH("LEFT")
     TB.SetTextColor(row.spec, color("muted"))
 
     row.hit = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.hit:SetPoint("LEFT", row, "LEFT", 130, 0)
-    row.hit:SetWidth(44); row.hit:SetJustifyH("LEFT")
+    row.hit:SetPoint("LEFT", row, "LEFT", 144, 0)
+    row.hit:SetWidth(46); row.hit:SetJustifyH("LEFT")
 
     row.def = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.def:SetPoint("LEFT", row, "LEFT", 176, 0)
-    row.def:SetWidth(28); row.def:SetJustifyH("LEFT")
+    row.def:SetPoint("LEFT", row, "LEFT", 192, 0)
+    row.def:SetWidth(30); row.def:SetJustifyH("LEFT")
 
     row.squares = {}
     local x = STRIP_X
@@ -689,6 +689,10 @@ function TB.RefreshArmoryView()
         end
     end
 
+    local listW = #shown <= ROW_N and ((TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552)
+        or STRIP_TEXT_W
+    if frame.scroll then frame.scroll:SetWidth(listW) end
+    for _, row in ipairs(frame.rows or {}) do row:SetWidth(listW) end
     local offset = frame.scroll and FauxScrollFrame_GetOffset and FauxScrollFrame_GetOffset(frame.scroll) or 0
     for i = 1, ROW_N do
         local row = frame.rows[i]
@@ -717,14 +721,15 @@ end
 
 function TB.CreateArmoryFrame(parent)
     if TB.armoryFrame then return TB.armoryFrame end
-    local width = (C.PANEL_W or 500) - (C.PAD or 10) * 2
+    local width = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_W) or 552
+    local height = (TB.UI and TB.UI.Grid and TB.UI.Grid.CONTENT_H) or 434
     local frame = CreateFrame("Frame", nil, parent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     frame:SetWidth(width)
-    frame:SetHeight(360)
+    frame:SetHeight(height)
     frame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
 
     local search = CreateFrame("EditBox", "TortoiseBotsForeverManagerArmorySearch", frame, "InputBoxTemplate")
-    search:SetWidth(150); search:SetHeight(20)
+    search:SetWidth(180); search:SetHeight(22)
     search:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0)
     search:SetAutoFocus(false)
     search:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
@@ -737,8 +742,8 @@ function TB.CreateArmoryFrame(parent)
     frame.searchBox = search
 
     local clear = TB.StyleButton(CreateFrame("Button", nil, frame, "UIPanelButtonTemplate"), "mode")
-    clear:SetWidth(42); clear:SetHeight(20)
-    clear:SetPoint("LEFT", search, "RIGHT", 4, 0)
+    clear:SetWidth(48); clear:SetHeight(22)
+    clear:SetPoint("LEFT", search, "RIGHT", 6, 0)
     clear:SetText("Clear")
     clear:SetScript("OnClick", function()
         TB.armoryFilterText = ""
@@ -752,7 +757,7 @@ function TB.CreateArmoryFrame(parent)
     TB.SetTextColor(show, color("muted"))
 
     local raid = TB.StyleButton(CreateFrame("Button", nil, frame, "UIPanelButtonTemplate"), "mode")
-    raid:SetWidth(62); raid:SetHeight(20)
+    raid:SetWidth(72); raid:SetHeight(22)
     raid:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
     raid:SetText("This raid")
     raid:SetScript("OnClick", function()
@@ -763,8 +768,8 @@ function TB.CreateArmoryFrame(parent)
     TB.armoryRaidButton = raid
 
     local all = TB.StyleButton(CreateFrame("Button", nil, frame, "UIPanelButtonTemplate"), "mode")
-    all:SetWidth(62); all:SetHeight(20)
-    all:SetPoint("RIGHT", raid, "LEFT", -4, 0)
+    all:SetWidth(72); all:SetHeight(22)
+    all:SetPoint("RIGHT", raid, "LEFT", -6, 0)
     all:SetText("All bots")
     all:SetScript("OnClick", function()
         TB.armoryRaidOnly = false
@@ -772,7 +777,7 @@ function TB.CreateArmoryFrame(parent)
         TB.RefreshArmoryView()
     end)
     TB.armoryAllButton = all
-    show:SetPoint("RIGHT", all, "LEFT", -6, 0)
+    show:SetPoint("RIGHT", all, "LEFT", -8, 0)
 
     if TB.UI and TB.UI.SetTooltip then
         TB.UI.SetTooltip(raid, "Only the bots in your group or raid.")
@@ -782,15 +787,15 @@ function TB.CreateArmoryFrame(parent)
     -- Summary band: role counts as icon tiles on the left, readiness
     -- problems as coloured chips on the right.
     local band = CreateFrame("Frame", nil, frame, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    band:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -26)
-    band:SetWidth(width); band:SetHeight(30)
+    band:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -28)
+    band:SetWidth(width); band:SetHeight(32)
     TB.ApplySurface(band, "card")
     frame.band = band
     frame.roleTiles = {}
     for i, def in ipairs({ { "tank", "Tanks" }, { "healer", "Healers" }, { "melee", "DPS" } }) do
         local icon = band:CreateTexture(nil, "ARTWORK")
         icon:SetWidth(18); icon:SetHeight(18)
-        icon:SetPoint("LEFT", band, "LEFT", 8 + (i - 1) * 72, 0)
+        icon:SetPoint("LEFT", band, "LEFT", 8 + (i - 1) * 78, 0)
         icon:SetTexture(ROLE_ICONS[def[1]])
         icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
         local value = band:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -804,8 +809,8 @@ function TB.CreateArmoryFrame(parent)
     frame.chips = {}
     for i = 1, 3 do
         local chip = CreateFrame("Frame", nil, band, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        chip:SetWidth(80); chip:SetHeight(20)
-        chip:SetPoint("RIGHT", band, "RIGHT", -6 - (3 - i) * 84, 0)
+        chip:SetWidth(86); chip:SetHeight(20)
+        chip:SetPoint("RIGHT", band, "RIGHT", -6 - (3 - i) * 90, 0)
         TB.ApplySurface(chip, "row")
         chip.text = chip:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         chip.text:SetPoint("CENTER", chip, "CENTER", 0, 0)
@@ -813,23 +818,23 @@ function TB.CreateArmoryFrame(parent)
     end
 
     local columns = {
-        { text = "Name", x = 7, width = 60 },
-        { text = "Spec", x = 69, width = 58 },
-        { text = "Hit", x = 130, width = 44 },
-        { text = "Def", x = 176, width = 28 },
-        { text = "Equipped", x = STRIP_X, width = 160 },
+        { text = "Name", x = 7, width = 70 },
+        { text = "Spec", x = 79, width = 62 },
+        { text = "Hit", x = 144, width = 46 },
+        { text = "Def", x = 192, width = 30 },
+        { text = "Equipped", x = STRIP_X, width = 200 },
     }
     for _, column in ipairs(columns) do
         local head = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        head:SetPoint("TOPLEFT", frame, "TOPLEFT", column.x, -62)
+        head:SetPoint("TOPLEFT", frame, "TOPLEFT", column.x, -66)
         head:SetWidth(column.width); head:SetJustifyH("LEFT")
         head:SetText(string.upper(column.text))
         TB.SetTextColor(head, color("faint"))
     end
 
     local scroll = CreateFrame("ScrollFrame", "TortoiseBotsForeverManagerArmoryScroll", frame, "FauxScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -78)
-    scroll:SetWidth(width - 26)
+    scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -82)
+    scroll:SetWidth(width - 24)
     scroll:SetHeight(ROW_N * ROW_H)
     scroll:SetScript("OnVerticalScroll", function(self, offset)
         FauxScrollFrame_OnVerticalScroll(self, offset, ROW_H, TB.RefreshArmoryView)
@@ -839,14 +844,14 @@ function TB.CreateArmoryFrame(parent)
     for i = 1, ROW_N do table.insert(frame.rows, createArmoryRow(frame, scroll, i)) end
 
     local count = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    count:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 4, 5)
-    count:SetWidth(200); count:SetJustifyH("LEFT")
+    count:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 4, 6)
+    count:SetWidth(220); count:SetJustifyH("LEFT")
     TB.SetTextColor(count, color("muted"))
     frame.countLabel = count
 
     local problems = TB.StyleButton(CreateFrame("Button", nil, frame, "UIPanelButtonTemplate"), "mode")
-    problems:SetWidth(96); problems:SetHeight(20)
-    problems:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -66, 2)
+    problems:SetWidth(104); problems:SetHeight(22)
+    problems:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -74, 2)
     problems:SetText("Problems only")
     problems:SetScript("OnClick", function()
         TB.armoryProblemsOnly = not TB.armoryProblemsOnly
@@ -856,7 +861,7 @@ function TB.CreateArmoryFrame(parent)
     TB.armoryProblemsButton = problems
 
     local refresh = TB.StyleButton(CreateFrame("Button", nil, frame, "UIPanelButtonTemplate"))
-    refresh:SetWidth(60); refresh:SetHeight(20)
+    refresh:SetWidth(68); refresh:SetHeight(22)
     refresh:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 0, 2)
     refresh:SetText("Refresh")
     refresh:SetScript("OnClick", function()

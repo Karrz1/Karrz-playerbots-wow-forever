@@ -1,7 +1,7 @@
 -- TortoiseBotsManager/BotFocus.lua
 -- Per-bot focus mark: the raid mark a damage dealer or tank attacks first
--- instead of Skull. Shown as a raid-icon button in the Bots overview row and
--- in the bot panel's Behaviour view; a click opens the eight marks.
+-- instead of Skull. Shown in the bot panel's Behaviour view; a click opens
+-- the eight marks.
 -- Hidden without the `focus-mark` capability and on healers (the server
 -- refuses them too).
 --
@@ -32,7 +32,9 @@ function TB.FocusMarks() return FOCUS_ORDER end
 -- The server's focus mark for a bot ("skull" by default), nil while unknown.
 function TB.GetFocusMark(name)
     local st = TB.GetBotState and TB.GetBotState(name)
-    return st and st.focus or nil
+    if not st or st.focus == nil then return nil end
+    if st.focus == "" or st.focus == "-" then return "skull" end
+    return st.focus
 end
 
 function TB.FocusMarkLabel(mark)
@@ -45,13 +47,27 @@ function TB.FocusMarkIcon(mark)
     return index and (ICON_PATH .. index) or nil
 end
 
--- Whether a bot gets the focus control: the server reports the field, and
--- the bot does not fight as a healer.
+-- The focus control is flag-gated (hidden without `focus-mark`) and
+-- context-gated (visible disabled with a reason for a healer or until the
+-- bot's state arrives).
 function TB.FocusShown(name)
-    if not TB.HasFocusCapability() then return false end
+    return name ~= nil and TB.HasFocusCapability()
+end
+
+function TB.FocusState(name)
+    if not TB.FocusShown(name) then return false, false, nil end
     local st = TB.GetBotState and TB.GetBotState(name)
-    if not st or not st.focus then return false end
-    return TB.BotSpecKind == nil or TB.BotSpecKind(st.specs) ~= "heal"
+    if not st then return true, false, "Waiting for the bot's state." end
+    if not st.focus then return true, false, "This bot did not report a focus mark." end
+    if TB.BotSpecKind and TB.BotSpecKind(st.specs) == "heal" then
+        return true, false, "Healers do not pick a focus mark."
+    end
+    return true, true, nil
+end
+
+function TB.FocusAllowed(name)
+    local _, allowed = TB.FocusState(name)
+    return allowed
 end
 
 -- ── commands ────────────────────────────────────────────────────────────────
@@ -80,7 +96,7 @@ function TB.OnFocusAck(packet)
         local _, _, bot = string.find(packet.scope or "", "^bot:(.+)$")
         TB.SetStatus((bot or "Party") .. ": focus " .. TB.FocusMarkLabel(packet.executor), "ok")
     end
-    if TB.RefreshBots then TB.RefreshBots() end
+    if TB.RefreshBotViews then TB.RefreshBotViews() end
     return true
 end
 
@@ -111,7 +127,7 @@ end
 local focusMenu
 function TB.OpenFocusMenu(name)
     name = norm(name)
-    if not name or not TB.FocusShown(name) then return false end
+    if not name or not TB.FocusAllowed(name) then return false end
     if not UIDropDownMenu_Initialize or not ToggleDropDownMenu then return false end
     if not focusMenu then
         focusMenu = CreateFrame("Frame", "TortoiseBotsManagerFocusMenu", UIParent, "UIDropDownMenuTemplate")
@@ -127,6 +143,13 @@ local function focusTooltip(button)
     button:SetScript("OnEnter", function(self, motion)
         if not self.bot then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local reason = TB.DisabledReason and TB.DisabledReason(self) or nil
+        if reason then
+            GameTooltip:SetText(reason)
+            GameTooltip:AddLine("Focus marks choose the raid mark a bot attacks first.", 0.65, 0.65, 0.65, 1)
+            GameTooltip:Show()
+            return
+        end
         GameTooltip:SetText("Focus mark: " .. TB.FocusMarkLabel(TB.GetFocusMark(self.bot)))
         GameTooltip:AddLine("The raid mark this bot attacks first. When that mark is on no mob it takes Skull.", 0.9, 0.9, 0.9, 1)
         GameTooltip:AddLine("Focus Skull and the dungeon run put every bot back on Skull.", 0.9, 0.9, 0.9, 1)
@@ -136,37 +159,9 @@ local function focusTooltip(button)
     button:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
 end
 
--- A square raid-icon button (Bots overview rows).
-function TB.CreateFocusIconButton(parent, size)
-    local b = TB.StyleButton(CreateFrame("Button", nil, parent, "UIPanelButtonTemplate"))
-    b:SetWidth(size); b:SetHeight(size)
-    b.icon = b:CreateTexture(nil, "OVERLAY")
-    b.icon:SetWidth(size - 6); b.icon:SetHeight(size - 6)
-    b.icon:SetPoint("CENTER", b, "CENTER", 0, 0)
-    focusTooltip(b)
-    b:SetScript("OnClick", function(self, button)
-        if self.bot then TB.OpenFocusMenu(self.bot) end
-    end)
-    return b
-end
-
-function TB.UpdateFocusIconButton(button, name)
-    if not TB.FocusShown(name) then
-        button.bot = nil
-        button:Hide()
-        return false
-    end
-    local mark = TB.GetFocusMark(name)
-    button.bot = norm(name)
-    local icon = TB.FocusMarkIcon(mark)
-    if icon then button.icon:SetTexture(icon); button.icon:Show() else button.icon:Hide() end
-    button:Show()
-    return true
-end
-
 -- ── bot panel block ─────────────────────────────────────────────────────────
 local ROW_H = 20
-local PANEL_W = 330
+local PANEL_W = (C and C.BOT_PANEL_W) or 364
 local block
 
 function TB.CreateFocusBlock(panel, parent)
@@ -193,6 +188,8 @@ function TB.RenderFocusBlock(bot, top)
     if not bot or not TB.FocusShown(bot) then
         b.bot = nil
         b:Hide()
+        b:Disable()
+        TB.SetDisabledReason(b, nil)
         return top
     end
     local mark = TB.GetFocusMark(bot)
@@ -202,6 +199,14 @@ function TB.RenderFocusBlock(bot, top)
     b:SetText("Focus mark: " .. TB.FocusMarkLabel(mark))
     local icon = TB.FocusMarkIcon(mark)
     if icon then b.icon:SetTexture(icon); b.icon:Show() else b.icon:Hide() end
+    local _, allowed, reason = TB.FocusState(bot)
+    if allowed then
+        b:Enable()
+        TB.SetDisabledReason(b, nil)
+    else
+        b:Disable()
+        TB.SetDisabledReason(b, reason)
+    end
     b:Show()
     return top - ROW_H - 6
 end

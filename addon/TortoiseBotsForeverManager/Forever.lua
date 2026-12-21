@@ -2,19 +2,43 @@
 --
 -- The addon speaks the TortoiseBots `.bot` protocol. ForeverCore's module now
 -- answers it natively (TBM:VERBS / TBM:CAPS, see ForeverHybrid.lua); the GM
--- `.tb <sub>` bridge here remains for commands the native protocol lacks and
--- for servers that only advertise `tb-gm`. Until a handshake arrives, the few
--- addon commands with a `.tb` twin are translated here and every other feature
--- is shown as "Not currently available".
+-- `.tb <sub>` bridge here remains for privileged accounts when the server
+-- advertises `tb-gm`. Controls stay unavailable until the handshake commits
+-- and follow the server's advertised verbs afterwards.
 
 TortoiseBots = TortoiseBots or {}
 local TB = TortoiseBots
 TB.Forever = TB.Forever or {}
 local F = TB.Forever
 
-F.WIP_TITLE = "Not currently available"
-F.WIP_TEXT  = "TortoiseBotsForever is still being ported (WIP). This comes back when the server supports it."
+F.WAIT_TEXT = "Waiting for server…"
+F.NOT_ANSWERING_TEXT = "Server not answering — click Sync"
+F.UNSUPPORTED_TEXT = "Not supported by this server"
 F.GM_TEXT   = "Uses the server's .tb test commands: needs a GM account for now."
+
+-- GM check: the Classic client has no API that says so, the server does. It
+-- advertises the `tb-gm` cap only to a requester whose account may run `.tb`,
+-- so the `.tb` bridge is never used for a normal player or before the handshake.
+function F.IsGM()
+    return F.HandshakeReady() and TB.HasServerCapability and TB.HasServerCapability("tb-gm") and true or false
+end
+
+-- True once the server handshake has committed (VERBS + CAPS).
+function F.HandshakeReady()
+    if TB.Handshake and TB.Handshake.IsReady then
+        return TB.Handshake.IsReady() and true or false
+    end
+    return TB.ServerCapabilitiesKnown and TB.ServerCapabilitiesKnown() or false
+end
+
+function F.UnavailableReason()
+    if not F.HandshakeReady() then
+        local H = TB.Handshake
+        if H and H.state == "not_answering" then return F.NOT_ANSWERING_TEXT end
+        return F.WAIT_TEXT
+    end
+    return F.UNSUPPORTED_TEXT
+end
 
 -- `.bot action <intent>` -> `.tb order <scope> <verb>` (town errands ride the
 -- same path: the bot must already stand near the right NPC or mailbox).
@@ -35,7 +59,7 @@ local ROLE_WORDS = { tank = "tank", heal = "healer", healer = "healer", dps = "d
 
 -- Planned `.tb` twins: each row switches on in one line (flip its `on`) once
 -- the server confirms the syntax. While `on` is false the intent has no
--- translation and its control stays greyed ("Not currently available").
+-- translation and its control stays unavailable.
 -- (No ignore row: the panel has no ignore intent yet. Add one with the button.)
 F.Future = {
     -- Commander's order path, live: rest travels as `.tb cmd rest`.
@@ -225,9 +249,9 @@ F.Translators = F.Translators or {}
 F.SystemParsers = F.SystemParsers or {}
 F.HideChatChecks = F.HideChatChecks or {}
 
--- True once the server speaks the native protocol (TBM:CAPS arrived).
+-- True once the server speaks the native protocol.
 function F.Native()
-    return TB.ServerCapabilitiesKnown and TB.ServerCapabilitiesKnown() or false
+    return F.HandshakeReady()
 end
 
 -- `.bot` payload -> `.tb` chat line, or nil when Forever has no twin yet.
@@ -331,7 +355,13 @@ end
 -- Can this `.bot` payload run on the server right now?
 function F.Available(cmd)
     if F.Native() then return true end
+    if not F.BridgeAllowed() then return false end
     return F.Translate(cmd) ~= nil
+end
+
+-- The `.tb` bridge is only for a GM the server recognised (F.IsGM).
+function F.BridgeAllowed()
+    return F.IsGM()
 end
 
 -- Send a translated line. The client blocks SendChatMessage to SAY from
@@ -343,10 +373,14 @@ function F.Send(cmd)
         if TB.SetStatus then TB.SetStatus("Forever bridge is blocked in combat; try after combat.", "warn") end
         return false
     end
+    if not F.BridgeAllowed() then
+        if TB.SetStatus then TB.SetStatus(F.UnavailableReason(), "warn") end
+        return false
+    end
     local line = F.Translate(cmd)
     local player = me()
     if not line or not player then
-        if TB.SetStatus then TB.SetStatus(F.WIP_TITLE .. " (WIP)", "warn") end
+        if TB.SetStatus then TB.SetStatus(F.UNSUPPORTED_TEXT, "warn") end
         return false
     end
     local _, _, _, _, _, extra = string.find(trim(cmd), "^[Oo][Rr][Dd][Ee][Rr]%s+(%S+)%s+(%S+)%s+(%d+)%s+(%d+)%s*(.*)$")
@@ -357,6 +391,7 @@ function F.Send(cmd)
         end
     end
     if TB.trace and TB.TracePrint then TB.TracePrint("> " .. line .. "   [forever]") end
+    F._lastFeedbackKey = TB.ActionFeedbackKey and TB.ActionFeedbackKey(cmd) or nil
     local send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
     local ok = send and pcall(send, line, "WHISPER", nil, player)
     if not ok and TB.SetStatus then TB.SetStatus("Could not send: type " .. line .. " in chat.", "warn") end
@@ -371,10 +406,14 @@ function F.IgnoreTarget(add)
         if TB.SetStatus then TB.SetStatus("Forever bridge is blocked in combat; try after combat.", "warn") end
         return false
     end
+    if not F.BridgeAllowed() then
+        if TB.SetStatus then TB.SetStatus(F.UnavailableReason(), "warn") end
+        return false
+    end
     local guid = F.TargetGuidHex()
     local player = me()
     if not guid or not player then
-        if TB.SetStatus then TB.SetStatus(F.WIP_TITLE .. " (WIP)", "warn") end
+        if TB.SetStatus then TB.SetStatus(F.UNSUPPORTED_TEXT, "warn") end
         return false
     end
     local scope = inGroup() and ("party " .. player) or "party"
@@ -386,22 +425,27 @@ function F.IgnoreTarget(add)
     return ok and true or false
 end
 
--- Show a control as not available yet: greyed, with the WIP tooltip.
-function F.MarkUnavailable(control, title, extraTip)
+-- Show a control as disabled with a reason (waiting for the handshake or a
+-- verb the server does not advertise).
+function F.SetUnavailable(control, reason, extraTip)
     if not control then return end
     if not control._foreverMarked then
         control._foreverOrigOnEnter = control.GetScript and control:GetScript("OnEnter") or nil
         control._foreverOrigOnLeave = control.GetScript and control:GetScript("OnLeave") or nil
         control._foreverMarked = true
     end
+    control._foreverReason = reason or F.UNSUPPORTED_TEXT
+    control._foreverWaiting = (control._foreverReason == F.WAIT_TEXT) and true or nil
     if control.Disable then control:Disable() end
+    if TB.PaintButton then TB.PaintButton(control) end
     if control.SetMotionScriptsWhileDisabled then control:SetMotionScriptsWhileDisabled(true) end
     local tip = extraTip or control._tbTipText or (control.toggle and control.toggle.tip) or nil
     control:SetScript("OnEnter", function(self)
         if not GameTooltip then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText(title or F.WIP_TITLE, 1, 0.82, 0)
-        GameTooltip:AddLine(F.WIP_TEXT, 0.8, 0.8, 0.8, true)
+        local reason = self._tbDisabledReason
+        if not (reason and reason ~= "") then reason = self._foreverReason or F.UNSUPPORTED_TEXT end
+        GameTooltip:SetText(reason, 1, 0.82, 0)
         if tip and tip ~= "" then
             GameTooltip:AddLine(tip, 0.65, 0.65, 0.65, true)
         end
@@ -559,6 +603,13 @@ local function formatEndSummary(kind, kv, refusedCount, refusals, batch)
     return string.format("%s: %d refused (%s)", kind, refusedCount, formatRefusals(refusals))
 end
 
+local function finishBridgeFeedback(ok)
+    local key = F._lastFeedbackKey
+    if not key or not TB.NoteActionFeedback then return end
+    F._lastFeedbackKey = nil
+    TB.NoteActionFeedback(key, ok and "ok" or "error")
+end
+
 -- Parse `.tb` system replies while the server does not speak native TBM.
 function F.OnSystemMessage(msg)
     if type(msg) ~= "string" or msg == "" then return false end
@@ -569,13 +620,16 @@ function F.OnSystemMessage(msg)
     end
 
     if string.find(msg, "You do not have permission", 1, true) then
+        finishBridgeFeedback(false)
         emitStatus("Forever bridge: needs a GM account (.tb test commands).", "warn", msg)
         return true
     end
 
     local tbBody = string.match(msg, "^TortoiseBots:%s*(.+)$")
     if tbBody then
-        emitStatus(tbBody, isTortoiseWarn(tbBody) and "warn" or "ok", msg)
+        local warn = isTortoiseWarn(tbBody)
+        finishBridgeFeedback(not warn)
+        emitStatus(tbBody, warn and "warn" or "ok", msg)
         return true
     end
 
@@ -584,6 +638,7 @@ function F.OnSystemMessage(msg)
         local kv = parseKV(errRest)
         local prefix = (kv.cmd and kv.cmd ~= "") and (kv.cmd .. ": ") or ""
         local detail = (kv.msg and kv.msg ~= "") and (" - " .. kv.msg) or ""
+        finishBridgeFeedback(false)
         emitStatus(prefix .. readableCode(kv.code) .. detail, "warn", msg)
         return true
     end
@@ -602,6 +657,7 @@ function F.OnSystemMessage(msg)
         local refusals = batch and batch.refusals or {}
         local refusedCount = tonumber(kv.refused) or #refusals
         local summary = formatEndSummary(endKind, kv, refusedCount, refusals, batch)
+        finishBridgeFeedback(refusedCount == 0)
         emitStatus(summary, (refusedCount == 0) and "ok" or "warn", msg)
         return true
     end
@@ -672,7 +728,10 @@ end
 function F.RestoreAvailable(control)
     if not control or not control._foreverMarked then return end
     control._foreverMarked = nil
+    control._foreverReason = nil
+    control._foreverWaiting = nil
     if control.Enable then control:Enable() end
+    if TB.PaintButton then TB.PaintButton(control) end
     if control._foreverOrigOnEnter then
         control:SetScript("OnEnter", control._foreverOrigOnEnter)
     elseif control._tbTipText and TB.UI and TB.UI.SetTooltip then
@@ -694,6 +753,6 @@ function F.GateControl(control, cmd, title, extraTip)
     if F.Available(cmd) then
         F.RestoreAvailable(control)
     else
-        F.MarkUnavailable(control, title, extraTip)
+        F.SetUnavailable(control, F.UnavailableReason(), extraTip)
     end
 end

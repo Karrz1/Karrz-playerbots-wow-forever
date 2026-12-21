@@ -283,7 +283,16 @@ void DriveTeleportAck(Player* p)
         data << int32(GameTime::GetGameTimeMS());
         WorldPackets::Movement::MoveTeleportAck ackPacket(std::move(data));
         ackPacket.Read();
+        // A ghost's teleport is its release to the graveyard: one line per release, where it was, where it was bound and where the
+        // ack left it (deadspot-1216: released ghosts were found back on their corpse seconds later).
+        bool const ghost = p->HasPlayerFlag(PLAYER_FLAGS_GHOST);
+        Position const from = p->GetPosition();
+        Position const bound(p->GetTeleportDest().Location);
         sess->HandleMoveTeleportAck(ackPacket);
+        if (ghost)
+            TC_LOG_INFO("playerbot.v2", "[release] {} ghost teleport ack: from ({:.1f},{:.1f},{:.1f}) bound for ({:.1f},{:.1f},{:.1f}), now at ({:.1f},{:.1f},{:.1f}), "
+                "teleport state {}", p->GetName(), from.GetPositionX(), from.GetPositionY(), from.GetPositionZ(), bound.GetPositionX(), bound.GetPositionY(),
+                bound.GetPositionZ(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), uint32(p->GetTeleportState()));
     }
 }
 

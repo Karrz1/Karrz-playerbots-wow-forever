@@ -7,12 +7,14 @@ Server: **TortoiseBotsForever**, which is still being ported.
 ## Status in one minute
 
 - The addon loads on the modern client and draws every window.
-- The TortoiseBotsForever server does **not** have the addon protocol (`.bot` and the `TBM:` lines) yet.
-  It has GM test commands, `.tb <sub>`.
-- So the addon runs in **bridge mode**: a few buttons are sent as `.tb` commands, everything else is grey with a
-  **Not currently available** tooltip. See "Bridge mode" below.
-- When the server starts answering with `TBM:CAPS`, bridge mode switches off by itself and the addon works as it
-  does on TortoiseBots.
+- On load it asks for the server handshake with a `TBM` addon-message whisper to the player (`roster`), retrying
+  with backoff until `TBM:VERBS` and `TBM:CAPS` commit. The status line shows **Connecting to server…**, then
+  **Server not answering** after the 15 s step; **Sync** / `/tbfm sync` re-runs the handshake and
+  `/tbfm debug handshake` prints its last request, reply, counts and state.
+- Before the handshake, order controls are disabled with **Waiting for server…**. Afterwards each control follows
+  the server's advertised verbs; an unadvertised verb is disabled with **Not supported by this server**.
+- The `.tb <sub>` bridge remains only for explicit GMs (the server advertises the `tb-gm` cap only to a GM; the Classic client has no API for it), and after the handshake only when
+  `TBM:CAPS` advertises `tb-gm`. A non-GM never falls back to `.tb` commands. See "Bridge mode" below.
 - Nothing has been tested in the real game client yet; all checks are offline (see "Verified").
 
 ## Identity
@@ -54,12 +56,12 @@ While the server has not sent `TBM:CAPS`:
 - `<scope>` is the targeted party bot, else `party <you>`.
 - The line goes as a **whisper to yourself**: the client blocks addons from sending to `/say`, and the server runs
   a dot command from any chat line before it is delivered. It is sent straight from the click.
-- `.tb` commands need a **GM account**. Without one the server refuses and the status line says so.
+- `.tb` commands need a **GM account** and the addon uses them only when the server advertises the `tb-gm` cap to this player; a non-GM gets
+  **Not supported by this server** instead of a silent fallback.
 - Replies (`TortoiseBots: ...`, `order-begin` … `order-end`, `error ...`) are shown in the status line and the Log
   tab; the raw lines and the outgoing whisper are hidden from chat, errors stay visible.
-- Every other command is not sent (only a silent addon message to the group, so a server that learns the protocol
-  can answer it). Its control is grey with the tooltip; whole tabs without any working command (Roster list,
-  Guild, Loot, Dungeon, Raid) show a WIP banner.
+- Every other command is not sent; its control is disabled with **Waiting for server…** before the handshake or
+  **Not supported by this server** when the server does not advertise the verb. There is no WIP banner or WIP grey-out.
 
 ### Command catch-up decision table (TBFM #7)
 
@@ -109,6 +111,7 @@ While the server has not sent `TBM:CAPS`:
 - `/tbfm fake`: a fake server answers locally through the real parsers; nothing leaves the client. The party tab
   stays empty offline because the group comes from the client.
 - `/tbfm status`: trace, demo and transport state.
+- `/tbfm sync` / `/tbfm debug handshake`: re-run the handshake or print its state, last request, reply and counts.
 
 ## Verified
 
@@ -116,7 +119,7 @@ All offline, no game client:
 
 | Check | Command |
 |---|---|
-| Regression suites (upstream suites, bridge, WIP greying, fake server) | `lua5.1 tests/regression.lua .` |
+| Regression suites (upstream suites, bridge, handshake state machine, gating, fake server) | `lua5.1 tests/regression.lua .` |
 | Every window and tab built, every event handler ran | `sh tests/ui_smoke.sh .` |
 | Every `.toc` file compiles in Lua 5.1, no 1.12 API left | `lua5.1 tests/lint.lua .` |
 | Screenshots of the bridge-mode look | `TB_FOREVER_PREVIEW=1 sh tools/preview/run.sh <out> <assets>` |
@@ -133,9 +136,8 @@ The API choices were checked against addons that already run on this client.
 
 ## When the server gets the addon protocol
 
-- The server sends `TBM:TRANSPORT|party` and `TBM:CAPS|...` on `roster`: bridge mode switches off, the normal
-  capability gating takes over.
-- Then update the README section "What works today" and retest every tab in game.
+The server answers `roster` with `TBM:VERBS_*`, `TBM:CAPS` and `TBM:TRANSPORT`: the handshake commits, bridge mode
+(for non-GMs) never applies, and native capability gating takes over.
 
 ## Hybrid transport (`ForeverHybrid.lua`, `TBM:VERBS_*`)
 
@@ -145,14 +147,16 @@ The API choices were checked against addons that already run on this client.
   single `TBM:VERBS|...` line was cut mid-token at 255 bytes, hiding half the verbs from routing).
   Tokens are top verbs like `roster`, `add`, `maintenance` or `action:<intent>` like `action:follow`.
 - The addon accumulates chunks and commits the set only on `TBM:VERBS_END` when the received count matches the
-  `BEGIN` total; a mismatch keeps the previous set. A bare `TBM:VERBS|...` line with no open `BEGIN` still commits
-  immediately (old servers).
+  `BEGIN` total; a mismatch is logged in debug output and the handshake retries. A bare `TBM:VERBS|...` line with
+  no open `BEGIN` still commits immediately (old servers).
+- The handshake sends `roster` as a `TBM` addon-message whisper to the player's own name (solo or grouped) on
+  load/login, `PLAYER_ENTERING_WORLD`, debounced `GROUP_ROSTER_UPDATE`, and when `VERSION`/`PROTO` changes. It
+  retries after 2 s, 5 s, 15 s then every 60 s until `VERBS` and `CAPS` commit, and restarts on a version/protocol
+  change or an unanswered periodic roster check.
 - Each command routes independently:
   1. **Native** (`.bot` / `TBM` addon channel) when its token is in `VERBS`, or when `TBM:CAPS` arrived without `TBM:VERBS` (old-server fallback).
-  2. **Bridge** (`.tb` self-whisper, GM-only) when `Forever.Translate` has a twin and either the handshake has not arrived yet or `TBM:CAPS` includes `tb-gm`.
-  3. **Grey** (`Not currently available` tooltip) otherwise.
-- Non-GM players: once `TBM:CAPS` arrives without `tb-gm`, bridge-only controls grey out while native controls stay lit.
-- Bootstrapping: before `VERBS` arrives, `"roster"` still sends as a silent `PARTY` addon probe so the server can answer with the handshake.
+  2. **Bridge** (`.tb` self-whisper) only for explicit GMs: before the handshake as a bootstrap, after it only when `TBM:CAPS` includes `tb-gm`.
+  3. **Unavailable** (`Waiting for server…` before commit, `Not supported by this server` afterwards) otherwise.
 
 ## Native panel verbs & FakeServer (`a-panels`)
 
@@ -165,7 +169,7 @@ The API choices were checked against addons that already run on this client.
   - `service` (CAPS `service`): `BotPanel.lua` mage/warlock food, water, healthstone, and portal menu.
   - `inv`/`inventory` + `item` + `trade` (CAPS `inventory`): `BotPanel.lua` gear/bags snapshot, `equip`, `unequip`, `give`, `trade`.
   - `professions` (CAPS `professions`): `BotPanel.lua` skill lines, known recipes, and missing recipes.
-  - `lootlog` (CAPS `loot-log`): `BotLoot.lua` paged loot and roll history (and hides the Loot tab WIP banner).
+  - `lootlog` (CAPS `loot-log`): `BotLoot.lua` paged loot and roll history.
 - Updated `FakeServer.lua` with `item`, `trade`, `inventory` in `FAKE_VERBS`; `behavior`, `inventory`, `blessing-player`, `loot-log` in `FAKE_CAPS`; full 9-class `TBM:BLESSING` reply, 3-arg `behavior` parsing, `item`/`trade` ACKs, and canned `TBM:LOOT` rows.
 
 ## Hire tab (`BotHire.lua`)

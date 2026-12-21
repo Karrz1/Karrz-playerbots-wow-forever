@@ -765,7 +765,13 @@ end
 -- switched off with "/fb part <name> off" and /reload, to find which one the client's time limit is about. They start once the
 -- saved settings are loaded (ADDON_LOADED of this add-on).
 local PARTS = { list = {}, start = {} }
-function PARTS.On(name) return not (ForeverBotsDB.partsOff and ForeverBotsDB.partsOff[name]) end
+-- Parts listed here start switched off: "/fb part <name> on" stores false in partsOff, which turns one on.
+PARTS.defaultOff = { movekeys = true }
+function PARTS.On(name)
+    local off = ForeverBotsDB.partsOff and ForeverBotsDB.partsOff[name]
+    if off == nil then return not PARTS.defaultOff[name] end
+    return not off
+end
 PARTS.list[1] = "menu"   -- the portrait menu entries (AddPopupEntry at login); listed here so /fb part knows the name
 local function AddPart(name, fn) PARTS.list[#PARTS.list + 1] = name; PARTS.start[name] = fn end
 do
@@ -779,6 +785,9 @@ do
         end
         if name ~= ADDON then return end
         self:UnregisterEvent("ADDON_LOADED")
+        -- movekeys' snapshot often held the client's turn/strafe preset rather than the player's keys, and putting it back undid them
+        -- (2026-12-16). The part is off by default now; while it is off, drop the old snapshot so turning it on starts from the keys of then.
+        if not PARTS.On("movekeys") then ForeverBotsDB.moveKeys = nil end
         for _, part in ipairs(PARTS.list) do
             if PARTS.On(part) then
                 local ok, err = pcall(PARTS.start[part])
@@ -3273,7 +3282,13 @@ SlashCmdList.FOREVERBOTS = function(msg)
         for _, part in ipairs(PARTS.list) do known[part] = true end
         if known[class] and (role == "on" or role == "off") then
             ForeverBotsDB.partsOff = ForeverBotsDB.partsOff or {}
-            ForeverBotsDB.partsOff[class] = (role == "off") or nil
+            if role == "off" then
+                ForeverBotsDB.partsOff[class] = true
+            elseif PARTS.defaultOff[class] then
+                ForeverBotsDB.partsOff[class] = false   -- on, against its default
+            else
+                ForeverBotsDB.partsOff[class] = nil
+            end
             Print(class .. " " .. role .. " after /reload.")
             return
         end
@@ -3780,7 +3795,8 @@ end
 -- and the arrow keys each time the world loads. This keeps what the player chose: the keys below and the keys of the movement
 -- actions are remembered whenever the bindings change outside a loading screen (per binding set: account, or character when
 -- "Character Specific Key Bindings" is ticked), and put back once the world has loaded. Never in combat (SetBinding is protected
--- there): then it waits for the fight to end. "/fb part movekeys off" and /reload switch it off.
+-- there): then it waits for the fight to end. Off by default: its snapshot could hold the client's preset instead of the player's
+-- keys and then undid them after every loading screen (2026-12-16). "/fb part movekeys on" and /reload switch it on.
 -- (A function, not a do block: the file's main chunk is at Lua's limit of 200 local variables.)
 ;(function()
     local MOVE_ACTIONS = { "MOVEFORWARD", "MOVEBACKWARD", "TURNLEFT", "TURNRIGHT", "STRAFELEFT", "STRAFERIGHT" }

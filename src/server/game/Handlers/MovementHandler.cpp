@@ -441,7 +441,7 @@ void WorldSession::HandleMoveTeleportAck(WorldPackets::Movement::MoveTeleportAck
     TeleportLocation const& dest = plMover->GetTeleportDest();
     WorldLocation destLocation = dest.Location;
 
-    if (dest.TransportGuid)
+    if (dest.TransportGuid && !dest.TransportGuid->IsEmpty())
     {
         GameObject* object = plMover->GetMap()->GetGameObject(*dest.TransportGuid);
         if (TransportBase* transport = object ? object->ToTransportBase() : nullptr)

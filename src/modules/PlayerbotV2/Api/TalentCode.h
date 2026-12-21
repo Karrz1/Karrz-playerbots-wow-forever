@@ -317,7 +317,7 @@ inline std::string_view ErrorText(Error e)
         case Error::TooManyTabs:   return "that code has more talent trees than my class";
         case Error::TabTooLong:    return "that code has more talents in a tree than my class has, is it from the Forever calculator?";
         case Error::OverMax:       return "that code puts more points in a talent than it has ranks, is it from the Forever calculator?";
-        case Error::TooManyPoints: return "that build spends more than 51 points";
+        case Error::TooManyPoints: return "that build spends more points than a level 60 character has";
         case Error::RowLocked:     return "that build puts points in a row that isn't open yet (5 points per row above it)";
         default:                   return {};
     }

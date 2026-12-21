@@ -100,7 +100,7 @@ end
 
 local function createWindow()
     win = CreateFrame("Frame", "TortoiseBotsManagerSettingsWindow", TB.frame or UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-    win:SetWidth(SW); win:SetHeight(258)
+    win:SetWidth(SW); win:SetHeight(292)
     win:SetFrameStrata("DIALOG")
     win:EnableMouse(true)
     win:SetMovable(true)
@@ -233,6 +233,22 @@ local function createWindow()
     win.targetCheck:SetScript("OnClick", function(self, button)
         TB.SetTargetButtonShown(self:GetChecked() and true or false)
     end)
+
+    local featuresBtn = TB.StyleButton(CreateFrame("Button", nil, win, "UIPanelButtonTemplate"))
+    featuresBtn:SetWidth(SW - 24); featuresBtn:SetHeight(22)
+    featuresBtn:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -252)
+    featuresBtn:SetText("Server features")
+    featuresBtn:SetScript("OnClick", function(self, button)
+        if TB.OpenServerFeatures then TB.OpenServerFeatures() end
+    end)
+    featuresBtn:SetScript("OnEnter", function(self, motion)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Server features")
+        GameTooltip:AddLine("What this server has switched on, and how to unlock what is off.", 0.9, 0.9, 0.9, 1)
+        GameTooltip:Show()
+    end)
+    featuresBtn:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
+    win.featuresBtn = featuresBtn
 
     win:Hide()
     TB.settingsWindow = win

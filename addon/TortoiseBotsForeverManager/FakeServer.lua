@@ -21,8 +21,16 @@ local PREFIX = (C and C.ADDON_PREFIX) or "TBM"
 local BOTS = { "Alpha", "Bravo" }
 local GUIDS = { Alpha = "101", Bravo = "102" }
 local CLASS_IDS = { Alpha = "1", Bravo = "5" }   -- warrior, priest
-local FAKE_VERBS = "roster,list,alts,behavior,inv,inventory,item,trade,professions,service,totem,choice,blessing,order,lootlog,loot,action,add,remove,logout,invite,uninvite,summon,role,autogear,maintenance,command,run,strategy,formation,downtime,features,help,hire,armory"
-local FAKE_CAPS = "guild-orders,guild-order-steps,professions,blessing,blessing-player,choice,service,totem,behavior,inventory,loot-log,guild-bots,altsummary,run,hiring,hire-anywhere,hire-raid,armory"
+local FAKE_VERBS = "roster,list,alts,behavior,inv,inventory,item,trade,professions,service,totem,choice,blessing,order,lootlog,loot,action,add,remove,logout,invite,uninvite,summon,dungeon,role,autogear,maintenance,command,run,strategy,formation,downtime,features,help,hire,armory"
+local FAKE_CAPS = "guild-orders,guild-order-steps,professions,blessing,blessing-player,choice,service,totem,behavior,inventory,loot-log,guild-bots,altsummary,run,hiring,hire-anywhere,hire-raid,armory,dungeon-teleport"
+local FAKE_DUNGEONS = {
+    { key = "brd", min = 45, max = 56, kind = "dungeon", dest = "stone", name = "Blackrock Depths" },
+    { key = "rfc", min = 13, max = 18, kind = "dungeon", dest = "stone", name = "Ragefire Chasm" },
+    { key = "mc", min = 54, max = 60, kind = "raid", dest = "entrance", name = "Molten Core" },
+    { key = "wc", min = 17, max = 24, kind = "dungeon", dest = "entrance", name = "Wailing Caverns" },
+    { key = "dm", min = 17, max = 26, kind = "dungeon", dest = "stone", name = "The Deadmines" },
+    { key = "sfk", min = 22, max = 30, kind = "dungeon", dest = "entrance", name = "Shadowfang Keep" },
+}
 local FAKE_HIRE_INFO = "39|0|1|6|1|2t 4h 13d|3t 10h 26d|tank=warrior,druid,paladin;healer=priest,priest,paladin,shaman,druid;dps=mage,warlock,rogue,hunter,warrior,mage,warlock,rogue,hunter,shaman"
 
 local function emit(line)
@@ -198,6 +206,35 @@ function TB.FakeServerSend(cmd)
         sendChatLine("Bot commands: fake server (offline)")
         return true
     end
+    if verb == "features" then
+        if string.match(rest, "^all") then return true end
+        sendChatLine("Server features: dungeon-teleport on")
+        emit("TBM:FEATURE|dungeon-teleport|on|Dungeon teleport")
+        return true
+    end
+    if verb == "dungeon" then
+        local sub = string.lower(string.match(rest, "^(%S+)") or "")
+        if sub == "list" then
+            for _, d in ipairs(FAKE_DUNGEONS) do
+                emit("TortoiseBots: dungeon list: " .. d.key .. " " .. d.min .. " " .. d.max
+                    .. " " .. d.kind .. " " .. d.dest .. " " .. d.name)
+            end
+            sendChatLine("TortoiseBots: dungeon: ok " .. #FAKE_DUNGEONS .. " dungeons")
+            return true
+        end
+        local found
+        for _, d in ipairs(FAKE_DUNGEONS) do
+            if d.key == sub then found = d; break end
+        end
+        if not found then
+            sendChatLine("TortoiseBots: dungeon: refused unknown-dungeon: No dungeon named '"
+                .. (sub ~= "" and sub or "?") .. "'.")
+            return true
+        end
+        sendChatLine("TortoiseBots: dungeon " .. found.key .. ": ok started; " .. found.name
+            .. ", " .. #BOTS .. " bot(s) follow")
+        return true
+    end
     if verb == "roster" or verb == "list" then
         rosterStream()
         return true
@@ -347,6 +384,18 @@ function TB.FakeServerSend(cmd)
         emit("TBM:ACTION_ACK|hire|bot:Recruit|1|tier " .. tier .. ", fee 20000 copper, level " .. level)
         return true
     end
+    if verb == "summon" then
+        local bot = TB.NormalizeName and TB.NormalizeName(string.match(rest, "^(%S+)") or BOTS[1]) or BOTS[1]
+        emit("TortoiseBots: summon " .. bot .. ": ok started; it arrives next to you")
+        emit("TBM:ACTION_ACK|summon|bot:" .. bot .. "|1|started; it arrives next to you")
+        return true
+    end
+    if verb == "invite" then
+        local bot = TB.NormalizeName and TB.NormalizeName(string.match(rest, "^(%S+)") or BOTS[1]) or BOTS[1]
+        emit("TortoiseBots: invite " .. bot .. ": ok joined your party")
+        emit("TBM:ACTION_ACK|invite|bot:" .. bot .. "|1|joined your party")
+        return true
+    end
     -- Actions, movement, lifecycle, run and everything else: confirm the intent
     -- so the click flashes green and the status line settles.
     local intent = string.match(cmd or "", "^%S+%s*(.*)$")
@@ -365,6 +414,7 @@ function TB.SetFakeServer(on)
     end
     if TB.Refresh then TB.Refresh() end
     if TB.RefreshVersionLine then TB.RefreshVersionLine() end
+    if TB.fake.enabled and TB.HandshakeStart then TB.HandshakeStart("fake server") end
 end
 
 function TB.FakeCommand(msg)

@@ -345,7 +345,7 @@ std::vector<Catalog::Entry> const& RussianEntries()
           "Таланты: в этом коде в дереве больше талантов, чем у моего класса, это калькулятор Forever?" },
         { "Talents: that code puts more points in a talent than it has ranks, is it from the Forever calculator?",
           "Таланты: в этом коде в таланте больше очков, чем у него рангов, это калькулятор Forever?" },
-        { "Talents: that build spends more than 51 points.", "Таланты: в этой сборке больше 51 очка." },
+        { "Talents: that build spends more points than a level 60 character has.", "Таланты: в этой сборке больше очков, чем у персонажа 60-го уровня." },
         { "Talents: that build puts points in a row that isn't open yet (5 points per row above it).",
           "Таланты: в этой сборке очки стоят в ряду, который еще не открыт (по 5 очков на каждый ряд выше)." },
         { "Pet: hunter and warlock only.", "Питомец: только для охотника и чернокнижника." },

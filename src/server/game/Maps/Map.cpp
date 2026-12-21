@@ -2284,10 +2284,18 @@ void Map::Respawn(RespawnInfo* info, CharacterDatabaseTransaction dbTrans)
     // goes now. CheckRespawn holds a spawn back while its corpse still lies there (one body per spawn), which made .respawn on a
     // dead boss wait until the body decayed (DoctorSun, 2026-11-20) and held back the scripted revives the same way. This runs
     // before the due check below: a respawn that is already due, and only waiting for the corpse, is let through as well.
+    // RemoveCorpse takes a creature out of the spawn id store at once (RemoveFromWorld), so the corpses are gathered first and
+    // removed after the walk over the store, as DespawnAll does (ForeverCore #615: .respawn crashed on the freed node).
     if (info->type == SPAWN_TYPE_CREATURE)
+    {
+        std::vector<Creature*> corpses;
         for (auto const& pair : Trinity::Containers::MapEqualRange(GetCreatureBySpawnIdStore(), info->spawnId))
             if (pair.second->getDeathState() == CORPSE && !pair.second->IsSummon() && !pair.second->IsDestroyedObject())
-                pair.second->RemoveCorpse(false, true);
+                corpses.push_back(pair.second);
+
+        for (Creature* corpse : corpses)
+            corpse->RemoveCorpse(false, true);
+    }
 
     if (info->respawnTime <= GameTime::GetGameTime())
         return;

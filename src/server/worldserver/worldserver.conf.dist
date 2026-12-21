@@ -169,6 +169,23 @@ HotfixDatabase.SynchThreads    = 1
 MaxPingTime = 30
 
 #
+#    Database.ConnectTimeout
+#        Description: Time (in seconds) a connection attempt to MySQL may take before it fails.
+#        Default:     5 - (0 - The MySQL library's default)
+
+Database.ConnectTimeout = 5
+
+#
+#    Database.OutageTime
+#        Description: Time (in seconds) the server waits for an unreachable database before it stops: a lost
+#                     connection keeps trying to reconnect, and MaxCoreStuckTime does not end a world thread
+#                     that is waiting on the database. The world freezes meanwhile and resumes where it was
+#                     when the database is back.
+#        Default:     300
+
+Database.OutageTime = 300
+
+#
 #    WorldServerPort
 #        Description: TCP port to reach the world server.
 #        Default:     8085
@@ -618,7 +635,8 @@ LogDB.Opt.ClearTime = 1209600
 
 #
 #    MaxCoreStuckTime
-#        Description: Time (in seconds) before the server is forced to crash if it is frozen.
+#        Description: Time (in seconds) before the server is forced to crash if it is frozen. A world
+#                     thread waiting on the database is given Database.OutageTime more first.
 #        Default:     60 - (Enabled, Recommended 10+)
 #                      0 - (Disabled)
 

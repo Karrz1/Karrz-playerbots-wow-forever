@@ -73,6 +73,10 @@ struct TalentSlot
 // not lay out as three tabs.
 TC_GAME_API std::vector<std::vector<TalentSlot>> const* GetTalentTabs(Player const* player);
 
+// The most talent points a level-60 character has: SourcedMax of the class talent currency 3820, which Rate.Talent raises at
+// startup (TraitMgr ApplyClassicTalentRate). 51 when the currency is missing.
+TC_GAME_API int32 GetTalentPointCap();
+
 // The spec of our builds that ranks on these nodes fit best, the way InferClassicSpec reads bought talents: (node, entry, ranks).
 // 0 when none fits.
 TC_GAME_API uint32 InferSpecFromRanks(Player const* player, std::vector<std::tuple<int32, int32, int32>> const& ranks);

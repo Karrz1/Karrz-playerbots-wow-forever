@@ -1201,7 +1201,6 @@ function TB.OpenBlessings()
     if not TB.BlessingAvailable() then return false end
     if not win then createWindow() end
     if TB.CloseBotPanel then TB.CloseBotPanel() end
-    if TB.CloseBots then TB.CloseBots() end
     if TB.CloseVault then TB.CloseVault() end
     if TB.CloseNpc then TB.CloseNpc() end
     if TB.CloseRunWindow then TB.CloseRunWindow() end
@@ -1252,12 +1251,27 @@ function TB.NoteBlessingCaps()
     if TB.UpdateBlessingButton then TB.UpdateBlessingButton() end
 end
 
--- The Party tab's entry point: shown when the group has a paladin bot and
--- the server has the command.
+-- The Party tab's entry point: flag-gated (hidden without `blessing`), and
+-- visible disabled with a reason when the group has no paladin bot.
 function TB.UpdateBlessingButton()
     local button = TB.partyFrame and TB.partyFrame.blessingBtn
     if not button then return end
-    if TB.BlessingAvailable() then button:Show() else button:Hide() end
+    if not TB.HasBlessingCapability() then
+        button:Hide()
+        button:Disable()
+        TB.SetDisabledReason(button, nil)
+    else
+        button:Show()
+        local paladins = TB.GetBlessingGroup()
+        if #paladins > 0 then
+            button:Enable()
+            TB.SetDisabledReason(button, nil)
+        else
+            button:Disable()
+            TB.SetDisabledReason(button, "No paladin bot in your group.")
+        end
+    end
+    if TB.LayoutPartyBar then TB.LayoutPartyBar() end
 end
 
 -- A changed group re-asks once things settle, while the window is open.

@@ -31,7 +31,16 @@ function TB.SendKeyIntent(intent)
     intent = TB.Trim(intent or "")
     if intent == "" then return false end
     if intent == "flee" then
-        if TB.HasServerCapability and not TB.HasServerCapability("flee") then return false end
+        if TB.HasServerCapability and not TB.HasServerCapability("flee") then
+            if TB.SetStatus then
+                local F = TB.Forever
+                local text = (F and F.HandshakeReady and not F.HandshakeReady()
+                    and (F.WAIT_TEXT or "Waiting for server…"))
+                    or (F and F.UNSUPPORTED_TEXT) or "Not supported by this server"
+                TB.SetStatus(text, "warn")
+            end
+            return false
+        end
         return TB.SendBotCommand("action " .. intent)
     end
     if intent == "pull" or intent == "pullback" then

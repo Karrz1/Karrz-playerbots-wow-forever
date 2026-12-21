@@ -30,6 +30,7 @@
 #include "MapUtils.h"
 #include "Memory.h"
 #include "RoadFileWriter.h"
+#include "StringConvert.h"
 #include "StringFormat.h"
 #include "Util.h"
 #include "adt.h"
@@ -86,6 +87,10 @@ struct LiquidTypeEntry
 };
 
 std::vector<MapEntry> map_ids;
+// --maps <id,id,...>: extract only these maps; --new-only <data dir>: skip maps that dir already has (maps/<id>.tilelist). Both only
+// narrow the map list; the files of a map are written exactly as in a full run, so the result drops into an existing data folder.
+std::set<uint32> CONF_OnlyMaps;
+boost::filesystem::path CONF_NewOnlyDataDir;
 std::unordered_map<uint32, LiquidMaterialEntry> LiquidMaterials;
 std::unordered_map<uint32, LiquidObjectEntry> LiquidObjects;
 std::unordered_map<uint32, LiquidTypeEntry> LiquidTypes;
@@ -182,6 +187,8 @@ void Usage(char const* prg)
         "-p which installed product to open (wow/wowt/wow_beta)\n"\
         "-c use remote casc\n"\
         "-r set remote casc region - standard: eu\n"\
+        "--maps <id,id,...> extract only these maps\n"\
+        "--new-only <data dir> extract only maps that <data dir>/maps has no .tilelist for (maps a newer client added)\n"\
         "Example: %s -f 0 -i \"c:\\games\\game\"\n", prg, prg);
     exit(1);
 }
@@ -200,6 +207,27 @@ void HandleArgs(int argc, char* arg[])
         // r - set casc remote region - standard: eu
         if (arg[c][0] != '-')
             Usage(arg[0]);
+
+        if (!strcmp(arg[c], "--maps"))
+        {
+            if (c + 1 >= argc || !strlen(arg[c + 1]))
+                Usage(arg[0]);
+            for (std::string_view token : Trinity::Tokenize(arg[++c], ',', false))
+            {
+                Optional<uint32> id = Trinity::StringTo<uint32>(token);
+                if (!id)
+                    Usage(arg[0]);
+                CONF_OnlyMaps.insert(*id);
+            }
+            continue;
+        }
+        if (!strcmp(arg[c], "--new-only"))
+        {
+            if (c + 1 >= argc || !strlen(arg[c + 1]))
+                Usage(arg[0]);
+            CONF_NewOnlyDataDir = boost::filesystem::path(arg[++c]);
+            continue;
+        }
 
         switch (arg[c][1])
         {
@@ -335,6 +363,14 @@ void ReadMapDBC()
     }
 
     std::erase_if(map_ids, [](MapEntry const& map) { return !map.WdtFileDataId; });
+
+    if (!CONF_OnlyMaps.empty())
+        std::erase_if(map_ids, [](MapEntry const& map) { return !CONF_OnlyMaps.contains(map.Id); });
+    if (!CONF_NewOnlyDataDir.empty())
+        std::erase_if(map_ids, [](MapEntry const& map)
+        {
+            return boost::filesystem::exists(CONF_NewOnlyDataDir / "maps" / Trinity::StringFormat("{:04}.tilelist", map.Id));
+        });
 
     printf("Done! (" SZFMTD " maps loaded)\n", map_ids.size());
 }

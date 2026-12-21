@@ -3892,6 +3892,15 @@ function TB.RefreshOrderWindow()
             end
         end
     end
+    local kindX = 12
+    for _, kind in ipairs({ "farm", "buy", "craft", "enchant" }) do
+        local pill = win.kindPills and win.kindPills[kind]
+        if pill and pill:IsVisible() then
+            pill:ClearAllPoints()
+            pill:SetPoint("TOPLEFT", pill:GetParent(), "TOPLEFT", kindX, -90)
+            kindX = kindX + (pill.width or 76) + 4
+        end
+    end
     local slot = 0
     for _, cat in ipairs(ORDER_CATS) do
         local pill = win.catPills[cat]
@@ -4121,36 +4130,36 @@ function TB.RefreshOrderChrome(order)
             win.statusLine:SetText("No order on this bot.")
         end
     end
-    local bridge = TB.Forever and not TB.Forever.Native("order")
+    local F = TB.Forever
+    local bridge = F and F.BridgeAllowed and F.BridgeAllowed() or false
     local mayOrderHere = TB.CanGiveOrders() or (bridge and not TB.IsGuildOrderContext() and orderKind == "craft")
+    local function orderProbe(suffix)
+        return "order " .. (windowBot or "Alpha") .. " " .. suffix
+    end
+    local sendProbe = orderProbe(orderKind == "enchant" and "enchant 7428" or ((orderKind or "craft") .. " 1 1"))
     if win.cancelBtn then
-        if (order or (bridge and windowBot)) and (TB.CanGiveOrders() or (bridge and not TB.IsGuildOrderContext())) then
-            win.cancelBtn:Enable()
+        local base = (order or (bridge and windowBot))
+            and (TB.CanGiveOrders() or (bridge and not TB.IsGuildOrderContext()))
+        if F and not F.Available(orderProbe("cancel")) then
+            F.SetUnavailable(win.cancelBtn, F.UnavailableReason())
         else
-            win.cancelBtn:Disable()
+            if F then F.RestoreAvailable(win.cancelBtn) end
+            if base then win.cancelBtn:Enable() else win.cancelBtn:Disable() end
         end
     end
     if win.sendBtn then
-        if orderGuild then win.sendBtn:Disable()
-        elseif mayOrderHere then win.sendBtn:Enable() else win.sendBtn:Disable() end
-    end
-    if TB.Forever and win.kindPills then
-        for kind, pill in pairs(win.kindPills) do
-            if TB.Forever.Native("order") then
-                TB.Forever.RestoreAvailable(pill)
-            else
-                local sample = (kind == "enchant") and "" or ("order " .. (windowBot or "Alpha") .. " " .. kind .. " 1 1")
-                TB.Forever.GateControl(pill, sample)
-            end
+        local base = not orderGuild and mayOrderHere
+        if F and not F.Available(sendProbe) then
+            F.SetUnavailable(win.sendBtn, F.UnavailableReason())
+        else
+            if F then F.RestoreAvailable(win.sendBtn) end
+            if base then win.sendBtn:Enable() else win.sendBtn:Disable() end
         end
     end
-    if TB.Forever and win.sendBtn then
-        if TB.Forever.Native("order") then
-            TB.Forever.RestoreAvailable(win.sendBtn)
-        elseif orderKind == "enchant" then
-            TB.Forever.MarkUnavailable(win.sendBtn)
-        else
-            TB.Forever.RestoreAvailable(win.sendBtn)
+    if F and win.kindPills then
+        for kind, pill in pairs(win.kindPills) do
+            local sample = orderProbe(kind == "enchant" and "enchant 7428" or (kind .. " 1 1"))
+            F.GateControl(pill, sample)
         end
     end
     if win.sendItemsBtn then
@@ -4170,11 +4179,12 @@ function TB.RefreshOrderChrome(order)
             GameTooltip:Show()
         end)
         win.sendItemsBtn:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
-        if TB.Forever then
-            if TB.Forever.Native("order") then
-                TB.Forever.RestoreAvailable(win.sendItemsBtn)
+        if F then
+            if not F.Available(sendProbe) then
+                F.SetUnavailable(win.sendItemsBtn, F.UnavailableReason())
             else
-                TB.Forever.MarkUnavailable(win.sendItemsBtn)
+                F.RestoreAvailable(win.sendItemsBtn)
+                if not (canSend and not orderGuild) then win.sendItemsBtn:Disable() end
             end
         end
     end
