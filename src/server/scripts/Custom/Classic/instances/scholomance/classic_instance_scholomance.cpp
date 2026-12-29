@@ -36,6 +36,7 @@
 #include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "classic_dungeon_encounter_tracker.h"
+#include "classic_respawn.h"
 #include "classic_scholomance.h"
 #include <array>
 #include <bitset>
@@ -159,6 +160,22 @@ public:
                     break;
                 case NPC_MARDUKE:
                     _mardukeGUID = creature->GetGUID();
+                    break;
+                case 16118: // Kormok
+                    // Dungeon Set 2 boss, summoned once by a trigger that despawns: lost to a grid unload after a wipe, the quest
+                    // could not be done again in this instance
+                    ClassicKeepEventSummonLoaded(creature);
+                    break;
+                case NPC_KIRTONOS:
+                    // Summoned by the Brazier of the Herald, which refuses while TYPE_KIRTONOS is IN_PROGRESS. Only his evade sets
+                    // FAIL (and frees the brazier); a grid unload with him out of combat (summoned, then the group left) deleted
+                    // him without one, and he could never be summoned again in this instance.
+                    ClassicKeepEventSummonLoaded(creature);
+                    break;
+                case NPC_GANDLING:
+                    // Summoned once the six room bosses are dead and TYPE_GANDLING goes IN_PROGRESS; nothing summons him again in this
+                    // instance session, so a grid unload after a wipe lost him.
+                    ClassicKeepEventSummonLoaded(creature);
                     break;
                 default:
                     break;
@@ -346,6 +363,10 @@ public:
                 if (_encounter[i] == IN_PROGRESS)
                     _encounter[i] = NOT_STARTED;
             }
+
+            // His evade sets FAIL, and that is saved with the next finished encounter: he must be summoned again after a reload
+            if (_encounter[TYPE_GANDLING] != DONE)
+                _encounter[TYPE_GANDLING] = NOT_STARTED;
 
             // VMaNGOS summons Gandling directly from Load(); done on the first map update here (grids are not loaded yet)
             _summonGandlingPending = true;

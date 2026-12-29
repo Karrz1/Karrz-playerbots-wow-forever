@@ -203,7 +203,10 @@ namespace MMAP
                 count += fread(v9, sizeof(uint8), V9_SIZE_SQ, mapFile.get());
                 count += fread(v8, sizeof(uint8), V8_SIZE_SQ, mapFile.get());
                 if (count != expected)
+                {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} height data expected {}, read {}", mapFileName, expected, count);
+                    return false;
+                }
 
                 heightMultiplier = (hheader.gridMaxHeight - hheader.gridHeight) / 255;
 
@@ -221,7 +224,10 @@ namespace MMAP
                 count += fread(v9, sizeof(uint16), V9_SIZE_SQ, mapFile.get());
                 count += fread(v8, sizeof(uint16), V8_SIZE_SQ, mapFile.get());
                 if (count != expected)
+                {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} height data expected {}, read {}", mapFileName, expected, count);
+                    return false;
+                }
 
                 heightMultiplier = (hheader.gridMaxHeight - hheader.gridHeight) / 65535;
 
@@ -237,13 +243,21 @@ namespace MMAP
                 count += fread(V9, sizeof(float), V9_SIZE_SQ, mapFile.get());
                 count += fread(V8, sizeof(float), V8_SIZE_SQ, mapFile.get());
                 if (count != expected)
+                {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} height data expected {}, read {}", mapFileName, expected, count);
+                    return false;
+                }
             }
 
             // hole data
             if (fheader.holesSize != 0)
             {
-                memset(holes, 0, fheader.holesSize);
+                if (fheader.holesSize != sizeof(holes))
+                {
+                    TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: {} has holes data of the wrong size, expected {}, found {}", mapFileName, sizeof(holes), fheader.holesSize);
+                    return false;
+                }
+
                 fseek(mapFile.get(), fheader.holesOffset, SEEK_SET);
                 if (fread(holes, fheader.holesSize, 1, mapFile.get()) != 1)
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} holes data expected {}, read {}", mapFileName, 1, 0);
@@ -287,16 +301,25 @@ namespace MMAP
             map_liquidHeader lheader;
             fseek(mapFile.get(), fheader.liquidMapOffset, SEEK_SET);
             if (fread(&lheader, sizeof(map_liquidHeader), 1, mapFile.get()) != 1)
+            {
                 TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} liquid header expected {}, read {}", mapFileName, 1, 0);
+                return false;
+            }
 
             std::unique_ptr<float[]> liquid_map;
 
             if (!lheader.flags.HasFlag(map_liquidHeaderFlags::NoType))
             {
                 if (fread(liquid_entry, sizeof(liquid_entry), 1, mapFile.get()) != 1)
+                {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} liquid id expected {}, read {}", mapFileName, 1, 0);
+                    return false;
+                }
                 if (fread(liquid_flags, sizeof(liquid_flags), 1, mapFile.get()) != 1)
+                {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} liquid flags expected {}, read {}", mapFileName, 1, 0);
+                    return false;
+                }
             }
             else
             {
@@ -311,7 +334,7 @@ namespace MMAP
                 if (fread(liquid_map.get(), sizeof(float), toRead, mapFile.get()) != toRead)
                 {
                     TC_LOG_ERROR("maps.mmapgen", "TerrainBuilder::loadMap: Failed to read {} liquid header expected {}, read {}", mapFileName, toRead, 0);
-                    liquid_map = nullptr;
+                    return false;
                 }
             }
 

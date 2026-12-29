@@ -7504,7 +7504,7 @@ Result API::repair_all(ObjectGuid npc, bool from_guild_bank)
     auto collect = [&](uint16 pos)
     {
         if (Item* item = p_->GetItemByPos(pos))
-            if (uint64 cost = item->CalculateDurabilityRepairCost(/*discountMod*/ 1.0f))
+            if (uint64 cost = item->CalculateDurabilityRepairCost(p_, /*discountMod*/ 1.0f))
                 repairables.emplace_back(pos, cost);
     };
     // equipped + backpack (mirrors Player::DurabilityRepairAll's slot walk)
@@ -11832,11 +11832,11 @@ uint64 API::gold_cost_estimate_repair_all() const
     const uint8 inventory_end = INVENTORY_SLOT_ITEM_START + p->GetInventorySlotCount();
     for (uint8 i = EQUIPMENT_SLOT_START; i < inventory_end; ++i)
         if (Item* item = p->GetItemByPos(((INVENTORY_SLOT_BAG_0 << 8) | i)))
-            total += item->CalculateDurabilityRepairCost(1.0f);
+            total += item->CalculateDurabilityRepairCost(p, 1.0f);
     for (uint8 j = INVENTORY_SLOT_BAG_START; j < INVENTORY_SLOT_BAG_END; ++j)
         for (uint8 i = 0; i < MAX_BAG_SIZE; ++i)
             if (Item* item = p->GetItemByPos(((j << 8) | i)))
-                total += item->CalculateDurabilityRepairCost(1.0f);
+                total += item->CalculateDurabilityRepairCost(p, 1.0f);
     return total;
 }
 

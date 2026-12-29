@@ -753,7 +753,7 @@ CastPick PickImbue(BotSnapshotView const& s, bool in_combat)
     {
         if (!s.knows_spell(spell)) continue;
         bool const current = s.weapon_enchant_from(mh, spell);
-        if (current && (in_combat || mh.temp_remaining.count() > 60'000))
+        if (current && (in_combat || mh.imbue_remaining.count() > 60'000))
             break;
         return s.is_ready(spell) ? CastPick{ spell, mh.guid } : CastPick{};
     }
@@ -763,7 +763,7 @@ CastPick PickImbue(BotSnapshotView const& s, bool in_combat)
         for (uint32 spell : { FLAMETONGUE_WEAPON, ROCKBITER_WEAPON })
         {
             if (!s.knows_spell(spell)) continue;
-            if (s.weapon_enchant_from(oh, spell) && (in_combat || oh.temp_remaining.count() > 60'000))
+            if (s.weapon_enchant_from(oh, spell) && (in_combat || oh.imbue_remaining.count() > 60'000))
                 break;
             return s.is_ready(spell) ? CastPick{ spell, oh.guid } : CastPick{};
         }
@@ -814,7 +814,7 @@ ItemPick PickPoison(BotSnapshotView const& s)
     };
     auto needs = [](WeaponUpkeep const& w)
     {
-        return !w.guid.IsEmpty() && (!w.temp_enchant || w.temp_remaining.count() < 60'000);
+        return !w.guid.IsEmpty() && (!w.imbue_enchant || w.imbue_remaining.count() < 60'000);
     };
     ClassicUpkeepState const& cu = s.classic_upkeep();
     uint32 const instant = best_in_bags("Instant Poison");

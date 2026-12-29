@@ -1719,7 +1719,7 @@ void ReportLeg(Player* p)
             Item const* item = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
             if (!item)
                 continue;
-            uint32 const enchantId = item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT);
+            uint32 const enchantId = item->GetEnchantmentId(IMBUE_ENCHANTMENT_SLOT);
             SpellItemEnchantmentEntry const* ench = sSpellItemEnchantmentStore.LookupEntry(enchantId);
             if (!ench)
                 continue;
@@ -1730,7 +1730,7 @@ void ReportLeg(Player* p)
                                            ench->Effect[e] == ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL ? SpellNameOf(ench->EffectArg[e]) : std::string("-"),
                                            ench->EffectPointsMin[e]);
             imbues += fmt::format("{}{}=enchant {} [{}] {}s left", imbues.empty() ? "" : "; ", slot == EQUIPMENT_SLOT_MAINHAND ? "main" : "off", enchantId,
-                                  effects, item->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) / 1000);
+                                  effects, item->GetEnchantmentDuration(IMBUE_ENCHANTMENT_SLOT) / 1000);
         }
         TC_LOG_INFO("playerbot.v2", "[dmg_parity] weapon imbues leg={} at the end: {}", r.leg.label, imbues.empty() ? "none" : imbues);
     }

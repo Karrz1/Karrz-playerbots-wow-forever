@@ -615,9 +615,10 @@ namespace ClassicWarsongGulch
 {
     static constexpr uint32 MapId = 489;
     static constexpr uint32 MaxTeamScore = 3;
-    static constexpr Milliseconds FlagRespawnTime = 23s;    // after a capture
+    static constexpr Milliseconds FlagRespawnTime = 13s;    // after a capture (official realm: 12.4 - 13.3 s)
     static constexpr Milliseconds FlagDropTime = 10s;       // dropped flag returns to its base
     static constexpr Milliseconds BuffCheckInterval = 200ms;
+    static constexpr uint32 CaptureHonor = 180;             // whole team, per capture (official hotfix of December 10 2026, was 80)
     static constexpr float BuffPickupRadius = 3.0f;
     static constexpr float CaptureRadius = 6.0f;            // areatrigger radius 5 + tolerance
     static constexpr std::array<Position, PVP_TEAMS_COUNT> CapturePoints =
@@ -658,7 +659,7 @@ namespace ClassicWarsongGulch
 
     enum WorldStates : int32
     {
-        WS_FLAG_TAKEN_ALLIANCE      = 1545,                 // 0 in base, 1 carried, -1 on the ground
+        WS_FLAG_TAKEN_ALLIANCE      = 1545,                 // FlagWorldState
         WS_FLAG_TAKEN_HORDE         = 1546,
         WS_CAPTURES_ALLIANCE        = 1581,
         WS_CAPTURES_HORDE           = 1582,
@@ -694,6 +695,16 @@ namespace ClassicWarsongGulch
         SOUND_FLAGS_RESPAWNED           = 8232
     };
 
+    // values of 1545 / 1546 on the official realm
+    enum FlagWorldState : int32
+    {
+        WS_VALUE_NOT_STARTED        = 0,
+        WS_VALUE_IN_BASE            = 1,
+        WS_VALUE_CARRIED            = 2,
+        WS_VALUE_ON_GROUND          = 3,
+        WS_VALUE_CAPTURED           = 4                     // until the flags are placed again
+    };
+
     enum class WsgFlagState : uint8
     {
         OnBase,
@@ -725,8 +736,8 @@ struct battleground_classic_warsong_gulch : BattlegroundScript
         UpdateWorldState(WS_CAPTURES_MAX_NEW, MaxTeamScore);
         UpdateWorldState(WS_CAPTURES_ALLIANCE, 0);
         UpdateWorldState(WS_CAPTURES_HORDE, 0);
-        UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, 0);
-        UpdateWorldState(WS_FLAG_TAKEN_HORDE, 0);
+        UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, WS_VALUE_NOT_STARTED);
+        UpdateWorldState(WS_FLAG_TAKEN_HORDE, WS_VALUE_NOT_STARTED);
         UpdateWorldState(WS_FLAG_STATE_ALLIANCE, 1);
         UpdateWorldState(WS_FLAG_STATE_HORDE, 1);
         UpdateWorldState(WS_BATTLE_IN_PROGRESS, 0, true);
@@ -749,6 +760,8 @@ struct battleground_classic_warsong_gulch : BattlegroundScript
 
         battlegroundMap->SpawnGroupDespawn(SPAWN_GROUP_GHOST_GATES);
         battlegroundMap->SpawnGroupSpawn(SPAWN_GROUP_SPIRIT_GUIDES, true);
+        UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, WS_VALUE_IN_BASE);
+        UpdateWorldState(WS_FLAG_TAKEN_HORDE, WS_VALUE_IN_BASE);
         UpdateWorldState(WS_BATTLE_IN_PROGRESS, 1, true);
     }
 
@@ -937,13 +950,13 @@ private:
         {
             battleground->SendBroadcastText(TEXT_ALLIANCE_FLAG_PICKED, CHAT_MSG_BG_SYSTEM_HORDE, player);
             battleground->PlaySoundToAll(SOUND_ALLIANCE_FLAG_PICKED_UP);
-            UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, 1);
+            UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, WS_VALUE_CARRIED);
         }
         else
         {
             battleground->SendBroadcastText(TEXT_HORDE_FLAG_PICKED, CHAT_MSG_BG_SYSTEM_ALLIANCE, player);
             battleground->PlaySoundToAll(SOUND_HORDE_FLAG_PICKED_UP);
-            UpdateWorldState(WS_FLAG_TAKEN_HORDE, 1);
+            UpdateWorldState(WS_FLAG_TAKEN_HORDE, WS_VALUE_CARRIED);
         }
 
         UpdateFlagState(OtherTeam(flagTeam), 2);
@@ -993,12 +1006,12 @@ private:
         if (flagTeam == TEAM_ALLIANCE)
         {
             battleground->SendBroadcastText(TEXT_ALLIANCE_FLAG_DROPPED, CHAT_MSG_BG_SYSTEM_ALLIANCE, player);
-            UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, -1);
+            UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, WS_VALUE_ON_GROUND);
         }
         else
         {
             battleground->SendBroadcastText(TEXT_HORDE_FLAG_DROPPED, CHAT_MSG_BG_SYSTEM_HORDE, player);
-            UpdateWorldState(WS_FLAG_TAKEN_HORDE, -1);
+            UpdateWorldState(WS_FLAG_TAKEN_HORDE, WS_VALUE_ON_GROUND);
         }
     }
 
@@ -1026,7 +1039,7 @@ private:
         RemoveDroppedFlag(flagTeam);
         _flagStates[flagTeam] = WsgFlagState::OnBase;
         battlegroundMap->SpawnGroupSpawn(FlagSpawnGroup(flagTeam), true);
-        UpdateWorldState(flagTeam == TEAM_ALLIANCE ? WS_FLAG_TAKEN_ALLIANCE : WS_FLAG_TAKEN_HORDE, 0);
+        UpdateWorldState(flagTeam == TEAM_ALLIANCE ? WS_FLAG_TAKEN_ALLIANCE : WS_FLAG_TAKEN_HORDE, WS_VALUE_IN_BASE);
     }
 
     void RemoveDroppedFlag(TeamId flagTeam)
@@ -1051,7 +1064,8 @@ private:
         _flagStates[flagTeam] = WsgFlagState::WaitRespawn;
         _flagStates[carrierTeam] = WsgFlagState::WaitRespawn;
         battlegroundMap->SpawnGroupDespawn(FlagSpawnGroup(carrierTeam));
-        UpdateWorldState(flagTeam == TEAM_ALLIANCE ? WS_FLAG_TAKEN_ALLIANCE : WS_FLAG_TAKEN_HORDE, 0);
+        UpdateWorldState(WS_FLAG_TAKEN_ALLIANCE, WS_VALUE_CAPTURED);
+        UpdateWorldState(WS_FLAG_TAKEN_HORDE, WS_VALUE_CAPTURED);
 
         if (battleground->GetTeamScore(carrierTeam) < MaxTeamScore)
             battleground->AddPoint(team, 1);
@@ -1069,8 +1083,7 @@ private:
             battleground->RewardReputationToTeam(889, _reputationCapture, HORDE);
         }
 
-        // vanilla: flag capture bonus honor = 2 honorable kills for the whole team
-        battleground->RewardHonorToTeam(battleground->GetBonusHonorFromKill(2), team);
+        battleground->RewardHonorToTeam(CaptureHonor, team);
 
         UpdateFlagState(carrierTeam, 1);
         UpdateWorldState(carrierTeam == TEAM_ALLIANCE ? WS_CAPTURES_ALLIANCE : WS_CAPTURES_HORDE, battleground->GetTeamScore(carrierTeam));
@@ -1110,15 +1123,15 @@ private:
         if (battleground->GetStatus() != STATUS_IN_PROGRESS)
             return;
 
-        // vanilla (VMaNGOS BattleGroundWS::EndBattleGround): winner 1 honorable kill (+2 on the holiday weekend),
-        // weekend completion bonus 3 honorable kills for both teams
+        // The win itself pays no honor on the official realm (final scoreboard of a 3 - 0 win: three captures and kills). On the holiday
+        // weekend VMaNGOS BattleGroundWS::EndBattleGround: 3 honorable kills for both teams, 3 more for the winner.
         if (_isWeekend)
         {
             battleground->RewardHonorToTeam(battleground->GetBonusHonorFromKill(3), ALLIANCE);
             battleground->RewardHonorToTeam(battleground->GetBonusHonorFromKill(3), HORDE);
+            if (winner == ALLIANCE || winner == HORDE)
+                battleground->RewardHonorToTeam(battleground->GetBonusHonorFromKill(3), winner);
         }
-        if (winner == ALLIANCE || winner == HORDE)
-            battleground->RewardHonorToTeam(battleground->GetBonusHonorFromKill(_isWeekend ? 3 : 1), winner);
 
         battleground->EndBattleground(winner);
     }

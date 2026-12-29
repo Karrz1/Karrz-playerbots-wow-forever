@@ -29,6 +29,7 @@
 #include "Guild.h"
 #include "GuildMgr.h"
 #include "GuildPackets.h"
+#include "Hyperlinks.h"
 #include "LFG.h"
 #include "LFGPacketsCommon.h"
 #include "Log.h"
@@ -79,10 +80,13 @@ void WorldSession::HandleGuildAcceptInvite(WorldPackets::Guild::AcceptGuildInvit
             guild->HandleAcceptMember(this);
 }
 
-void WorldSession::HandleGuildDeclineInvitation(WorldPackets::Guild::GuildDeclineInvitation& /*decline*/)
+void WorldSession::HandleGuildDeclineInvitation(WorldPackets::Guild::GuildDeclineInvitation& decline)
 {
     if (GetPlayer()->GetGuildId())
         return;
+
+    if (Guild* guild = sGuildMgr->GetGuildById(GetPlayer()->GetGuildIdInvited()))
+        guild->HandleDeclineInvitation(GetPlayer(), decline.IsAuto);
 
     GetPlayer()->SetGuildIdInvited(UI64LIT(0));
 }
@@ -697,7 +701,8 @@ namespace
         data.WriteString(leaderName);
     }
 
-    void SendGuildFinderPostings(WorldSession* session, std::vector<GuildFinderPosting> const& postings, bool listedOnly)
+    // listed guilds; with ownGuild also the player's own one, listed or not
+    void SendGuildFinderPostings(WorldSession* session, std::vector<GuildFinderPosting> const& postings, bool ownGuild)
     {
         WorldPacket data(SMSG_CLUB_FINDER_LOOKUP_CLUB_POSTINGS_LIST, 64);
         size_t countPos = data.wpos();
@@ -706,7 +711,8 @@ namespace
         for (GuildFinderPosting const& posting : postings)
         {
             Guild const* guild = sGuildMgr->GetGuildById(posting.GuildId);
-            if (!guild || (listedOnly && !(posting.Flags & (1 << 12))))  // ClubFinderSettingFlags::EnableListing
+            if (!guild || (!(posting.Flags & (1 << 12)) // ClubFinderSettingFlags::EnableListing
+                && !(ownGuild && posting.GuildId == session->GetPlayer()->GetGuildId())))
                 continue;
             WriteGuildFinderPosting(data, posting, guild);
             ++count;
@@ -826,8 +832,8 @@ namespace
 void WorldSession::HandleClubFinderProbe(WorldPackets::Null& packet)
 {
     WorldPacket const* raw = packet.GetRawPacket();
-    std::string const hex = Trinity::Impl::ByteArrayToHexStr(raw->data(), std::min<size_t>(raw->size(), 256));
-    TC_LOG_INFO("network.opcode", "ClubFinder: {} size {} data {} from {}", GetOpcodeNameForLogging(packet.GetOpcode()), raw->size(), hex, GetPlayerInfo());
+    TC_LOG_DEBUG("network.opcode", "ClubFinder: {} size {} data {} from {}", GetOpcodeNameForLogging(packet.GetOpcode()), raw->size(),
+        Trinity::Impl::ByteArrayToHexStr(raw->data(), std::min<size_t>(raw->size(), 256)), GetPlayerInfo());
 
     if (!sConfigMgr->GetBoolDefault("Classic.GuildFinder", false))
         return;
@@ -887,11 +893,11 @@ void WorldSession::HandleClubFinderProbe(WorldPackets::Null& packet)
             }
             case CMSG_CLUB_FINDER_REQUEST_CLUBS_LIST:
                 // search filters are not applied yet: every listed guild is returned
-                SendGuildFinderPostings(this, LoadGuildFinderPostings(), true);
+                SendGuildFinderPostings(this, LoadGuildFinderPostings(), false);
                 break;
             case CMSG_CLUB_FINDER_REQUEST_CLUBS_DATA:
                 // postings asked for by id (the recruitment dialog loads its own guild's, listed or not)
-                SendGuildFinderPostings(this, LoadGuildFinderPostings(), false);
+                SendGuildFinderPostings(this, LoadGuildFinderPostings(), true);
                 break;
             case CMSG_CLUB_FINDER_REQUEST_SUBSCRIBED_CLUB_POSTING_IDS:
             {
@@ -912,7 +918,8 @@ void WorldSession::HandleClubFinderProbe(WorldPackets::Null& packet)
             }
             case CMSG_CLUB_FINDER_GET_APPLICANTS_LIST:          // officer: who applied to the guild
                 if (Guild const* guild = _player->GetGuild())
-                    SendGuildFinderApplicants(this, guild->GetId());
+                    if (Guild::Member const* member = guild->GetMember(_player->GetGUID()); member && uint8(member->GetRankId()) <= 1)
+                        SendGuildFinderApplicants(this, guild->GetId());
                 break;
             case CMSG_CLUB_FINDER_REQUEST_PENDING_CLUBS_LIST:   // player: own applications
                 SendGuildFinderPlayerApplications(this, _player->GetGUID());
@@ -948,6 +955,13 @@ void WorldSession::HandleClubFinderProbe(WorldPackets::Null& packet)
                 Guild::Member const* member = guild ? static_cast<Guild const*>(guild)->GetMember(_player->GetGUID()) : nullptr;
                 if (!member || uint8(member->GetRankId()) > 1)
                     break;
+                // only an open application to this guild can be answered
+                if (!applicant.IsPlayer() || !CharacterDatabase.PQuery("SELECT 1 FROM guild_finder_application WHERE guildId = {} AND player = {} AND status = 1",
+                    guildId, applicant.GetCounter()))
+                    break;
+                if (accept && !sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_GUILD)
+                    && sCharacterCache->GetCharacterTeamByGuid(applicant) != _player->GetTeam())
+                    break;
                 bool joined = false;
                 if (accept && !sCharacterCache->GetCharacterGuildIdByGuid(applicant))
                 {
@@ -974,11 +988,14 @@ void WorldSession::HandleClubFinderProbe(WorldPackets::Null& packet)
                 data.ReadBits(3);
                 uint32 update = data.ReadBits(3);
                 ObjectGuid::LowType guildId = posting.GetCounter();
-                if (update == 3)   // Cancel
+                bool const applied = CharacterDatabase.PQuery("SELECT 1 FROM guild_finder_application WHERE guildId = {} AND player = {}",
+                    guildId, _player->GetGUID().GetCounter()) != nullptr;
+                if (applied && update == 3)   // Cancel
                     CharacterDatabase.DirectExecute(Trinity::StringFormat(
                         "DELETE FROM guild_finder_application WHERE guildId = {} AND player = {}", guildId, _player->GetGUID().GetCounter()).c_str());
                 SendGuildFinderPlayerApplications(this, _player->GetGUID());
-                NotifyGuildFinderOfficers(guildId);
+                if (applied)
+                    NotifyGuildFinderOfficers(guildId);
                 break;
             }
             default:
@@ -1006,11 +1023,15 @@ namespace
         std::string Name, Comment;                  // as the leader typed them (for the Discord bot's LFG channel)
         uint8 PlayStyle = 0;                        // the play style dropdown: 1 Learning, 2 Relaxed, 3 Competitive, 4 Carry Offered
         bool Silent = false;                        // a group the bots made: not written to the "groupfinder" log (Discord)
+        uint32 Sequence = 1;                        // one higher with every change sent to the players who have it in their list
     };
 
     std::unordered_map<ObjectGuid, LfgListing> LfgListings;
     std::unordered_map<ObjectGuid, uint8> LfgListRoles;     // roles the player ticked (Classic roles message)
     uint32 NextLfgListingId = 1;
+    // the listings (by leader) each player got in their last search: a change to one of them goes to the player at once
+    // (SMSG_LFG_LIST_SEARCH_RESULTS_UPDATE), the way the official client's open list keeps itself current
+    std::unordered_map<ObjectGuid, std::unordered_set<ObjectGuid>> LfgListSearchers;
 
     // LFGListJoinRequest: bits activity count 5, name 10, comment 11, voice chat 8, 9 flags (4 bools, has int32 x3, has uint8,
     // bool); uint32 category, float item level, {float, float, uint32 n, n x 16 bytes}, int8, n x uint32 activity ids, name,
@@ -1032,13 +1053,13 @@ namespace
         data.read_skip<float>();
         data.read_skip<float>();
         uint32 const extraCount = data.read<uint32>();
-        data.read_skip(extraCount * 16);
+        data.read_skip(size_t(extraCount) * 16);
         data.read_skip<int8>();
         listing.Activities.clear();
         for (uint32 i = 0; i < activityCount; ++i)
             listing.Activities.push_back(data.read<uint32>());
-        listing.Name = data.ReadString(nameLength, false);
-        listing.Comment = data.ReadString(commentLength, false);
+        listing.Name = data.ReadString(nameLength);
+        listing.Comment = data.ReadString(commentLength);
         data.read_skip(voiceChatLength);
         for (uint8 i = 4; i < 7; ++i)
             if (bits[i])
@@ -1047,9 +1068,19 @@ namespace
             listing.PlayStyle = data.read<uint8>();     // play style (retail LFGEntryGeneralPlaystyle)
 
         // The client's request ends with one more byte after the optional values (it is 0 in the captured request); the request is
-        // echoed whole.
+        // echoed whole. Other players' clients read it too, so a request that does not end there is not listed.
+        static constexpr size_t MaxRequestSize = 8192;
+        if (data.rpos() != data.size() && data.rpos() + 1 != data.size())
+            return false;
+        if (data.size() - start > MaxRequestSize)
+            return false;
+        if (!Trinity::Hyperlinks::CheckAllLinks(listing.Name) || !Trinity::Hyperlinks::CheckAllLinks(listing.Comment))
+            return false;
+
         listing.Request.assign(data.data() + start, data.data() + data.size());
-        return data.rpos() == data.size() || data.rpos() + 1 == data.size();
+        if (data.rpos() == data.size())
+            listing.Request.push_back(0);
+        return true;
     }
 
     WorldPackets::LFG::RideTicket LfgListTicket(ObjectGuid const& leader, LfgListing const& listing)
@@ -1069,7 +1100,8 @@ namespace
         WorldPacket data(SMSG_LFG_LIST_UPDATE_STATUS, 64);
         data << LfgListTicket(session->GetPlayer()->GetGUID(), listing);
         data.append(listing.Request.data(), listing.Request.size());
-        data << uint64(listed ? 1800 : 0);
+        // live: the time the listing runs out (posted + 30 minutes), 0 once it is down (151 official status messages, 2026-12)
+        data << uint64(listed ? uint64(listing.Created) + 1800 : 0);
         data << uint8(0);
         data.WriteBit(listed);
         data.WriteBit(false);
@@ -1106,25 +1138,9 @@ namespace
         return std::vector<uint8>(data.data(), data.data() + data.size());
     }
 
-    // one LFGListSearchResult (Classic reader rva 0xA4EC70)
-    void WriteLfgListSearchResult(WorldPacket& data, ObjectGuid const& leader, LfgListing const& listing)
+    // the leader's group as it is now (only the leader when not in a group)
+    std::vector<ObjectGuid> LfgListMembers(ObjectGuid const& leader)
     {
-        data << LfgListTicket(leader, listing);
-        data << uint32(listing.Id);                 // sequence
-        data.append(listing.Request.data(), listing.Request.size());
-        data << uint8(0);
-        data << leader;                             // leader
-        data << leader;                             // last touched: any, name, comment
-        data << leader;
-        data << leader;
-        data << ObjectGuid::Empty;                  // last touched voice chat
-        data << uint32(GetVirtualRealmAddress());
-        data << uint32(0);
-        data << uint32(0);
-        data << uint32(0);                          // battle.net friends
-        data << uint32(0);                          // character friends
-        data << uint32(0);                          // guild mates
-        // the leader's group as it is now (only the leader when not in a group)
         std::vector<ObjectGuid> members;
         Player const* leaderPlayer = ObjectAccessor::FindConnectedPlayer(leader);
         if (Group const* group = leaderPlayer ? leaderPlayer->GetGroup() : nullptr)
@@ -1132,22 +1148,12 @@ namespace
                 members.push_back(slot.guid);
         else
             members.push_back(leader);
-        data << uint32(members.size());
-        data << uint32(0);                          // completed encounters
-        data << uint64(listing.Created);
-        data << uint8(0);                           // application status
-        data << ObjectGuid::Empty;                  // party
-        data << float(0.0f);
-        data << float(0.0f);
-        data << uint32(0);
-        for (uint8 i = 0; i < 9; ++i)
-        {
-            data << int32(0);
-            data << int8(0);
-        }
-        data << uint8(0);
-        data << uint8(0);
+        return members;
+    }
 
+    void WriteLfgListMembers(WorldPacket& data, ObjectGuid const& leader, std::vector<ObjectGuid> const& members)
+    {
+        Player const* leaderPlayer = ObjectAccessor::FindConnectedPlayer(leader);
         // members (Classic reader rva 0xA4EA40): guid, int8 level, int8 class, int8 role, int32 area, uint8, {guid, float, uint32 x3,
         // int32, uint64 x2, int32, uint8}, bit leader. The role is the one of the character's talent specialization (0 tank,
         // 1 healer, 2 damage), not the roles ticked in the window: official search results of 2026-10-06 (70235) show the same
@@ -1180,9 +1186,88 @@ namespace
             data.WriteBit(guid == leader);
             data.FlushBits();
         }
+    }
+
+    // one LFGListSearchResult (Classic reader rva 0xA4EC70)
+    void WriteLfgListSearchResult(WorldPacket& data, ObjectGuid const& leader, LfgListing const& listing)
+    {
+        data << LfgListTicket(leader, listing);
+        data << uint32(listing.Sequence);           // sequence (live: one higher with every change of the listing)
+        data.append(listing.Request.data(), listing.Request.size());
+        data << uint8(0);
+        data << leader;                             // leader
+        data << leader;                             // last touched: any, name, comment
+        data << leader;
+        data << leader;
+        data << ObjectGuid::Empty;                  // last touched voice chat
+        data << uint32(GetVirtualRealmAddress());
+        data << uint32(0);
+        data << uint32(0);
+        data << uint32(0);                          // battle.net friends
+        data << uint32(0);                          // character friends
+        data << uint32(0);                          // guild mates
+        std::vector<ObjectGuid> const members = LfgListMembers(leader);
+        data << uint32(members.size());
+        data << uint32(0);                          // completed encounters
+        data << uint64(listing.Created);
+        data << uint8(0);                           // application status
+        data << ObjectGuid::Empty;                  // party
+        data << float(0.0f);
+        data << float(0.0f);
+        data << uint32(0);
+        for (uint8 i = 0; i < 9; ++i)
+        {
+            data << int32(0);
+            data << int8(0);
+        }
+        data << uint8(0);
+        data << uint8(0);
+
+        WriteLfgListMembers(data, leader, members);
 
         data.WriteBit(false);                       // (entry reader ends with one bit)
         data.FlushBits();
+    }
+
+    // SMSG_LFG_LIST_SEARCH_RESULTS_UPDATE (live 0x5C0010; 1,755 official messages of 2026-12-01..12, every one read to its end):
+    // uint32 count, then per listing the ticket, uint32 sequence (one higher than the last one sent), uint32 member count, the
+    // request with only its changed parts (29 zero bytes when the members alone changed), the members as in the search results,
+    // and 24 change bits: none set when only the members changed, 0x08 in the first byte when the listing came down (no members).
+    // It goes to every player who has the listing in their last search, so an open list shows joins, leaves and delists at once.
+    void SendLfgListResultUpdate(ObjectGuid const& leader, LfgListing& listing, bool delisted)
+    {
+        std::vector<ObjectGuid> const members = delisted ? std::vector<ObjectGuid>() : LfgListMembers(leader);
+        ++listing.Sequence;
+        WorldPacket data(SMSG_LFG_LIST_SEARCH_RESULTS_UPDATE, 64 + members.size() * 64);
+        data << uint32(1);
+        data << LfgListTicket(leader, listing);
+        data << uint32(listing.Sequence);
+        data << uint32(members.size());
+        for (uint8 i = 0; i < 29; ++i)
+            data << uint8(0);
+        WriteLfgListMembers(data, leader, members);
+        data << uint8(delisted ? 0x08 : 0x00);
+        data << uint8(0);
+        data << uint8(0);
+
+        for (auto itr = LfgListSearchers.begin(); itr != LfgListSearchers.end();)
+        {
+            if (!itr->second.contains(leader))
+            {
+                ++itr;
+                continue;
+            }
+            Player* searcher = ObjectAccessor::FindConnectedPlayer(itr->first);
+            if (!searcher)
+            {
+                itr = LfgListSearchers.erase(itr);
+                continue;
+            }
+            searcher->SendDirectMessage(&data);
+            if (delisted)
+                itr->second.erase(leader);
+            ++itr;
+        }
     }
 
     std::string JsonString(std::string_view text)
@@ -1273,7 +1358,7 @@ namespace
 // Discord bot LFG channel (GroupFinderListings.h): keep the posted group up to date when its members change
 void GroupFinderListings::OnGroupChanged(Group const* group)
 {
-    if (!group)
+    if (!group || group->isBGGroup()) // battleground raids change from the map threads and never hold a listing
         return;
     auto itr = LfgListings.find(group->GetLeaderGUID());
     if (itr == LfgListings.end())
@@ -1281,8 +1366,10 @@ void GroupFinderListings::OnGroupChanged(Group const* group)
     if (!group->IsFull())
     {
         LogLfgListing("updated", itr->first, itr->second);
+        SendLfgListResultUpdate(itr->first, itr->second, false);
         return;
     }
+    SendLfgListResultUpdate(itr->first, itr->second, true);
     // A full group is no longer looking for members: the listing comes down the way a delist by the leader does, and
     // posting it again is the leader's call (a member who leaves does not put it back up).
     LfgListing const listing = std::move(itr->second);
@@ -1299,9 +1386,11 @@ void GroupFinderListings::OnGroupChanged(Group const* group)
 
 void GroupFinderListings::OnLogout(Player const* player)
 {
+    LfgListSearchers.erase(player->GetGUID());
     auto itr = LfgListings.find(player->GetGUID());
     if (itr == LfgListings.end())
         return;
+    SendLfgListResultUpdate(itr->first, itr->second, true);
     LogLfgListing("delisted", itr->first, itr->second);
     LfgListings.erase(itr);
 }
@@ -1327,6 +1416,12 @@ void GroupFinderListings::RemoveBotListing(Player const* leader)
     OnLogout(leader);
 }
 
+uint8 GroupFinderListings::RolesOf(Player const* player)
+{
+    auto itr = LfgListRoles.find(player->GetGUID());
+    return itr != LfgListRoles.end() ? itr->second : 0;
+}
+
 uint32 GroupFinderListings::CategoryOf(Player const* leader)
 {
     auto itr = LfgListings.find(leader->GetGUID());
@@ -1336,8 +1431,8 @@ uint32 GroupFinderListings::CategoryOf(Player const* leader)
 void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
 {
     WorldPacket const* raw = packet.GetRawPacket();
-    std::string const hex = Trinity::Impl::ByteArrayToHexStr(raw->data(), std::min<size_t>(raw->size(), 256));
-    TC_LOG_INFO("network.opcode", "GroupFinder: {} size {} data {} from {}", GetOpcodeNameForLogging(packet.GetOpcode()), raw->size(), hex, GetPlayerInfo());
+    TC_LOG_DEBUG("network.opcode", "GroupFinder: {} size {} data {} from {}", GetOpcodeNameForLogging(packet.GetOpcode()), raw->size(),
+        Trinity::Impl::ByteArrayToHexStr(raw->data(), std::min<size_t>(raw->size(), 256)), GetPlayerInfo());
 
     WorldPacket data(*raw);
     data.rpos(4);   // skip the opcode
@@ -1350,7 +1445,10 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
             {
                 LfgListing listing;
                 if (!ReadLfgListRequest(data, listing))
-                    TC_LOG_ERROR("network.opcode", "GroupFinder: join request has {} unread bytes", data.size() - data.rpos());
+                {
+                    TC_LOG_ERROR("network.opcode", "GroupFinder: join request of {} not listed, {} unread bytes", GetPlayerInfo(), data.size() - data.rpos());
+                    break;
+                }
                 auto itr = LfgListings.find(_player->GetGUID());
                 listing.Id = itr != LfgListings.end() ? itr->second.Id : NextLfgListingId++;
                 listing.Created = GameTime::GetGameTime();
@@ -1395,7 +1493,10 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
                     break;
                 LfgListing listing;
                 if (!ReadLfgListRequest(data, listing))
-                    TC_LOG_ERROR("network.opcode", "GroupFinder: update request has {} unread bytes", data.size() - data.rpos());
+                {
+                    TC_LOG_ERROR("network.opcode", "GroupFinder: update request of {} not listed, {} unread bytes", GetPlayerInfo(), data.size() - data.rpos());
+                    break;
+                }
                 listing.Id = itr->second.Id;
                 listing.Created = itr->second.Created;
                 itr->second = std::move(listing);
@@ -1408,6 +1509,7 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
                 auto itr = LfgListings.find(_player->GetGUID());
                 if (itr == LfgListings.end())
                     break;
+                SendLfgListResultUpdate(itr->first, itr->second, true);
                 LfgListing const listing = std::move(itr->second);
                 LfgListings.erase(itr);
                 SendLfgListStatus(this, listing, false);
@@ -1447,7 +1549,7 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
                 std::unordered_set<uint32> activities;
                 if (!countD)
                 {
-                    data.read_skip((countA + countB) * sizeof(uint32));
+                    data.read_skip((size_t(countA) + countB) * sizeof(uint32));
                     for (uint32 i = 0; i < countC; ++i)
                         activities.insert(data.read<uint32>());
                 }
@@ -1461,6 +1563,7 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
                     Player* leaderPlayer = ObjectAccessor::FindConnectedPlayer(itr->first);
                     if (!leaderPlayer)
                     {
+                        SendLfgListResultUpdate(itr->first, itr->second, true);
                         LogLfgListing("delisted", itr->first, itr->second);
                         itr = LfgListings.erase(itr);   // leader logged out
                         continue;
@@ -1502,8 +1605,13 @@ void WorldSession::HandleLfgListProbe(WorldPackets::Null& packet)
                     searched, GetPlayerInfo(), found.size(), LfgListings.size());
                 results << uint16(found.size());
                 results << uint32(found.size());
+                std::unordered_set<ObjectGuid>& shown = LfgListSearchers[_player->GetGUID()];
+                shown.clear();
                 for (auto const& [leader, listing] : found)
+                {
                     WriteLfgListSearchResult(results, leader, *listing);
+                    shown.insert(leader);
+                }
                 SendPacket(&results);
                 break;
             }

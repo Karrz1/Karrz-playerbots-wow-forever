@@ -47,6 +47,9 @@ namespace CASC
         uint32 GetInstalledLocalesMask() const;
         bool HasTactKey(uint64 keyLookup) const;
 
+        // the key lists the storages opened so far got: "online", "file", "online+file" or "none"
+        static char const* GetTactKeySources();
+
         File* OpenFile(char const* fileName, uint32 localeMask, bool printErrors = false, bool zerofillEncryptedParts = false) const;
         File* OpenFile(uint32 fileDataId, uint32 localeMask, bool printErrors = false, bool zerofillEncryptedParts = false) const;
 

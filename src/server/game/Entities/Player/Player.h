@@ -1405,6 +1405,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         PetStable const* GetPetStable() const { return m_petStable.get(); }
         void AddPetToUpdateFields(PetStable::PetInfo const& pet, PetSaveMode slot, PetStableFlags flags);
         void UpdateStablePetLoyalty(uint32 petNumber, uint8 loyaltyLevel, int32 loyaltyPoints);   // Classic 1.60 hunter pet loyalty
+        void UpdateStablePetExperience(uint32 petNumber, uint8 level, uint32 experience);
         void SetPetSlot(uint32 petNumber, PetSaveMode dstPetSlot);
         uint8 GetNumStableSlots() const { return m_activePlayerData->NumStableSlots; }
         void SetNumStableSlots(uint8 slots);
@@ -1728,7 +1729,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         Optional<SellResult> CanSellItemToVendor(Item const* item, uint32 amount) const;
         Optional<SellResult> SellItemToVendor(Item* item, uint32 amount);
         bool BuyCurrencyFromVendorSlot(ObjectGuid vendorGuid, uint32 vendorSlot, uint32 currency, uint32 count);
-        bool _StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int64 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore);
+        bool _StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint32 count, uint8 bag, uint8 slot, int64 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore);
 
         float GetReputationPriceDiscount(Creature const* creature) const;
         float GetReputationPriceDiscount(FactionTemplateEntry const* factionTemplate) const;
@@ -1882,6 +1883,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void GroupEventHappens(uint32 questId, WorldObject const* pEventObject);
         void ItemAddedQuestCheck(uint32 entry, uint32 count, Optional<bool> boundItemFlagRequirement = {}, bool* hadBoundItemObjective = nullptr);
         void ItemRemovedQuestCheck(uint32 entry, uint32 count);
+        // counts a looted item that is only a quest counter (QUEST_OBJECTIVE_FLAG_2_QUEST_BOUND_ITEM) and is never put in the bags
+        bool TakeQuestBoundLootItem(uint32 itemId, uint32 count);
         void KilledMonster(Creature const* creature);
         void KilledMonsterCredit(uint32 entry, ObjectGuid guid = ObjectGuid::Empty);
         void KilledPlayerCredit(ObjectGuid victimGuid);
@@ -2843,6 +2846,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
         uint32 GetSaveTimer() const { return m_nextSave; }
         void SetSaveTimer(uint32 timer) { m_nextSave = timer; }
+        // Full save in the next update, after the current action is done. For things a crash must not take back or split in two.
+        void SaveSoon() { if (IsInWorld()) m_nextSave = 1; }
 
         void SaveRecallPosition()
         {

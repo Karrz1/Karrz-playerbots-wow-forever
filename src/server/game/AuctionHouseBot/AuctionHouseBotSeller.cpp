@@ -706,9 +706,9 @@ void AuctionBotSeller::SetPricesOfItem(ItemTemplate const* itemProto, SellerConf
 
     // AuctionHouseBot.Vanilla.MarketPrices: priced to the copper like player listings (a piece of Linen Cloth is 24c;
     // rounding to whole silver made a single one 1s and a stack of 3 33c a piece), never below what a vendor pays
+    uint32 const vendorFloor = itemProto->GetSellPrice() * stackCount;
     if (AuctionBotVanilla::MarketUnitPrice(itemProto))
     {
-        uint32 const vendorFloor = itemProto->GetSellPrice() * stackCount;
         // AuctionHouseBot.Vanilla.LiveLadder: a ladder of prices over the market price, as live listings stand
         float const priced = AuctionBotVanilla::LiveLadder()
             ? basePriceFloat * AuctionBotVanilla::LadderFactor(itemProto->GetMaxStackSize() > 1, float(rand_norm()))
@@ -726,6 +726,11 @@ void AuctionBotSeller::SetPricesOfItem(ItemTemplate const* itemProto, SellerConf
     bid = (static_cast<uint32>(bidPercentage * buyout) / SILVER) * SILVER;
     if (bid == 0)
         bid = SILVER;
+
+    // The buy price of some gear is a leftover of a few copper, the vendor pays for its item level (Item::GetSellPrice): listed under that,
+    // buying here and selling to a vendor would make money
+    buyout = std::max(buyout, vendorFloor);
+    bid = std::max(bid, vendorFloor);
 }
 
 // Determines the stack size to use for the item

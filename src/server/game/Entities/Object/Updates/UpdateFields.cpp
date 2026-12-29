@@ -860,9 +860,14 @@ bool UnitChannel::operator==(UnitChannel const& right) const
 void VisibleItem::WriteCreate(ByteBuffer& data, Player const* receiver, Unit const* owner) const
 {
     data << int32(ItemID);
+    // Classic 1.60: the extra int32 (client VisibleItem create reader rva 0xAD8850) is OriginalItemID and comes right after ItemID, as
+    // in retail 12.0.7 (VisibleItem: ItemID, OriginalItemID, SecondaryItemModifiedAppearanceID, ...). Sent after
+    // ConditionalItemAppearanceID, it shifted every field by one: the left shoulder's appearance landed in OriginalItemID and the
+    // client drew both shoulders with the right one's model in the world (Discord row 909; the transmog window and the login screen,
+    // which read other packets, were fine).
+    data << int32(0);
     data << int32(SecondaryItemModifiedAppearanceID);
     data << int32(ConditionalItemAppearanceID);
-    data << int32(0);                           // Classic 1.60.1.70009: unknown int32 (client VisibleItem create reader rva 0xAD8850, +0xC)
     data << uint16(ItemAppearanceModID);
     data << uint16(ItemVisual);
     data << uint32(ItemModifiedAppearanceID);
@@ -879,11 +884,11 @@ void VisibleItem::WriteUpdate(bool ignoreChangesMask, ByteBuffer& data, Player c
     if (ignoreChangesMask)
         changesMask.SetAll();
 
-    // Classic 1.60.1.70009: 12 bits, bit 6 = unknown int32 after ConditionalItemAppearanceID (client update reader rva 0xAD8970)
+    // Classic 1.60: 12 bits, bit 4 = OriginalItemID right after ItemID (client update reader rva 0xAD8970; retail 12.0.7 order)
     uint32 block = changesMask.GetBlock(0);
-    uint32 classicBlock = (block & 0x3F) | ((block & ~0x3Fu) << 1);
+    uint32 classicBlock = (block & 0xF) | ((block & ~0xFu) << 1);
     if (ignoreChangesMask)
-        classicBlock |= 1u << 6;
+        classicBlock |= 1u << 4;
     data.WriteBits(classicBlock, 12);
 
     if (changesMask[0])
@@ -904,6 +909,10 @@ void VisibleItem::WriteUpdate(bool ignoreChangesMask, ByteBuffer& data, Player c
         {
             data << int32(ItemID);
         }
+        if (ignoreChangesMask)
+        {
+            data << int32(0);                   // OriginalItemID
+        }
         if (changesMask[4])
         {
             data << int32(SecondaryItemModifiedAppearanceID);
@@ -911,10 +920,6 @@ void VisibleItem::WriteUpdate(bool ignoreChangesMask, ByteBuffer& data, Player c
         if (changesMask[5])
         {
             data << int32(ConditionalItemAppearanceID);
-        }
-        if (ignoreChangesMask)
-        {
-            data << int32(0);
         }
         if (changesMask[6])
         {
@@ -1201,10 +1206,12 @@ void UnitData::WriteCreate(EnumFlag<UpdateFieldFlag> fieldVisibilityFlags, ByteB
         data << int32(AttackPowerModNeg);
         data << float(AttackPowerMultiplier);
         data << int32(AttackPowerModSupport);
-        data << int32(0);
-        data << int32(0);
-        data << int32(0);
-        data << int32(0);
+        // the pet's character sheet: live creates of a hunter's own pet carry 11.456 and 10.6 here, the crit and spell crit of the hunter's
+        // own create, and an Imp's update 8, a tenth of its warlock's spell damage
+        data << int32(ClassicPetSpellBonusDamage);
+        data << float(ClassicPetHitChanceModifier);
+        data << float(ClassicPetCritPercentage);
+        data << float(ClassicPetSpellCritPercentage);
         data << int32(0);
         data << int32(RangedAttackPower);
         data << int32(RangedAttackPowerModPos);
@@ -1315,7 +1322,7 @@ void UnitData::WriteCreate(EnumFlag<UpdateFieldFlag> fieldVisibilityFlags, ByteB
 static constexpr void UnitDataAppendAllowedFieldsMaskForFlag(UnitData::Mask& allowedMaskForTarget, EnumFlag<UpdateFieldFlag> fieldVisibilityFlags)
 {
     if (fieldVisibilityFlags.HasFlag(UpdateFieldFlag::Owner))
-        allowedMaskForTarget |= std::array<uint32, 8>{ 0x00010000u, 0x80200000u, 0xF840400Eu, 0x00003FFEu, 0x00000800u, 0xF80FFFFFu, 0xFFFFFFFFu, 0x0000007Fu };
+        allowedMaskForTarget |= std::array<uint32, 8>{ 0x00010000u, 0x80200000u, 0xF840400Eu, 0x00003FFEu, 0x00000800u, 0xF80FFFFFu, 0xFFFFFFFFu, 0x00001E7Fu };
     if (fieldVisibilityFlags.HasFlag(UpdateFieldFlag::UnitAll))
         allowedMaskForTarget |= std::array<uint32, 8>{ 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000800u, 0x000FFFFFu, 0x00000000u, 0x00000000u };
     if (fieldVisibilityFlags.HasFlag(UpdateFieldFlag::Empath))
@@ -1372,6 +1379,9 @@ static uint32 ClassicUnitDataBit70009(uint32 bit)
 // on is one higher (client update reader rva 0x458D7F0: 0x1000 of block 4 = the list, 0x2000 = CurrentAreaID, 0x4000 = the guid)
 static uint32 ClassicUnitDataBit(uint32 bit)
 {
+    if (bit >= 233 && bit <= 236)           // the pet's character sheet, ClassicPetSpellBonusDamage..ClassicPetSpellCritPercentage
+        return ClassicOpcodes::IsBuild70425OrLater() ? bit - 133 : ~0u;
+
     uint32 classicBit = ClassicUnitDataBit70009(bit);
     if (classicBit >= 140 && ClassicOpcodes::IsBuild70291OrLater())
         ++classicBit;
@@ -1909,6 +1919,25 @@ void UnitData::WriteUpdate(Mask const& changesMask, ByteBuffer& data, Player con
     }
     if (changesMask[96])
     {
+        if (ClassicOpcodes::IsBuild70425OrLater())
+        {
+            if (changesMask[233])
+            {
+                data << int32(ClassicPetSpellBonusDamage);
+            }
+            if (changesMask[234])
+            {
+                data << float(ClassicPetHitChanceModifier);
+            }
+            if (changesMask[235])
+            {
+                data << float(ClassicPetCritPercentage);
+            }
+            if (changesMask[236])
+            {
+                data << float(ClassicPetSpellCritPercentage);
+            }
+        }
         if (changesMask[97])
         {
             data << int32(RangedAttackPower);
@@ -2312,6 +2341,10 @@ void UnitData::ClearChangesMask()
     Base::ClearChangesMask(ClassicComboTarget);
     Base::ClearChangesMask(ClassicTrainingPointsUsed);
     Base::ClearChangesMask(ClassicTrainingPointsTotal);
+    Base::ClearChangesMask(ClassicPetSpellBonusDamage);
+    Base::ClearChangesMask(ClassicPetHitChanceModifier);
+    Base::ClearChangesMask(ClassicPetCritPercentage);
+    Base::ClearChangesMask(ClassicPetSpellCritPercentage);
     Base::ClearChangesMask(AssistActionData);
     Base::ClearChangesMask(Power);
     Base::ClearChangesMask(MaxPower);

@@ -1092,6 +1092,11 @@ bool WorldSession::TryHandleMisnumberedAccountData(WorldPacket const& packet)
     if (!upload.PlayerGuid.IsEmpty() && !upload.PlayerGuid.IsPlayer())
         return false;
 
+    // counts as an upload: this message was not counted yet
+    WorldPacket upload2(CMSG_UPDATE_ACCOUNT_DATA);
+    if (!AntiDOS.EvaluateOpcode(upload2, GameTime::GetGameTime()))
+        return true;
+
     std::string inflated(upload.Size, '\0');
     uLongf realSize = upload.Size;
     if (uncompress(reinterpret_cast<Bytef*>(inflated.data()), &realSize, upload.CompressedData.data(), upload.CompressedData.size()) != Z_OK
@@ -1379,7 +1384,8 @@ void WorldSession::HandleAddonRegisteredPrefixesOpcode(WorldPackets::Chat::ChatR
     bool const announceCombatNameplates = GetClientBuild() >= 70532 && GetPlayer() &&
         !advstd::ranges::contains(_registeredAddonPrefixes, Player::CombatNameplatePrefix) &&
         advstd::ranges::contains(packet.Prefixes, Player::CombatNameplatePrefix);
-    _registeredAddonPrefixes.insert(_registeredAddonPrefixes.end(), packet.Prefixes.begin(), packet.Prefixes.end());
+    if (_registeredAddonPrefixes.size() <= WorldPackets::Chat::ChatRegisterAddonPrefixes::MAX_PREFIXES)     // over it nothing is filtered
+        _registeredAddonPrefixes.insert(_registeredAddonPrefixes.end(), packet.Prefixes.begin(), packet.Prefixes.end());
     _filterAddonMessages = _registeredAddonPrefixes.size() <= WorldPackets::Chat::ChatRegisterAddonPrefixes::MAX_PREFIXES;
     if (advstd::ranges::contains(packet.Prefixes, Player::CombatNameplatePrefix))
         TC_LOG_INFO("server.combatplates", "[combat_plates] {}: prefix registered (build {}, {} prefixes, filter {}), READY {}", GetPlayerInfo(),
@@ -1693,6 +1699,64 @@ void WorldSession::InvalidateRBACData()
     _RBACData = nullptr;
 }
 
+// answered from the database or with a lot of work. The client asks for the shop's purchase list up to 17 times a second (live capture)
+static bool IsExpensiveRequest(uint32 opcode)
+{
+    switch (opcode)
+    {
+        case CMSG_BATTLE_PAY_CONFIRM_PURCHASE_RESPONSE:
+        case CMSG_BATTLE_PAY_DISTRIBUTION_ASSIGN_TO_TARGET:
+        case CMSG_BATTLE_PAY_DISTRIBUTION_ASSIGN_VAS:
+        case CMSG_BATTLE_PAY_GET_PRODUCT_LIST:
+        case CMSG_BATTLE_PAY_GET_PURCHASE_LIST:
+        case CMSG_BATTLE_PAY_START_PURCHASE:
+        case CMSG_BATTLE_PAY_START_VAS_PURCHASE:
+        case CMSG_CLUB_FINDER_APPLICATION_RESPONSE:
+        case CMSG_CLUB_FINDER_GET_APPLICANTS_LIST:
+        case CMSG_CLUB_FINDER_POST:
+        case CMSG_CLUB_FINDER_REQUEST_CLUBS_DATA:
+        case CMSG_CLUB_FINDER_REQUEST_CLUBS_LIST:
+        case CMSG_CLUB_FINDER_REQUEST_MEMBERSHIP_TO_CLUB:
+        case CMSG_CLUB_FINDER_REQUEST_PENDING_CLUBS_LIST:
+        case CMSG_CLUB_FINDER_REQUEST_SUBSCRIBED_CLUB_POSTING_IDS:
+        case CMSG_CLUB_FINDER_RESPOND_TO_APPLICANT:
+        case CMSG_GENERATE_SSO_TOKEN:
+        case CMSG_GET_LAST_CATALOG_FETCH:
+        case CMSG_GET_VAS_ACCOUNT_CHARACTER_LIST:
+        case CMSG_GET_VAS_TRANSFER_TARGET_REALM_LIST:
+        case CMSG_GM_TICKET_GET_SYSTEM_STATUS:
+        case CMSG_LFG_LIST_JOIN:
+        case CMSG_LFG_LIST_SEARCH:
+        case CMSG_LFG_LIST_UPDATE_REQUEST:
+        case CMSG_RECENT_ALLY_REQUEST_DATA:
+        case CMSG_RECENT_ALLY_SET_NOTE:
+        case CMSG_SHOW_TRADE_SKILL:
+        case CMSG_SORT_ACCOUNT_BANK_BAGS:
+        case CMSG_SORT_BAGS:
+        case CMSG_SORT_BANK_BAGS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// each of these puts a window, a line or a sound on other players' screens: more than anyone can click in a second only spams them
+static bool IsShownToOthers(uint32 opcode)
+{
+    switch (opcode)
+    {
+        case CMSG_CAN_DUEL:
+        case CMSG_INITIATE_TRADE:
+        case CMSG_OFFER_PETITION:
+        case CMSG_PARTY_INVITE:
+        case CMSG_RANDOM_ROLL:
+        case CMSG_SEND_TEXT_EMOTE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool WorldSession::DosProtection::EvaluateOpcode(WorldPacket& p, time_t time) const
 {
     uint32 maxPacketCounterAllowed = GetMaxPacketCounterAllowed(p.GetOpcode());
@@ -1716,11 +1780,13 @@ bool WorldSession::DosProtection::EvaluateOpcode(WorldPacket& p, time_t time) co
     // item it cannot take. At a high frame rate with a few such items that still passes any fixed limit (Discord 11-22: 148 fps,
     // three "can't carry any more" items, kicked). Every one of those requests only earns an error answer, so the extra ones are
     // dropped for the rest of the second instead of kicking a player who did nothing wrong.
-    if (p.GetOpcode() == CMSG_LOOT_ITEM)
+    // The same for requests that each cost database statements or a lot of work, but that a player can send in a quick row.
+    if (p.GetOpcode() == CMSG_LOOT_ITEM || IsExpensiveRequest(p.GetOpcode()) || IsShownToOthers(p.GetOpcode()))
     {
         if (packetCounter.amountCounter == maxPacketCounterAllowed + 1)
-            TC_LOG_DEBUG("network", "AntiDOS: Account {}, Character: {}, more than {} CMSG_LOOT_ITEM this second, the rest are dropped",
-                Session->GetAccountId(), Session->GetPlayerName(), maxPacketCounterAllowed);
+            TC_LOG_DEBUG("network", "AntiDOS: Account {}, Character: {}, more than {} {} this second, the rest are dropped",
+                Session->GetAccountId(), Session->GetPlayerName(), maxPacketCounterAllowed,
+                opcodeTable[static_cast<OpcodeClient>(p.GetOpcode())]->Name);
         return false;
     }
 
@@ -1815,7 +1881,6 @@ uint32 WorldSession::DosProtection::GetMaxPacketCounterAllowed(uint32 opcode) co
         case CMSG_DELETE_EQUIPMENT_SET:                 //   0               1.5
         case CMSG_DISMISS_CRITTER:                      //   0               1.5
         case CMSG_REPOP_REQUEST:                        //   0               1.5
-        case CMSG_PARTY_INVITE:                         //   0               1.5
         case CMSG_PARTY_INVITE_RESPONSE:                //   0               1.5
         case CMSG_PARTY_UNINVITE:                       //   0               1.5
         case CMSG_LEAVE_GROUP:                          //   0               1.5
@@ -1828,7 +1893,6 @@ uint32 WorldSession::DosProtection::GetMaxPacketCounterAllowed(uint32 opcode) co
         case CMSG_GUILD_EVENT_LOG_QUERY:                //   0               2.5
         case CMSG_QUEST_GIVER_STATUS_MULTIPLE_QUERY:    //   0               2.5
         case CMSG_BEGIN_TRADE:                          //   0               2.5
-        case CMSG_INITIATE_TRADE:                       //   0               3
         case CMSG_CHAT_ADDON_MESSAGE:                   //   0               3.5
         case CMSG_CHAT_ADDON_MESSAGE_TARGETED:          //   0               3.5
         case CMSG_CHAT_MESSAGE_AFK:                     //   0               3.5
@@ -1846,7 +1910,6 @@ uint32 WorldSession::DosProtection::GetMaxPacketCounterAllowed(uint32 opcode) co
         case CMSG_INSPECT:                              //   0               3.5
         case CMSG_AREA_SPIRIT_HEALER_QUERY:             // not profiled
         case CMSG_STAND_STATE_CHANGE:                   // not profiled
-        case CMSG_RANDOM_ROLL:                          // not profiled
         case CMSG_TIME_SYNC_RESPONSE:                   // not profiled
         case CMSG_MOVE_FORCE_RUN_SPEED_CHANGE_ACK:      // not profiled
         case CMSG_MOVE_FORCE_SWIM_SPEED_CHANGE_ACK:     // not profiled
@@ -1871,6 +1934,23 @@ uint32 WorldSession::DosProtection::GetMaxPacketCounterAllowed(uint32 opcode) co
         case CMSG_LOOT_ITEM:
         {
             maxPacketCounterAllowed = 600;
+            break;
+        }
+
+        // Shown to other players at once (see IsShownToOthers). An add-on that invites a whole raid sends 39 in one go.
+        case CMSG_PARTY_INVITE:                         //   0               1.5
+        {
+            maxPacketCounterAllowed = 40;
+            break;
+        }
+
+        case CMSG_CAN_DUEL:                             // not profiled
+        case CMSG_INITIATE_TRADE:                       //   0               3
+        case CMSG_OFFER_PETITION:                       // not profiled
+        case CMSG_RANDOM_ROLL:                          // not profiled
+        case CMSG_SEND_TEXT_EMOTE:                      // not profiled
+        {
+            maxPacketCounterAllowed = 10;
             break;
         }
 
@@ -2009,7 +2089,7 @@ uint32 WorldSession::DosProtection::GetMaxPacketCounterAllowed(uint32 opcode) co
         }
         default:
         {
-            maxPacketCounterAllowed = 100;
+            maxPacketCounterAllowed = IsExpensiveRequest(opcode) ? 30 : 100;
             break;
         }
     }

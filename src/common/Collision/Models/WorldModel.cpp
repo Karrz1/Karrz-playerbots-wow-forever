@@ -251,9 +251,11 @@ namespace VMAP
         {
             if (liquid->iTilesX && liquid->iTilesY)
             {
-                uint32 size = (liquid->iTilesX + 1) * (liquid->iTilesY + 1);
-                liquid->iHeight = new float[size];
-                if (fread(liquid->iHeight, sizeof(float), size, rf) == size)
+                uint64 const heightCount = (uint64(liquid->iTilesX) + 1) * (uint64(liquid->iTilesY) + 1);
+                uint32 size = uint32(heightCount);
+                if (size == heightCount && fitsInFile(rf, heightCount, sizeof(float)))
+                    liquid->iHeight = new float[size];
+                if (liquid->iHeight && fread(liquid->iHeight, sizeof(float), size, rf) == size)
                 {
                     size = liquid->iTilesX * liquid->iTilesY;
                     liquid->iFlags = new uint8[size];
@@ -367,6 +369,7 @@ namespace VMAP
         if (result && fread(&count, sizeof(uint32), 1, rf) != 1) result = false;
         if (!count) // models without (collision) geometry end here, unsure if they are useful
             return result;
+        if (result && !fitsInFile(rf, count, sizeof(Vector3))) result = false;
         if (result) vertices.resize(count);
         if (result && fread(&vertices[0], sizeof(Vector3), count, rf) != count) result = false;
 
@@ -374,8 +377,12 @@ namespace VMAP
         if (result && !readChunk(rf, chunk, "TRIM", 4)) result = false;
         if (result && fread(&chunkSize, sizeof(uint32), 1, rf) != 1) result = false;
         if (result && fread(&count, sizeof(uint32), 1, rf) != 1) result = false;
+        if (result && !fitsInFile(rf, count, sizeof(MeshTriangle))) result = false;
         if (result) triangles.resize(count);
-        if (result && fread(&triangles[0], sizeof(MeshTriangle), count, rf) != count) result = false;
+        if (result && fread(triangles.data(), sizeof(MeshTriangle), count, rf) != count) result = false;
+        for (std::size_t i = 0; i < triangles.size() && result; ++i)
+            if (triangles[i].idx0 >= vertices.size() || triangles[i].idx1 >= vertices.size() || triangles[i].idx2 >= vertices.size())
+                result = false;
 
         // read mesh BIH
         if (result && !readChunk(rf, chunk, "MBIH", 4)) result = false;
@@ -600,7 +607,8 @@ namespace VMAP
             if (result) result = groupTree.writeToFile(wf);
         }
 
-        fclose(wf);
+        if (fclose(wf) != 0)    // the last part is written here, a full disk can show only now
+            result = false;
         return result;
     }
 
@@ -634,6 +642,8 @@ namespace VMAP
             //if (fread(&chunkSize, sizeof(uint32), 1, rf) != 1) result = false;
 
             if (result && fread(&count, sizeof(uint32), 1, rf) != 1) result = false;
+            // a group model takes far more than its first field, but that is enough to turn down a wrong count
+            if (result && !fitsInFile(rf, count, sizeof(G3D::AABox))) result = false;
             if (result) groupModels.resize(count);
             //if (result && fread(&groupModels[0], sizeof(GroupModel), count, rf) != count) result = false;
             for (uint32 i = 0; i < count && result; ++i)

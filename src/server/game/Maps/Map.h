@@ -558,6 +558,8 @@ class TC_GAME_API Map : public GridRefManager<NGridType>
 
         void SaveRespawnTime(SpawnObjectType type, ObjectGuid::LowType spawnId, uint32 entry, time_t respawnTime, uint32 gridId, CharacterDatabaseTransaction dbTrans = nullptr, bool startup = false);
         void SaveRespawnInfoDB(RespawnInfo const& info, CharacterDatabaseTransaction dbTrans = nullptr);
+        void SaveAllRespawnInfosDB(CharacterDatabaseTransaction dbTrans);
+        void KeepCreatureSpawnsDead(std::unordered_set<ObjectGuid::LowType> const& spawnIds, CharacterDatabaseTransaction dbTrans);
         void LoadRespawnTimes();
         void DeleteRespawnTimes() { UnloadAllRespawnInfos(); DeleteRespawnTimesInDB(); }
         void DeleteRespawnTimesInDB();
@@ -966,11 +968,15 @@ class TC_GAME_API InstanceMap : public Map
         void TrySetOwningGroup(Group* group);
 
         std::string GetDebugInfo() const override;
+
+        // a raid creature killed while the raid has no lockout yet (Creature::setDeathState)
+        void NoteCreatureKilledBeforeLockout(ObjectGuid::LowType spawnId) { i_creaturesKilledBeforeLockout.insert(spawnId); }
     private:
         void BindPlayerOnEntry(Player* player);
 
         Optional<SystemTimePoint> i_instanceExpireEvent;
         bool i_respawnsPersisted = false; // a real player is bound to this raid instance, dead creatures stay dead until the lockout resets
+        std::unordered_set<ObjectGuid::LowType> i_creaturesKilledBeforeLockout; // kept dead by the first boss kill
         bool i_dungeonProgressRestored = false; // Instance.KeepDungeonProgress, see IsDungeonProgressRestored
         InstanceScript* i_data;
         std::string i_savedData; // instance save payload handed to the load hook, emptied once the hook ran

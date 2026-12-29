@@ -78,7 +78,9 @@ struct WMODoodadData
 {
     std::vector<WMO::MODS> Sets;
     std::unique_ptr<char[]> Paths;
+    uint32 PathsSize = 0;
     std::unique_ptr<uint32[]> FileDataIds;
+    uint32 FileDataIdsCount = 0;
     std::vector<WMO::MODD> Spawns;
     std::unordered_set<uint16> References;
 };
@@ -168,11 +170,13 @@ public:
     int16 parentOrFirstChildSplitGroupIndex;
     int16 nextSplitChildGroupIndex;
 
+    uint32 nIndices = 0;    // number of values in MOVX
     int moba_size;
     int LiquEx_size;
     unsigned int nVertices; // number when loaded
     int nTriangles; // number when loaded
     uint32 liquflags;
+    bool damaged = false;   // left out, the other groups of the building stay
 
     std::vector<uint16> DoodadReferences;
 
@@ -182,6 +186,8 @@ public:
     ~WMOGroup();
 
     bool open(WMORoot* rootWMO);
+    /// The chunks are only used together: false when one is missing, too short or points outside another one
+    bool HasValidTriangles() const;
     // Existing API: returns number of collision triangles written.
     // If roadFlagsOut is non-null, fills it with one byte per collision
     // triangle (0 = not road, 1 = road material per WMORoot bitmap).

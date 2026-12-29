@@ -22,6 +22,7 @@
 #include "DB2Stores.h"
 #include "Errors.h"
 #include "GameTime.h"
+#include "Group.h"
 #include "Log.h"
 #include "Map.h" // for TransferAbortReason
 #include "MapManager.h"
@@ -144,8 +145,22 @@ void InstanceLockMgr::Load()
             // Mark instance id as being used
             sMapMgr->RegisterInstanceId(instanceId);
 
+            // A lock saved for a map or difficulty the game tables do not have now: the MapDifficulty rows of a raid locked by a
+            // TACT key the extraction did not know (Hyjal Summit 2981 and The Barrow Deeps 3052 when the key download failed,
+            // ysy0312 2026-12-21). MapDb2Entries asserts on it, and the server stopped at every start. The row is kept: once the
+            // tables are extracted with the key, the lockout is read again with its expiry and progress.
+            MapEntry const* mapEntry = sMapStore.LookupEntry(mapId);
+            MapDifficultyEntry const* mapDifficulty = sDB2Manager.GetMapDifficultyData(mapId, difficulty);
+            if (!mapEntry || !mapDifficulty)
+            {
+                TC_LOG_ERROR("instance.locks", "Instance lock of player {} for map {} difficulty {} (instance {}) not loaded: the game tables have no {} "
+                    "for it (a record locked by an encryption key the extraction did not have?). Extract the dbc folder again.",
+                    playerGuid.ToString(), mapId, uint32(difficulty), instanceId, mapEntry ? "MapDifficulty row" : "Map row");
+                continue;
+            }
+
             InstanceLock* instanceLock;
-            if (MapDb2Entries{ mapId, difficulty }.IsInstanceIdBound())
+            if (MapDb2Entries{ mapEntry, mapDifficulty }.IsInstanceIdBound())
             {
                 auto sharedDataItr = instanceLockDataById.find(instanceId);
                 if (sharedDataItr == instanceLockDataById.end())
@@ -781,9 +796,21 @@ std::vector<uint32> InstanceLockMgr::ForgetUnloadedDungeonProgress(ObjectGuid co
     std::vector<uint32> forgottenMaps;
     for (auto const& [mapId, instanceId] : owned)
     {
-        // a loaded instance is reset (or refused) by the normal reset path
-        if (sMapMgr->FindMap(mapId, instanceId))
-            continue;
+        // The normal reset path sees only the maps the group owns or the player's session remembers. A copy left by an earlier group
+        // or login session stays loaded for Instance.UnloadDelay and every re-entry restarts that timer, so it could never be reset
+        //: reset it here when nobody is inside and no group of others holds it. A kept map that stays is skipped.
+        if (Map* map = sMapMgr->FindMap(mapId, instanceId))
+        {
+            InstanceMap* instanceMap = map->ToInstanceMap();
+            if (!instanceMap || instanceMap->HavePlayers())
+                continue;
+
+            if (Group const* owner = instanceMap->GetOwningGroup(); owner && !owner->IsMember(playerGuid))
+                continue;
+
+            if (instanceMap->Reset(InstanceResetMethod::Manual) != InstanceResetResult::Success)
+                continue;
+        }
 
         DeleteDungeonProgress(mapId, instanceId);
         forgottenMaps.push_back(mapId);

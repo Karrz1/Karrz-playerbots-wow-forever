@@ -238,7 +238,8 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
             Item* item = player->GetItemByGuid(att.ItemGUID);
 
             // prevent sending bag with items (cheat: can be placed in bag after adding equipped empty bag to mail)
-            if (!item)
+            // GetItemByGuid also finds bank items: those can only be sent at the bank
+            if (!item || (Player::IsBankPos(item->GetPos()) && !CanUseBank()))
             {
                 player->SendMailResult(0, MAIL_SEND, MAIL_ERR_MAIL_ATTACHMENT_INVALID);
                 return;
@@ -393,7 +394,9 @@ void WorldSession::HandleMailMarkAsRead(WorldPackets::Mail::MailMarkAsRead& mark
 
     Player* player = _player;
     Mail* m = player->GetMail(markAsRead.MailID);
-    if (m && m->state != MAIL_STATE_DELETED)
+    // a letter already read is not counted again: each extra mark lowered the unread count, and the new-mail icon went out
+    // while unread letters were still waiting (cMaNGOS 4aed062)
+    if (m && m->state != MAIL_STATE_DELETED && !(m->checked & MAIL_CHECK_MASK_READ))
     {
         if (player->unReadMails)
             --player->unReadMails;
@@ -426,6 +429,10 @@ void WorldSession::HandleMailDelete(WorldPackets::Mail::MailDelete& mailDelete)
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         player->_SaveMail(trans);
         CharacterDatabase.CommitTransaction(trans);
+
+        // a letter deleted (or auto-deleted once emptied) before it was read left the unread count up, so the new-mail icon
+        // stayed on with nothing new in the box (cMaNGOS 4aed062)
+        player->UpdateNextMailTimeAndUnreads();
     }
     player->SendMailResult(mailDelete.MailID, MAIL_DELETED, MAIL_OK);
 }
@@ -454,6 +461,7 @@ void WorldSession::HandleMailReturnToSender(WorldPackets::Mail::MailReturnToSend
     trans->Append(stmt);
 
     player->RemoveMail(returnToSender.MailID);
+    player->UpdateNextMailTimeAndUnreads();                 // an unread letter sent back no longer counts as new mail
 
     // only return mail if the player exists (and delete if not existing)
     if (m->messageType == MAIL_NORMAL && m->sender)

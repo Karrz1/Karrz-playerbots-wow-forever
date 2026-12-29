@@ -381,7 +381,8 @@ namespace Road::AdtTexture
             std::vector<uint32> out;
             std::size_t count = size / sizeof(uint32);
             out.resize(count);
-            std::memcpy(out.data(), body, count * sizeof(uint32));
+            if (count)
+                std::memcpy(out.data(), body, count * sizeof(uint32));
             return out;
         }
     }

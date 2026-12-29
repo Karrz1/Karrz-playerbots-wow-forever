@@ -17,6 +17,7 @@
 
 #include "SpellInfo.h"
 #include "Battleground.h"
+#include "ClassicDiminish.h"
 #include "Config.h"
 #include "Containers.h"
 #include "Corpse.h"
@@ -553,6 +554,8 @@ static ClassicSpellValue::Value const* GetClassicValue(WorldObject const* caster
         return nullptr;
     spellId = sSpellMgr->GetClassicValueSpellId(spellId);     // a Forever copy of a legacy spell takes the legacy spell's row
     if (!ClassicSpellValue::AppliesToSpell(spellId))
+        return nullptr;
+    if (ClassicSpellValue::IsForCreaturesOnly(spellId) && caster->GetAffectingPlayer())
         return nullptr;
     return sSpellMgr->GetClassicSpellValue(spellId, effectIndex);
 }
@@ -1613,6 +1616,8 @@ SpellInfo::SpellInfo(SpellNameEntry const* spellName, ::Difficulty difficulty, S
         RequiresSpellFocus = _castreq->RequiresSpellFocus;
         FacingCasterFlags = _castreq->FacingCasterFlags;
         RequiredAreasID = _castreq->RequiredAreasID;
+        MinFactionID = _castreq->MinFactionID;
+        MinReputation = _castreq->MinReputation;
     }
 
     // SpellCategoriesEntry
@@ -1625,6 +1630,7 @@ SpellInfo::SpellInfo(SpellNameEntry const* spellName, ::Difficulty difficulty, S
         DmgClass = _categories->DefenseType;
         PreventionType = _categories->PreventionType;
         ChargeCategoryId = _categories->ChargeCategory;
+        DiminishType = _categories->DiminishType;
     }
 
     // SpellClassOptionsEntry
@@ -2417,6 +2423,15 @@ SpellCastResult SpellInfo::CheckLocation(uint32 map_id, uint32 zone_id, uint32 a
             return SPELL_FAILED_NOT_IN_BATTLEGROUND;
     }
 
+    // Classic 1.60: "Not in Instances" (campfires, Field Medicine / Iron Stomach / Play Dead "Ineffective in dungeons, raids, and
+    // battlegrounds") was not checked at all, so a campfire could be lit in a dungeon and those perks stayed on there
+    if (HasAttribute(SPELL_ATTR11_NOT_USABLE_IN_INSTANCES))
+    {
+        MapEntry const* mapEntry = sMapStore.LookupEntry(map_id);
+        if (!mapEntry || mapEntry->Instanceable())
+            return SPELL_FAILED_NOT_HERE;
+    }
+
     // DB base check (if non empty then must fit at least single for allow)
     SpellAreaMapBounds saBounds = sSpellMgr->GetSpellAreaMapBounds(Id);
     if (saBounds.first != saBounds.second)
@@ -2674,6 +2689,10 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
         else
             return SPELL_FAILED_BAD_TARGETS;
     }
+
+    // Mind Soothe and Soothe Animal: "Only affects targets level 40 (55, 70) or lower"
+    if (MaxTargetLevel && unitTarget->GetLevelForTarget(caster) > MaxTargetLevel)
+        return SPELL_FAILED_HIGHLEVEL;
 
     // check GM mode and GM invisibility - only for player casts (npc casts are controlled by AI) and negative spells
     if (unitTarget != caster && (caster->GetAffectingPlayer() || !IsPositive()) && unitTarget->GetTypeId() == TYPEID_PLAYER)
@@ -3286,73 +3305,9 @@ void SpellInfo::_LoadSpellDiminishInfo()
         if (HasAura(SPELL_AURA_MOD_TAUNT))
             return DIMINISHING_TAUNT;
 
-        // Classic 1.60 (vanilla, VMaNGOS SpellEntry::GetDiminishingReturnsGroup): a few explicit spells, everything else by mechanic
-        switch (Id)
-        {
-            case 408: case 8643:                                        // Kidney Shot
-                return DIMINISHING_KIDNEY_SHOT;
-            case 2094:                                                  // Blind
-                return DIMINISHING_NONE;
-            case 3355: case 14308: case 14309:                          // Freezing Trap Effect
-                return DIMINISHING_FREEZE;
-            case 5782: case 6213: case 6215:                            // Fear
-            case 5484: case 17928:                                      // Howl of Terror
-            case 6358:                                                  // Seduction
-                return DIMINISHING_WARLOCK_FEAR;
-            case 1715: case 7372: case 7373:                            // Hamstring: duration limit only
-                return DIMINISHING_LIMITONLY;
-            case 8056: case 8058: case 10472: case 10473:               // Frost Shock: counts as a root
-                return DIMINISHING_ROOT;
-            case 7922:                                                  // Charge Stun
-            case 20253: case 20614: case 20615:                         // Intercept Stun
-                return DIMINISHING_STUN;
-            case 12355:                                                 // Impact
-            case 18093:                                                 // Pyroclasm
-            case 5530:                                                  // Mace Stun Effect
-            case 12798:                                                 // Revenge Stun
-            case 19410:                                                 // Improved Concussive Shot
-            case 15269:                                                 // Blackout
-            case 16922:                                                 // Starfire Stun
-            case 15283:                                                 // Stunning Blow (weapon proc)
-            case 56:                                                    // Stun (weapon proc)
-                return DIMINISHING_TRIGGER_STUN;
-            case 12494:                                                 // Frostbite
-            case 23694:                                                 // Improved Hamstring
-            case 19229:                                                 // Improved Wing Clip
-            case 19185:                                                 // Entrapment
-            case 19306: case 20909: case 20910:                         // Counterattack (WoW Forever launch notes 2026-11-03: proc roots diminish)
-                return DIMINISHING_TRIGGER_ROOT;
-            default:
-                break;
-        }
-
-        uint64 const mechanics = GetAllEffectsMechanicMask() | (Mechanic ? (UI64LIT(1) << Mechanic) : UI64LIT(0));
-        auto has = [mechanics](Mechanics m) { return (mechanics & (UI64LIT(1) << m)) != 0; };
-        if (has(MECHANIC_STUN))
-            return DIMINISHING_STUN;
-        if (has(MECHANIC_SLEEP))
-            return DIMINISHING_SLEEP;
-        if (has(MECHANIC_POLYMORPH))
-            return DIMINISHING_POLYMORPH;
-        if (has(MECHANIC_ROOT))
-            return DIMINISHING_ROOT;
-        if (has(MECHANIC_FEAR))
-            return DIMINISHING_FEAR;
-        if (has(MECHANIC_CHARM))
-            return DIMINISHING_CHARM;
-        if (has(MECHANIC_SILENCE))
-            return DIMINISHING_SILENCE;
-        if (has(MECHANIC_DISARM))
-            return DIMINISHING_DISARM;
-        if (has(MECHANIC_FREEZE))
-            return DIMINISHING_FREEZE;
-        if (has(MECHANIC_KNOCKOUT) || has(MECHANIC_SAPPED))
-            return DIMINISHING_KNOCKOUT;
-        if (has(MECHANIC_BANISH))
-            return DIMINISHING_BANISH;
-        if (has(MECHANIC_HORROR))
-            return DIMINISHING_HORROR;
-        return DIMINISHING_NONE;
+        // Classic 1.60: the client data names the category (ClassicDiminish.h)
+        if (Id)
+            return ClassicDiminish::GroupOf(Id, DiminishType);
 
         // retail TrinityCore groups (not used in Classic)
         switch (Id)
@@ -4867,7 +4822,7 @@ SpellInfo const* SpellInfo::GetAuraRankForLevel(uint8 level) const
     if (!needRankSelection)
         return this;
 
-    for (SpellInfo const* nextSpellInfo = this; nextSpellInfo != nullptr; nextSpellInfo = nextSpellInfo->GetPrevRankSpell())
+    for (SpellInfo const* nextSpellInfo = this; nextSpellInfo != nullptr; nextSpellInfo = nextSpellInfo->ChainEntry ? nextSpellInfo->GetPrevRankSpell() : sSpellMgr->GetClassicBuffPrevRank(nextSpellInfo->Id))
     {
         // if found appropriate level
         if (uint32(level + 10) >= nextSpellInfo->SpellLevel)

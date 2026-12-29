@@ -56,6 +56,9 @@ enum ClassicZulGurubData : uint32
     CLASSIC_ZG_DATA_THEKAL_COND_CAN_REZ   = 20, // 1: "Thekal Encounter - Has Unit That Can Rez"
     CLASSIC_ZG_DATA_THEKAL_COND_NEEDS_REZ = 21, // 2: "Thekal Encounter - Has Unit That Needs Rez"
 
+    // TC only: 1 while this instance's Edge of Madness boss has been summoned and is not dead (saved, so a restart brings him back)
+    CLASSIC_ZG_TYPE_MADNESS_SUMMONED    = 22,
+
     CLASSIC_ZG_MAP_ID                   = 309,
     CLASSIC_ZG_ZONE_ID                  = 1977
 };
@@ -71,7 +74,9 @@ enum ClassicZulGurubBosses : uint32
     CLASSIC_ZG_BOSS_HAKKAR              = 5,
     CLASSIC_ZG_BOSS_JINDO               = 6,
     CLASSIC_ZG_BOSS_GAHZRANKA           = 7,
-    CLASSIC_ZG_MAX_BOSSES               = 8,
+    CLASSIC_ZG_BOSS_MANDOKIR            = 8,    // no VMaNGOS state; the client's DungeonEncounter 787
+    CLASSIC_ZG_BOSS_EDGE_OF_MADNESS     = 9,    // no VMaNGOS state; the client's DungeonEncounter 788, whichever boss rose
+    CLASSIC_ZG_MAX_BOSSES               = 10,
 
     CLASSIC_ZG_HIGH_PRIEST_COUNT        = 5
 };
@@ -110,5 +115,21 @@ enum ClassicZulGurubEntries : uint32
     // Gahz'ranka spawn: 20000000 + VMaNGOS creature guid 302411 (used when the creature object is not loaded)
     CLASSIC_ZG_GAHZRANKA_SPAWN_ID        = 20302411
 };
+
+enum ClassicZulGurubObjects : uint32
+{
+    CLASSIC_ZG_GO_GONG_OF_BETHEKK        = 180526
+};
+
+// Where the Edge of Madness boss rises (VMaNGOS's switched-off SpawnRandomBoss() spot)
+constexpr float CLASSIC_ZG_MADNESS_SPOT_X = -11901.45f;
+constexpr float CLASSIC_ZG_MADNESS_SPOT_Y = -1906.337f;
+constexpr float CLASSIC_ZG_MADNESS_SPOT_Z = 65.37f;
+
+class Creature;
+class Map;
+
+// classic_zulgurub_edge_of_madness.cpp: the Edge of Madness boss at his spot, with his ghost visual
+Creature* ClassicZgSummonMadnessBoss(Map* map, uint32 entry);
 
 #endif // CLASSIC_ZULGURUB_H

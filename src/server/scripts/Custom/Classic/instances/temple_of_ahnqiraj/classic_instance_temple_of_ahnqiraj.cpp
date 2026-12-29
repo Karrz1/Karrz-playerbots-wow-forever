@@ -262,7 +262,6 @@ public:
         using CThunStomachList = std::vector<std::pair<ObjectGuid, StomachTimers>>;
 
         explicit classic_instance_temple_of_ahnqiraj_InstanceScript(InstanceMap* map) : ClassicTempleOfAhnQirajInstanceScript(map),
-            m_uiBugTrioDeathCount(0),
             m_twinsIntroDialogue(this, ClassicAQ40TwinsIntroDialogue),
             m_twinsIntroStartedOrDone(false),
             m_twinsDeadDialogue(this, ClassicAQ40TwinsDeathDialogue),
@@ -282,7 +281,6 @@ public:
             LoadDungeonEncounterData(encounters);
         }
 
-        uint32 m_uiBugTrioDeathCount;
         GuidList m_lRoyalGuardGUIDList;
 
         Dialogue m_twinsIntroDialogue;
@@ -489,6 +487,15 @@ public:
             OnCreatureRespawn(pCreature);
         }
 
+        bool IsAnyOfBugTrioAlive() const
+        {
+            for (uint32 entry : { NPC_KRI, NPC_VEM, NPC_PRINCESS_YAUJ })
+                if (Creature const* bug = GetSingleCreatureFromStorage(entry))
+                    if (bug->IsAlive())
+                        return true;
+            return false;
+        }
+
         void SetData(uint32 uiType, uint32 uiData) override
         {
             switch (uiType)
@@ -500,15 +507,16 @@ public:
                 case TYPE_BUG_TRIO:
                     if (uiData == SPECIAL)
                     {
-                        ++m_uiBugTrioDeathCount;
-                        if (m_uiBugTrioDeathCount >= 3)
+                        // one of the three died: the fight is won once none of them is left
+                        if (!IsAnyOfBugTrioAlive())
                             SetData(TYPE_BUG_TRIO, DONE);
                         // don't store any special data
                         break;
                     }
-                    if (uiData == IN_PROGRESS)
-                        m_uiBugTrioDeathCount = 0;
                     SetBossState(uiType, EncounterState(uiData));
+                    // a dead one is gone for the week (its corpse is eaten): after a wipe it has to be brought back, the fight is all three
+                    if (uiData == FAIL && GetBossState(uiType) != DONE)
+                        ClassicRespawnDeadSpawns(instance, { NPC_KRI, NPC_VEM, NPC_PRINCESS_YAUJ });
                     break;
                 case TYPE_SARTURA:
                 {

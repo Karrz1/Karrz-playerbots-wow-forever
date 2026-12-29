@@ -100,6 +100,13 @@ target_compile_definitions(trinity-compile-option-interface
 
 message(STATUS "MSVC: Disabled POSIX warnings")
 
+# Since Visual Studio 2022 17.10 std::mutex has a constexpr constructor that msvcp140.dll older than 14.40 does not understand:
+# the first lock of such a mutex reads a null pointer inside msvcp140.dll (0xC0000005). Not every PC has a newer runtime, so keep
+# the constructor every version of the runtime accepts.
+target_compile_definitions(trinity-compile-option-interface
+  INTERFACE
+    _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+
 # Ignore specific warnings
 target_compile_options(trinity-compile-option-interface
   INTERFACE

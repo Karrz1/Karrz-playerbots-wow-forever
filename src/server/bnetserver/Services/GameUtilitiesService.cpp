@@ -158,6 +158,10 @@ uint32 GameUtilities::GetLastCharPlayed(Session const* session,
     if (!subRegion || !std::holds_alternative<std::string>(*subRegion))
         return ERROR_UTIL_SERVER_UNKNOWN_REALM;
 
+    // the game account is chosen by Command_RealmListTicketRequest_v1, which the client sends first
+    if (!session->GetGameAccountInfo())
+        return ERROR_UTIL_SERVER_INVALID_IDENTITY_ARGS;
+
     // Classic (1.60+): with a ruleset picked (Param_ContentSetIDFilter = its season) the answer must be that ruleset's realm, and the last
     // character played there. The client always asks for the super realm sub-region (70-1-70), so look the character up by that realm.
     LastPlayedCharacterInfo const* lastPlayerChar = session->GetLastPlayedCharacter(std::get<std::string>(*subRegion));
@@ -262,7 +266,7 @@ uint32 GameUtilities::GetRealmListTicket(Session* session,
 
     ClientBuild::VariantId clientBuildVariant = { };
     Optional<std::array<uint8, 32>> clientSecret;
-    if (Variant const* clientInfo = FindParamValue(params, "Param_ClientInfo"))
+    if (Variant const* clientInfo = FindParamValue(params, "Param_ClientInfo"); clientInfo && std::holds_alternative<std::vector<uint8>>(*clientInfo))
     {
         std::string_view json = { reinterpret_cast<char const*>(std::get<std::vector<uint8>>(*clientInfo).data()), std::get<std::vector<uint8>>(*clientInfo).size() };
         ::JSON::RealmList::RealmListTicketClientInformation data;
@@ -305,6 +309,9 @@ uint32 GameUtilities::GetRealmList(Session const* session,
     std::vector<std::pair<std::string_view, Variant>>& params,
     std::vector<std::pair<std::string_view, Variant>>& responseValues)
 {
+    if (!session->GetGameAccountInfo())
+        return ERROR_UTIL_SERVER_INVALID_IDENTITY_ARGS;
+
     std::string subRegionId;
     if (Variant const* subRegion = FindParamValue(params, "Command_RealmListRequest_v1"); subRegion && std::holds_alternative<std::string>(*subRegion))
         subRegionId = std::get<std::string>(*subRegion);
@@ -340,6 +347,9 @@ uint32 GameUtilities::JoinRealm(Session const* session,
     Variant const* realmAddress = FindParamValue(params, "Param_RealmAddress");
     if (!realmAddress || !std::holds_alternative<uint64>(*realmAddress))
         return ERROR_UTIL_SERVER_UNKNOWN_REALM;
+
+    if (!session->GetGameAccountInfo())
+        return ERROR_UTIL_SERVER_INVALID_IDENTITY_ARGS;
 
     RealmJoinResult result = sRealmList->JoinRealm(std::get<uint64>(*realmAddress), session->GetBuild(), session->GetBuildVariant(),
         session->GetRemoteIpAddress(), session->GetClientSecret(), GetLocaleByName(session->GetLocale()), session->GetOS(),

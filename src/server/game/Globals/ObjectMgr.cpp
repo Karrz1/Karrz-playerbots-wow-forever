@@ -80,6 +80,8 @@
 #include <G3D/g3dmath.h>
 #include <limits>
 #include <numeric>
+#include <mutex>
+#include <unordered_set>
 
 ScriptMapMap sEventScripts;
 
@@ -731,6 +733,29 @@ void ObjectMgr::LoadCreatureClassicLevels()
     }
 
     TC_LOG_INFO("server.loading", ">> Loaded {} classic summon spell levels in {} ms", _spellClassicSummonLevelOffsetStore.size(), GetMSTimeDiffToNow(oldMSTime));
+
+    // Classic 1.60: creatures that call their friends from further away than the core's one call at the pull (VMaNGOS
+    // call_for_help_range: the town guards call every guard within 30 yards), see Creature::Update
+    oldMSTime = getMSTime();
+    _creatureClassicCallForHelpStore.clear();
+
+    //                                        0      1
+    if (QueryResult calls = WorldDatabase.Query("SELECT entry, call_for_help_range FROM creature_classic_call_for_help"))
+    {
+        do
+        {
+            Field* fields = calls->Fetch();
+            uint32 entry = fields[0].GetUInt32();
+            float range = fields[1].GetFloat();
+            if (!GetCreatureTemplate(entry) || range <= 0.0f)
+                continue;
+
+            _creatureClassicCallForHelpStore[entry] = range;
+        } while (calls->NextRow());
+    }
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} classic creature call for help ranges in {} ms", _creatureClassicCallForHelpStore.size(),
+        GetMSTimeDiffToNow(oldMSTime));
 }
 
 std::pair<uint8, uint8> const* ObjectMgr::GetCreatureClassicLevel(uint32 entry) const
@@ -826,6 +851,12 @@ ObjectMgr::CreatureClassicMelee const* ObjectMgr::GetCreatureClassicMelee(uint32
 ClassicCreatureClassLevelStats const* ObjectMgr::GetCreatureClassicClassLevelStats(uint8 level, uint8 unitClass) const
 {
     return Trinity::Containers::MapGetValuePtr(_creatureClassicClassLevelStatsStore, MAKE_PAIR16(level, unitClass));
+}
+
+float ObjectMgr::GetCreatureClassicCallForHelpRange(uint32 entry) const
+{
+    auto itr = _creatureClassicCallForHelpStore.find(entry);
+    return itr != _creatureClassicCallForHelpStore.end() ? itr->second : 0.0f;
 }
 
 int8 const* ObjectMgr::GetSpellClassicSummonLevelOffset(uint32 spellId) const
@@ -3707,6 +3738,14 @@ void ObjectMgr::LoadItemTemplates()
         itemTemplate.RandomBonusListTemplateId = 0;
         itemTemplate.ItemSpecClassMask = 0;
         itemTemplate.QuestLogItemId = 0;
+        // Classic 1.60 (WoW Forever): the asking price of worn items without the gold-cost override flag follows the item level too, their
+        // own is a leftover (Darkspear Voodoo Seal 272059: 11 gold 84 silver in the data, 2 gold 35 silver 84 copper on live). 43 of 43
+        // such items of a live quartermaster cost this price (public Forever data).
+        bool standardPrice = false;
+        itemTemplate.ClassicBuyPrice = Item::GetBuyPrice(&itemTemplate, sparse->OverallQualityID, sparse->ItemLevel, standardPrice);
+        if (!standardPrice || !itemTemplate.ClassicBuyPrice)
+            itemTemplate.ClassicBuyPrice = sparse->BuyPrice;
+        itemTemplate.ClassicSellPrice = Item::GetSellPrice(&itemTemplate, sparse->OverallQualityID, sparse->ItemLevel);
         itemTemplate.ClassicMinDamage = 0.0f;
         itemTemplate.ClassicMaxDamage = 0.0f;
 
@@ -5244,7 +5283,7 @@ void ObjectMgr::LoadQuests()
             }
         }
 
-        if (qinfo->_flags & QUEST_FLAGS_WEEKLY)
+        if (qinfo->IsWeekly())
         {
             if (!(qinfo->_specialFlags & QUEST_SPECIAL_FLAGS_REPEATABLE))
             {
@@ -6908,9 +6947,13 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
         m->COD            = fields[6].GetUInt64();
         m->checked        = fields[7].GetUInt32();
         m->mailTemplateId = fields[8].GetInt16();
+        m->money          = fields[9].GetUInt64();
+
+        // one mail is returned or deleted as a whole: a crash halfway through left its items with the wrong owner
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
         // Delete or return mail
-        if (has_items)
+        if (has_items || m->money)
         {
             // read items from cache
             m->items.swap(itemsCache[m->messageID]);
@@ -6918,18 +6961,17 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
             // if it is mail from non-player, or if it's already return mail, it shouldn't be returned, but deleted
             if (m->messageType != MAIL_NORMAL || (m->checked & (MAIL_CHECK_MASK_COD_PAYMENT | MAIL_CHECK_MASK_RETURNED | MAIL_CHECK_MASK_NOT_RETURNABLE)))
             {
-                CharacterDatabaseTransaction nonTransactional(nullptr);
                 // mail open and then not returned
                 for (MailItemInfoVec::iterator itr2 = m->items.begin(); itr2 != m->items.end(); ++itr2)
                 {
-                    Item::DeleteFromDB(nonTransactional, itr2->item_guid);
-                    AzeriteItem::DeleteFromDB(nonTransactional, itr2->item_guid);
-                    AzeriteEmpoweredItem::DeleteFromDB(nonTransactional, itr2->item_guid);
+                    Item::DeleteFromDB(trans, itr2->item_guid);
+                    AzeriteItem::DeleteFromDB(trans, itr2->item_guid);
+                    AzeriteEmpoweredItem::DeleteFromDB(trans, itr2->item_guid);
                 }
 
                 stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_MAIL_ITEM_BY_ID);
                 stmt->setUInt64(0, m->messageID);
-                CharacterDatabase.Execute(stmt);
+                trans->Append(stmt);
             }
             else
             {
@@ -6941,20 +6983,21 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
                 stmt->setInt64 (3, curTime);
                 stmt->setUInt8 (4, uint8(MAIL_CHECK_MASK_RETURNED));
                 stmt->setUInt64(5, m->messageID);
-                CharacterDatabase.Execute(stmt);
+                trans->Append(stmt);
                 for (MailItemInfoVec::iterator itr2 = m->items.begin(); itr2 != m->items.end(); ++itr2)
                 {
                     // Update receiver in mail items for its proper delivery, and in instance_item for avoid lost item at sender delete
                     stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_MAIL_ITEM_RECEIVER);
                     stmt->setUInt64(0, m->sender);
                     stmt->setUInt64(1, itr2->item_guid);
-                    CharacterDatabase.Execute(stmt);
+                    trans->Append(stmt);
 
                     stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ITEM_OWNER);
                     stmt->setUInt64(0, m->sender);
                     stmt->setUInt64(1, itr2->item_guid);
-                    CharacterDatabase.Execute(stmt);
+                    trans->Append(stmt);
                 }
+                CharacterDatabase.CommitTransaction(trans);
                 delete m;
                 ++returnedCount;
                 continue;
@@ -6963,7 +7006,8 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_MAIL_BY_ID);
         stmt->setUInt64(0, m->messageID);
-        CharacterDatabase.Execute(stmt);
+        trans->Append(stmt);
+        CharacterDatabase.CommitTransaction(trans);
         delete m;
         ++deletedCount;
     }
@@ -8480,7 +8524,17 @@ int32 ObjectMgr::GetFishingBaseSkillLevel(AreaTableEntry const* areaEntry) const
     if (AreaTableEntry const* parentAreaEntry = sAreaTableStore.LookupEntry(areaEntry->ParentAreaID))
        return GetFishingBaseSkillLevel(parentAreaEntry);
 
-    TC_LOG_ERROR("sql.sql", "Fishable areaId {} is not properly defined in `skill_fishing_base_level`.", areaEntry->ID);
+    // Called on every fishing cast: tell about each area once, not on every cast (the log kept growing)
+    static std::mutex reportedLock;
+    static std::unordered_set<uint32> reportedAreas;
+    bool firstTime;
+    {
+        std::lock_guard<std::mutex> guard(reportedLock);
+        firstTime = reportedAreas.insert(areaEntry->ID).second;
+    }
+
+    if (firstTime)
+        TC_LOG_ERROR("sql.sql", "Fishable areaId {} is not properly defined in `skill_fishing_base_level` (zone skill 0 used; said once per area).", areaEntry->ID);
 
     return 0;
 }

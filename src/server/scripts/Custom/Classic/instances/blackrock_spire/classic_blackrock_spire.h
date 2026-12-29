@@ -66,6 +66,7 @@ namespace ClassicBlackrockSpire
         NPC_ROOKERY_GUARDIAN        = 10258,
         NPC_ROOKERY_HATCHER         = 10683,
         NPC_DRAKKISATH              = 10363,
+        NPC_CHROMATIC_ELITE_GUARD   = 10814,
         NPC_THE_BEAST               = 10430,
         NPC_CHROMATIC_WHELP         = 10442,                    // related to Gyth arena event
         NPC_CHROMATIC_DRAGON        = 10447,

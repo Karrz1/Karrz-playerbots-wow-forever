@@ -34,6 +34,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "TemporarySummon.h"
+#include "WorldSession.h"
 #include "classic_boss_pack.h"
 #include "classic_molten_core.h"
 #include "classic_script_text.h"
@@ -189,6 +190,16 @@ public:
             return data->id;
         }
 
+        // Majordomo and Ragnaros are summoned (runes, Majordomo's defeat, the Ragnaros event). TC deletes a summon when its grid
+        // unloads (GridUnload, GridCleanUpDelay 5 min with no player near), and VMaNGOS never had to deal with that: a raid that
+        // took longer than that from the last rune to the hall, or a corpse run after a Ragnaros wipe, came back to an empty
+        // room and nothing could bring the boss back. An active object keeps its grid loaded for as long as it exists.
+        static void KeepEventSummonLoaded(Creature* creature)
+        {
+            if (creature->IsSummon())
+                creature->setActive(true);
+        }
+
         // VMaNGOS AddObjectToRemoveList(): trash of a defeated boss disappears whenever it (re)spawns
         static void RemoveTrash(Creature* creature)
         {
@@ -227,9 +238,11 @@ public:
                     // TODO(classic): VMaNGOS OnCreatureRespawn also marked Majordomo DONE and removed him when he *respawned*;
                     // summoned creatures do not respawn in TC, so only the guid is tracked here.
                     m_uiMajorDomoGUID = pCreature->GetGUID();
+                    KeepEventSummonLoaded(pCreature);
                     break;
                 case CLASSIC_MC_NPC_RAGNAROS:
                     m_uiRagnarosGUID = pCreature->GetGUID();
+                    KeepEventSummonLoaded(pCreature);
                     break;
                 case CLASSIC_MC_NPC_FLAMEWAKER_PRIEST:
                     m_uiFlamewakerPriestGUID = pCreature->GetGUID();
@@ -452,11 +465,40 @@ public:
             }
         }
 
-        // Instance.MoltenCoreSkipRunes: Majordomo and Ragnaros are summoned creatures (not in the world data), put down once at the first
-        // update of an instance session far from the raid. A summoned creature in a grid nobody is near is unloaded with it and does not
-        // come back, so by the time the raid walked to his hall Majordomo was gone and nothing summoned him again (MC 2026-10-13: "why
-        // isn't Majordomo spawning"). Now each is put back while a player is within reach of his post, in a loaded grid, until he is dead.
-        void EnsureSkipRunesBosses(uint32 diff, bool skipRunes, bool ragReady)
+        bool AllRunesDoused() const
+        {
+            for (uint8 i = 0; i < 7; ++i)
+                if (RuneState(i) != DONE)
+                    return false;
+            return true;
+        }
+
+        // Majordomo after his defeat, waiting in Ragnaros' lair to be asked to summon him (VMaNGOS go_rune_MC "server crash" case)
+        static Creature* SummonDomoAtRagnaros(Player* player)
+        {
+            Creature* pMajorDomo = player->SummonCreature(CLASSIC_MC_NPC_MAJORDOMO, 847.103f, -816.153f, -229.775f, 4.344f, TEMPSUMMON_TIMED_DESPAWN,
+                Milliseconds(2 * HOUR * IN_MILLISECONDS));
+            if (pMajorDomo)
+            {
+                // VMaNGOS: UNIT_FIELD_FLAGS = PET_RENAME | IMMUNE_TO_PLAYER | IN_COMBAT
+                pMajorDomo->SetImmuneToPC(true);
+                pMajorDomo->SetFaction(CLASSIC_MC_FACTION_DOMO_FRIENDLY);
+                pMajorDomo->CombatStop();
+                pMajorDomo->ReplaceAllNpcFlags(UNIT_NPC_FLAG_GOSSIP);
+            }
+            return pMajorDomo;
+        }
+
+        // Majordomo and Ragnaros are summoned creatures (not in the world data). Each is put back while a player is within reach of
+        // his post, in a loaded grid, until Ragnaros is dead:
+        // - Majordomo in his hall once the seven runes are doused (or with Instance.MoltenCoreSkipRunes) and he is not beaten. The
+        //   doused runes are saved but the summon is not, so after a restart nothing called him again (VMaNGOS waited for a click on
+        //   a rune that was already used up). With MoltenCoreSkipRunes he was also lost to a grid unload (MC 2026-10-13: "why isn't
+        //   Majordomo spawning").
+        // - Majordomo in Ragnaros' lair, friendly with his summoning gossip, once he is beaten but Ragnaros is neither up nor dead
+        //   (a restart, or Ragnaros gone after his 2 hours).
+        // - Ragnaros himself with Instance.MoltenCoreRagnarosReady.
+        void EnsureEventBosses(uint32 diff, bool skipRunes, bool ragReady)
         {
             if (m_ensureTimer > diff)
             {
@@ -478,15 +520,28 @@ public:
                 return nullptr;
             };
 
-            if (skipRunes && GetBossState(CLASSIC_MC_TYPE_MAJORDOMO) != DONE && !instance->GetCreature(m_uiMajorDomoGUID))
+            bool const domoDone = GetBossState(CLASSIC_MC_TYPE_MAJORDOMO) == DONE;
+            bool const domoHere = instance->GetCreature(m_uiMajorDomoGUID) != nullptr;
+            bool const ragHere = instance->GetCreature(m_uiRagnarosGUID) != nullptr;
+
+            if (!domoDone && !domoHere && (skipRunes || AllRunesDoused()))
                 if (Player* player = nearPlayer({ 758.089f, -1176.71f }))
                 {
                     TC_LOG_INFO("scripts", "[MoltenCore] Majordomo Executus is not in instance {}, summoning him in his hall", instance->GetInstanceId());
+                    m_dataDomoSpawned = DONE;
                     player->SummonCreature(CLASSIC_MC_NPC_MAJORDOMO, 758.089f, -1176.71f, -118.640f, 3.12414f, TEMPSUMMON_MANUAL_DESPAWN,
                         Milliseconds(2 * HOUR * IN_MILLISECONDS));
                 }
 
-            if (ragReady && !instance->GetCreature(m_uiRagnarosGUID))
+            if (domoDone && !domoHere && !ragHere && !ragReady && GetBossState(CLASSIC_MC_TYPE_RAGNAROS) != IN_PROGRESS)
+                if (Player* player = nearPlayer({ 838.308f, -831.466f }))
+                {
+                    TC_LOG_INFO("scripts", "[MoltenCore] Majordomo Executus and Ragnaros are not in instance {}, Majordomo waits in the lair", instance->GetInstanceId());
+                    m_dataDomoSpawned = DONE;
+                    SummonDomoAtRagnaros(player);
+                }
+
+            if (ragReady && !ragHere)
                 if (Player* player = nearPlayer({ 838.308f, -831.466f }))
                     if (Creature* rag = player->SummonCreature(CLASSIC_MC_NPC_RAGNAROS, 838.308f, -831.466f, -232.185f, 2.19911f,
                             TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, Milliseconds(2 * HOUR * IN_MILLISECONDS)))
@@ -526,8 +581,8 @@ public:
                 if (m_skipRunes || m_ragReady)
                     RaiseBosses(firstPlayer, m_skipRunes, m_ragReady);
             }
-            else if (m_skipRunes || m_ragReady)
-                EnsureSkipRunesBosses(uiDiff, m_skipRunes, m_ragReady);
+            else
+                EnsureEventBosses(uiDiff, m_skipRunes, m_ragReady);
 
             for (ObjectGuid& guid : m_GOUseGuidList)
             {
@@ -657,8 +712,54 @@ struct classic_go_rune_MC : public GameObjectAI
     }
 };
 
+// 3528 Molten Core - Window Entrance, 3529 Molten Core - Window Lava Entrance (the window from Blackrock Mountain into the Core).
+// In VMaNGOS the window takes only players who are attuned (areatrigger_teleport 3528 required_condition 7850: Attunement to the
+// Core 7487 or 7848 rewarded); the way in through Blackrock Depths (2886) stays open to everyone. The teleport rows were taken over
+// without that condition, so anyone could walk through the window. 3529 has the same target and is held to the same rule. The
+// Instance.IgnoreAttunement switch lets everyone through, as it does for the access_requirement attunements.
+enum ClassicMcWindow : uint32
+{
+    CLASSIC_MC_QUEST_ATTUNEMENT_TO_THE_CORE_A   = 7487,
+    CLASSIC_MC_QUEST_ATTUNEMENT_TO_THE_CORE_B   = 7848
+};
+
+class classic_at_molten_core_window : public AreaTriggerScript
+{
+    // The game's own message for this window in each client language (VMaNGOS locales_areatrigger 3528).
+    static constexpr std::array<char const*, TOTAL_LOCALES> WindowText =
+    {
+        "You must be attuned and in a raid group to enter.",
+        "선행 퀘스트를 마치고 공격대에 참여해야만 진입할 수 있습니다.",
+        "Pour entrer, vous devez être en harmonie et dans un groupe de raid.",
+        "Ihr müsst abgestimmt sein und einer Schlachtgruppe angehören, um eintreten zu könnnen.",
+        "你必须完成前置任务，并且在一个团队中才能进入。",
+        "你一定要調整好並處於一個團隊隊伍才能進入。",
+        "Para entrar, debes estar armonizado y formar parte de una banda.",
+        "Debes estar armonizado y formar parte de una banda para entrar.",
+        "Сюда допускаются только подготовленные участники рейдовых групп.",
+    };
+
+public:
+    classic_at_molten_core_window() : AreaTriggerScript("classic_at_molten_core_window") { }
+
+    bool OnTrigger(Player* player, AreaTriggerEntry const* /*areaTrigger*/) override
+    {
+        if (player->IsGameMaster() || sWorld->getBoolConfig(CONFIG_INSTANCE_IGNORE_ATTUNEMENT))
+            return false;
+
+        if (player->GetQuestRewardStatus(CLASSIC_MC_QUEST_ATTUNEMENT_TO_THE_CORE_A) || player->GetQuestRewardStatus(CLASSIC_MC_QUEST_ATTUNEMENT_TO_THE_CORE_B))
+            return false;
+
+        LocaleConstant locale = player->GetSession()->GetSessionDbLocaleIndex();
+        char const* text = (locale < TOTAL_LOCALES && WindowText[locale]) ? WindowText[locale] : WindowText[LOCALE_enUS];
+        player->GetSession()->SendNotification("%s", text);
+        return true; // no teleport
+    }
+};
+
 void AddSC_classic_instance_molten_core()
 {
     new classic_instance_molten_core();
     RegisterGameObjectAI(classic_go_rune_MC);
+    new classic_at_molten_core_window();
 }

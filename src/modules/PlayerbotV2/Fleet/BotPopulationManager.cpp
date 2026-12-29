@@ -939,7 +939,7 @@ static uint32 DropDuplicateGearCopies(Player* p)
         if (t->GetClass() == ITEM_CLASS_WEAPON && t->GetSubClass() == ITEM_SUBCLASS_WEAPON_THROWN)
             return;
         if (t->HasFlag(ITEM_FLAG_HAS_LOOT) || it->IsNotEmptyBag() || it->IsInTrade() || it->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) ||
-            it->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+            it->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT) || it->GetEnchantmentId(IMBUE_ENCHANTMENT_SLOT))
             return;
         if (kept[it->GetEntry()]++ >= 1)
             extra.push_back(it);

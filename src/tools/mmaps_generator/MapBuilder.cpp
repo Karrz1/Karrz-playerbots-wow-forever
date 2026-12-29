@@ -25,7 +25,9 @@
 #include "PathCommon.h"
 #include "StringConvert.h"
 #include "StringFormat.h"
+#include "ToolStatus.h"
 #include <boost/filesystem/directory.hpp>
+#include <boost/filesystem/operations.hpp>
 #include <filesystem>
 #include <mutex>
 
@@ -61,6 +63,16 @@ namespace MMAP
         ++m_mapBuilder->m_totalTilesProcessed;
     }
 
+    void MapTileBuilder::OnTileFailed(uint32 mapID, uint32 tileX, uint32 tileY, std::string_view reason)
+    {
+        Trinity::ToolStatus::SkipFile(Trinity::StringFormat("pathfinding tile {:04}_{:02}_{:02}", mapID, tileX, tileY), reason);
+    }
+
+    void MapTileBuilder::OnFileWriteFailed(std::string const& fileName)
+    {
+        Trinity::ToolStatus::StopWriteFailed(fileName);
+    }
+
     MapBuilder::MapBuilder(boost::filesystem::path const& inputDirectory, boost::filesystem::path const& outputDirectory,
         Optional<float> maxWalkableAngle, Optional<float> maxWalkableAngleNotSteep, bool skipLiquid,
         bool skipContinents, bool skipJunkMaps, bool skipBattlegrounds,
@@ -78,8 +90,7 @@ namespace MMAP
         m_bigBaseUnit        (bigBaseUnit),
         m_mapid              (mapid),
         m_totalTiles         (0u),
-        m_totalTilesProcessed(0u),
-        _cancelationToken    (false)
+        m_totalTilesProcessed(0u)
     {
 
         // At least 1 thread is needed
@@ -93,8 +104,6 @@ namespace MMAP
     /**************************************************************************/
     MapBuilder::~MapBuilder()
     {
-        _cancelationToken = true;
-
         _queue.Cancel();
 
         m_tileBuilders.clear();
@@ -165,6 +174,8 @@ namespace MMAP
                     continue;
 
                 std::string fileName = fileItr->path().filename().string();
+                if (fileName.length() < std::size("0000_00_00.vmtile") - 1)
+                    continue;
 
                 uint32 tileX = Trinity::StringTo<uint32>(std::string_view(fileName).substr(5, 2)).value_or(0);
                 uint32 tileY = Trinity::StringTo<uint32>(std::string_view(fileName).substr(8, 2)).value_or(0);
@@ -231,20 +242,28 @@ namespace MMAP
         {
             TileInfo tileInfo;
 
-            m_mapBuilder->_queue.WaitAndPop(tileInfo);
-
-            if (m_mapBuilder->_cancelationToken)
+            if (!m_mapBuilder->_queue.WaitAndPop(tileInfo))
                 return;
 
             dtNavMesh* navMesh = dtAllocNavMesh();
-            if (!navMesh->init(&tileInfo.m_navMeshParams))
+            if (!navMesh || dtStatusFailed(navMesh->init(&tileInfo.m_navMeshParams)))
             {
-                TC_LOG_ERROR("maps.mmapgen", "[Map {:04}] Failed creating navmesh for tile {},{} !", tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY);
+                OnTileFailed(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, "its navigation mesh could not be created");
+                OnTileDone();
                 dtFreeNavMesh(navMesh);
-                return;
+                continue;
             }
 
-            buildTile(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, navMesh);
+            Trinity::ToolStatus::CurrentFile currentFile(Trinity::StringFormat("pathfinding tile {:04}_{:02}_{:02}", tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY));
+            try
+            {
+                buildTile(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, navMesh);
+            }
+            catch (std::exception const& e)
+            {
+                OnTileFailed(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, e.what());
+                OnTileDone();
+            }
 
             dtFreeNavMesh(navMesh);
         }
@@ -293,8 +312,6 @@ namespace MMAP
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         }
-
-        _cancelationToken = true;
 
         _queue.Cancel();
 
@@ -375,8 +392,6 @@ namespace MMAP
         tileBuilder.buildTile(mapID, tileX, tileY, navMesh);
         dtFreeNavMesh(navMesh);
 
-        _cancelationToken = true;
-
         _queue.Cancel();
     }
 
@@ -423,11 +438,11 @@ namespace MMAP
     {
         // if map has a parent we use that to generate dtNavMeshParams - worldserver will load all missing tiles from that map
         int32 navMeshParamsMapId = mapID;
-        int32 parentMapId = sMapStore[mapID].ParentMapID;
+        int32 parentMapId = GetParentMapId(mapID);
         while (parentMapId != -1)
         {
             navMeshParamsMapId = parentMapId;
-            parentMapId = sMapStore[parentMapId].ParentMapID;
+            parentMapId = GetParentMapId(parentMapId);
         }
 
         std::span<uint32 const> tiles = getTileList(navMeshParamsMapId);
@@ -477,22 +492,16 @@ namespace MMAP
 
         navMesh = dtAllocNavMesh();
         TC_LOG_INFO("maps.mmapgen", "[Map {:04}] Creating navMesh...", mapID);
-        if (!navMesh->init(&fileHeader.params))
+        if (!navMesh || dtStatusFailed(navMesh->init(&fileHeader.params)))
         {
-            TC_LOG_ERROR("maps.mmapgen", "[Map {:04}] Failed creating navmesh!", mapID);
+            dtFreeNavMesh(navMesh);
+            navMesh = nullptr;
             return;
         }
 
         std::string fileName = Trinity::StringFormat("{}/mmaps/{:04}.mmap", m_outputDirectory.generic_string(), mapID);
 
-        auto file = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(fileName.c_str(), "wb"));
-        if (!file)
-        {
-            dtFreeNavMesh(navMesh);
-            navMesh = nullptr;
-            TC_LOG_ERROR("maps.mmapgen", "{}: [Map {:04}] Failed to open {} for writing!\n", strerror(errno), mapID, fileName);
-            return;
-        }
+        Trinity::ToolStatus::OutputFile file(fileName);
 
         std::vector<OffMeshData> offMeshConnections;
         std::ranges::copy_if(m_offMeshConnections, std::back_inserter(offMeshConnections), [mapID](OffMeshData const& offMeshData) { return offMeshData.MapId == mapID; });
@@ -515,7 +524,7 @@ namespace MMAP
                 if (static_cast<uint32>(parentMapId) == mapID)
                     return false;
 
-                parentMapId = sMapStore[parentMapId].ParentMapID;
+                parentMapId = GetParentMapId(parentMapId);
 
             } while (parentMapId != -1);
 
@@ -606,6 +615,11 @@ namespace MMAP
             return false;
 
         if (header.mmapVersion != MMAP_VERSION)
+            return false;
+
+        // written only in part (crash or full disk while it was written)
+        boost::system::error_code sizeError;
+        if (boost::filesystem::file_size(fileName, sizeError) != sizeof(MmapTileHeader) + uint64(header.size) || sizeError)
             return false;
 
         // Road-aware mmaps Phase 1/2: invalidate this tile if its .road

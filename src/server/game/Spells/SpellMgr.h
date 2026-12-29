@@ -671,6 +671,7 @@ class TC_GAME_API SpellMgr
 
         // Spell Ranks table
         SpellChainNode const* GetSpellChainNode(uint32 spell_id) const;
+        SpellInfo const* GetClassicBuffPrevRank(uint32 spellId) const;  // for class buffs without a rank chain in the client data
         uint32 GetFirstSpellInChain(uint32 spell_id) const;
         uint32 GetLastSpellInChain(uint32 spell_id) const;
         uint32 GetNextSpellInChain(uint32 spell_id) const;
@@ -797,6 +798,7 @@ class TC_GAME_API SpellMgr
         // Loading data at server startup
         void UnloadSpellInfoChains();
         void LoadSpellRanks();
+        void LoadClassicBuffRanks();                        // must be after LoadSpellRanks and LoadSpellInfoSpellSpecificAndAuraState
         void LoadSpellRequired();
         void LoadSpellLearnSkills();
         void LoadSpellLearnSpells();
@@ -827,6 +829,8 @@ class TC_GAME_API SpellMgr
         void LoadClassicSpellCosts();                       // must be after LoadSpellInfoStore
         void LoadForeverSpellApShares();                    // must be after LoadSpellInfoStore (table forever_spell_ap_share)
         void LoadForeverVanillaAoe();                       // after LoadClassicSpellCosts; Forever.VanillaAoE tooltips
+        void LoadForeverVanillaPermafrost();                // before LoadSpellInfoStore; Forever.VanillaPermafrost overrides
+        void LoadForeverVanillaConeOfCold();                // optional vanilla Cone of Cold control effects
         void LoadClassicCrateBundles();                     // must be after LoadSpellInfoStore and LoadItemTemplates
         void LoadClassicVersusBonus();                      // must be after LoadSpellInfoStore and LoadSpellProcs (tables spell_versus_bonus, creature_versus_group)
         void LoadSpellInfoSpellSpecificAndAuraState();
@@ -838,6 +842,7 @@ class TC_GAME_API SpellMgr
     private:
         SpellDifficultySearcherMap mSpellDifficultySearcherMap;
         SpellChainMap              mSpellChains;
+        std::unordered_map<uint32, SpellInfo const*> mClassicBuffPrevRank;
         SpellsRequiringSpellMap    mSpellsReqSpell;
         SpellRequiredMap           mSpellReq;
         SpellLearnSkillMap         mSpellLearnSkills;

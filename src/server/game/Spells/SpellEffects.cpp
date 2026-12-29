@@ -1863,9 +1863,9 @@ void Spell::EffectSummonChangeItem()
     if (!pNewItem)
         return;
 
-    for (uint8 j = PERM_ENCHANTMENT_SLOT; j <= TEMP_ENCHANTMENT_SLOT; ++j)
-        if (m_CastItem->GetEnchantmentId(EnchantmentSlot(j)))
-            pNewItem->SetEnchantment(EnchantmentSlot(j), m_CastItem->GetEnchantmentId(EnchantmentSlot(j)), m_CastItem->GetEnchantmentDuration(EnchantmentSlot(j)), m_CastItem->GetEnchantmentCharges(EnchantmentSlot(j)));
+    for (EnchantmentSlot j : { PERM_ENCHANTMENT_SLOT, TEMP_ENCHANTMENT_SLOT, IMBUE_ENCHANTMENT_SLOT })
+        if (m_CastItem->GetEnchantmentId(j))
+            pNewItem->SetEnchantment(j, m_CastItem->GetEnchantmentId(j), m_CastItem->GetEnchantmentDuration(j), m_CastItem->GetEnchantmentCharges(j));
 
     if (*m_CastItem->m_itemData->Durability < *m_CastItem->m_itemData->MaxDurability)
     {
@@ -2386,10 +2386,15 @@ void Spell::EffectPickPocket()
         if (uint32 lootid = creature->GetCreatureDifficulty()->PickPocketLootID)
             creature->m_loot->FillLoot(lootid, LootTemplates_Pickpocketing, player, true);
 
-        // Generate extra money for pick pocket loot
-        const uint32 a = urand(0, creature->GetLevel() / 2);
-        const uint32 b = urand(0, player->GetLevel() / 2);
-        creature->m_loot->gold = uint32(10 * (a + b) * sWorld->getRate(RATE_DROP_MONEY));
+        // Classic 1.60: the coins in a pocket follow the coins the creature drops when killed. 14 pockets picked on live at level 3 to 7 held
+        // 29 copper, about 65 % of what the corpses of the same four creatures hold (Efficient Games, CC BY 4.0). The old formula by level
+        // alone gave about 40 copper each there. It stays as the upper limit, and for creatures without coins of their own.
+        uint32 const levelLimit = 10 * std::max(creature->GetLevel() / 2 + player->GetLevel() / 2, 1);
+        CreatureDifficulty const* difficulty = creature->GetCreatureDifficulty();
+        uint32 coins = urand(0, levelLimit);
+        if (difficulty->GoldMax)
+            coins = std::min((urand(std::min(difficulty->GoldMin, difficulty->GoldMax), difficulty->GoldMax) * 65 + 99) / 100, levelLimit);
+        creature->m_loot->gold = uint32(coins * sWorld->getRate(RATE_DROP_MONEY));
 
         // Empty pockets (no item rolled and no money: often at low level, where both money rolls can be 0 and the Tirisfal Scarlets'
         // item chances add up to about 28%): an empty loot opens no window on the client, so the rogue saw nothing happen and the next
@@ -2739,13 +2744,17 @@ void Spell::EffectEnchantItemTmp()
             item_owner->GetName(), item_owner->GetSession()->GetAccountId());
     }
 
-    // remove old enchanting before applying new if equipped
-    item_owner->ApplyEnchantment(itemTarget, TEMP_ENCHANTMENT_SLOT, false);
+    // Classic 1.60 (live, slot 8 and slot 1): an imbue (poison, shaman imbue, firestone, spellstone) and a temporary enchant (stone,
+    // oil, lure) have their own slots and stay side by side; each replaces only the one in its own slot.
+    EnchantmentSlot const slot = effectInfo->IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2) ? IMBUE_ENCHANTMENT_SLOT : TEMP_ENCHANTMENT_SLOT;
 
-    itemTarget->SetEnchantment(TEMP_ENCHANTMENT_SLOT, enchant_id, duration * 1000, charges, m_caster->GetGUID());
+    // remove old enchanting before applying new if equipped
+    item_owner->ApplyEnchantment(itemTarget, slot, false);
+
+    itemTarget->SetEnchantment(slot, enchant_id, duration * 1000, charges, m_caster->GetGUID());
 
     // add new enchanting if equipped
-    item_owner->ApplyEnchantment(itemTarget, TEMP_ENCHANTMENT_SLOT, true);
+    item_owner->ApplyEnchantment(itemTarget, slot, true);
 }
 
 void Spell::EffectTameCreature()
@@ -3106,7 +3115,13 @@ void Spell::EffectThreat()
     if (!unitTarget->CanHaveThreatList())
         return;
 
-    unitTarget->GetThreatManager().AddThreat(unitCaster, effectValue, m_spellInfo, true);
+    // Classic 1.60 (WoW Forever): the caster's stance and threat auras raise it like damage threat: Sunder Armor rank 5's 206 and Demoralizing
+    // Shout's 47 at level 60 are 2.16 times that in Defensive Stance with Defiance 3 (wowsims/forever, MIT, docs/evidence EV-0211, EV-0220).
+    // Threat a spell takes away (Feint, Cower, Disengage) is not measured and stays the stated amount.
+    if (effectValue > 0)
+        unitTarget->GetThreatManager().AddFlatSpellThreat(unitCaster, effectValue, m_spellInfo);
+    else
+        unitTarget->GetThreatManager().AddThreat(unitCaster, effectValue, m_spellInfo, true);
 }
 
 void Spell::EffectHealMaxHealth()
@@ -3211,6 +3226,13 @@ void Spell::EffectSummonObjectWild()
 
     go->SetRespawnTime(duration > 0 ? duration/IN_MILLISECONDS : 0);
     go->SetSpellId(m_spellInfo->Id);
+
+    // Party-only spellcaster GOs (mage portals) check GetOwnerGUID() in GameObject::Use (thanks to iDarush, cbb9b05).
+    // Match EffectTransmitted: set owner GUID without Unit::AddGameObject so the portal survives
+    // if the mage zones through it first, while RemoveFromOwner() cleans it up safely on despawn.
+    if (go->GetGoType() == GAMEOBJECT_TYPE_SPELLCASTER)
+        if (Unit* unitCaster = GetUnitCasterForEffectHandlers())
+            go->SetOwnerGUID(unitCaster->GetGUID());
 
     ExecuteLogEffectSummonObject(effectInfo->Effect, go);
 
@@ -4650,6 +4672,16 @@ void Spell::EffectTransmitted()
         return;
     }
 
+    // helping with a ritual that is already there (GameObject::Use): channel at it, do not summon another one
+    if (goinfo->type == GAMEOBJECT_TYPE_RITUAL)
+    {
+        if (ObjectGuid const* helpedRitual = std::any_cast<ObjectGuid>(&m_customArg))
+        {
+            unitCaster->AddChannelObject(*helpedRitual);
+            return;
+        }
+    }
+
     float fx, fy, fz, fo;
 
     if (m_targets.HasDst())
@@ -4711,6 +4743,7 @@ void Spell::EffectTransmitted()
             if (unitCaster->GetTypeId() == TYPEID_PLAYER)
             {
                 go->AddUniqueUse(unitCaster->ToPlayer());
+                go->SetRitualTargetGUID(unitCaster->GetTarget());
                 unitCaster->AddGameObject(go);      // will be removed at spell cancel
             }
             break;
@@ -5323,15 +5356,9 @@ void Spell::SummonGuardian(SpellEffectInfo const* effect, uint32 entry, SummonPr
         if (!summon)
             return;
 
-        if (summon->IsGuardian())
-        {
-            // level of pet summoned using engineering item based at engineering skill level
-            if (m_CastItem && unitCaster->GetTypeId() == TYPEID_PLAYER)
-                if (ItemTemplate const* proto = m_CastItem->GetTemplate())
-                    if (proto->GetRequiredSkill() == SKILL_ENGINEERING)
-                        if (uint16 skill202 = unitCaster->ToPlayer()->GetSkillValue(SKILL_ENGINEERING))
-                            static_cast<Guardian*>(summon)->InitStatsForLevel(skill202 / 5);
-        }
+        // Classic 1.60 (WoW Forever live): an engineering item's guardian has its owner's level, not a fifth of the owner's engineering
+        // skill (vanilla and TBC): Battle Chickens of owners from level 37 to 60 were all at the owner's level, an Arcanite Dragonling
+        // too (wowsims/forever evidence EV-0241, EV-0270, Warcraft Logs). TempSummon::InitStats already gave the guardian that level.
 
         if (summon->HasUnitTypeMask(UNIT_MASK_MINION) && m_targets.HasDst())
             ((Minion*)summon)->SetFollowAngle(unitCaster->GetAbsoluteAngle(summon));

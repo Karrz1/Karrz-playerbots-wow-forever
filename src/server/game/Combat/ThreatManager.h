@@ -24,6 +24,7 @@
 #include "SharedDefines.h"
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -153,6 +154,9 @@ class TC_GAME_API ThreatManager
         void EvaluateSuppressed(bool canExpire = false);
         ///== AFFECT MY THREAT LIST ==
         void AddThreat(Unit* target, float amount, SpellInfo const* spell = nullptr, bool ignoreModifiers = false, bool ignoreRedirects = false);
+        // Threat a spell states as an amount of its own, beside its damage (Heroic Strike, Shield Slam, Sunder Armor): raised by target's stance,
+        // form and threat auras like damage threat, but not by the spell's damage multiplier (spell_threat.pctMod)
+        void AddFlatSpellThreat(Unit* target, float amount, SpellInfo const* spell);
         void ScaleThreat(Unit* target, float factor);
         // Modify target's threat by +percent%
         void ModifyThreatByPercent(Unit* target, float percent) { if (percent) ScaleThreat(target, 0.01f * (100.0f + percent)); }
@@ -180,7 +184,7 @@ class TC_GAME_API ThreatManager
         // what it says on the tin - call AddThreat on everything that's threatened by us with the specified params
         void ForwardThreatForAssistingMe(Unit* assistant, float baseAmount, SpellInfo const* spell = nullptr, bool ignoreModifiers = false);
         // delete all ThreatReferences with victim == owner
-        void RemoveMeFromThreatLists(bool (*unitFilter)(Unit const* otherUnit));
+        void RemoveMeFromThreatLists(std::function<bool(Unit const* otherUnit)> const& unitFilter);
         // re-calculates the temporary threat modifier from auras on myself
         void UpdateMyTempModifiers();
         // re-calculate SPELL_AURA_MOD_THREAT modifiers
@@ -211,7 +215,7 @@ class TC_GAME_API ThreatManager
 
         static const CompareThreatLessThan CompareThreat;
         static bool CompareReferencesLT(ThreatReference const* a, ThreatReference const* b, float aWeight);
-        static float CalculateModifiedThreat(float threat, Unit const* victim, SpellInfo const* spell);
+        static float CalculateModifiedThreat(float threat, Unit const* victim, SpellInfo const* spell, bool isDamageThreat = true);
 
         // send opcodes (all for my own threat list)
         void SendClearAllThreatToClients() const;

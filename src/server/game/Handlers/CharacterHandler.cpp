@@ -425,6 +425,10 @@ void WorldSession::HandleCharEnum(CharacterDatabaseQueryHolder const& holder)
     charEnum.IsDeletedCharacters = static_cast<EnumCharactersQueryHolder const&>(holder).IsDeletedCharacters();
     charEnum.ClassDisableMask = sWorld->getIntConfig(CONFIG_CHARACTER_CREATING_DISABLED_CLASSMASK);
 
+    // Classic 1.60 uses super districts: without this flag the client asks for the last played realm before it creates a character
+    // (TrinityCore 12.1.7, 6c52bcd5c6) and then stays on the creation screen; the player is already on the realm to create it on
+    charEnum.IsPreferredLocality = true;
+
     if (!charEnum.IsDeletedCharacters)
         _legitCharacters.clear();
 
@@ -1002,7 +1006,11 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
             return;
         }
     }
-    else if (ClassAvailability const* classExpansionRequirement = sObjectMgr->GetClassExpansionRequirementFallback(charCreate.CreateInfo->Class))
+    // Classic 1.60: the class fallback is only for a race that lists no classes at all. A race with a class list (the 56 pairs of the
+    // official realm, class_expansion_requirement) takes only the classes on it, so a crafted packet cannot make a Tauren Paladin.
+    else if (ClassAvailability const* classExpansionRequirement = std::ranges::none_of(sObjectMgr->GetRaceClassRequirements(),
+        [race = charCreate.CreateInfo->Race](RaceClassAvailability const& raceClasses) { return raceClasses.RaceID == race && !raceClasses.Classes.empty(); })
+        ? sObjectMgr->GetClassExpansionRequirementFallback(charCreate.CreateInfo->Class) : nullptr)
     {
         if (classExpansionRequirement->MinActiveExpansionLevel > GetExpansion() || classExpansionRequirement->AccountExpansionLevel > GetAccountExpansion())
         {
@@ -1512,11 +1520,11 @@ void WorldSession::HandleLoadScreenOpcode(WorldPackets::Character::LoadingScreen
     {
         DiscordChannel::OnLoadingScreenDone(_player);
 
-        // Key bindings (follow-up to #513): the client puts its Classic or Enhanced movement preset back over the player's bindings
-        // after every loading screen (a teleport, a portal, an instance or battleground), not only at login, and #513's fresh time
-        // was sent only at login. The same send once the loading screen is gone: SendAccountDataTimes gives the saved bindings a
-        // fresh time, the client downloads them and keeps them over the preset.
-        SendAccountDataTimes(_player->GetGUID(), ALL_ACCOUNT_DATA_CACHE_MASK);
+        // No account data times here. The official server sends them at the character list and once at login, never after a loading
+        // screen (live, 1 Dec 2026: none after three map changes). The client uploads its settings only at logout, so the
+        // server's copy is the one from the last logout: a fresh time sent here made the client download that older copy after every
+        // portal, boat or instance, which put back the key bindings and settings (one-bag mode) changed since login.
+        // The login send (#513) stays: at login the server's copy is the newest one.
 
         // Message of the day (worldserver.conf Motd, .server set motd), once per login, as system messages: the client shows those
         // (it showed nothing of SMSG_MOTD sent during the login)
@@ -2410,6 +2418,7 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
     _barberApplyMs = GameTime::GetGameTimeMS();
 
     _player->ModifyMoney(-cost);                     // it isn't free
+    _player->SaveSoon();
     _player->UpdateCriteria(CriteriaType::MoneySpentAtBarberShop, cost);
 
     Races const race = Races(_player->GetRace());

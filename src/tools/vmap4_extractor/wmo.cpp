@@ -22,6 +22,7 @@
 #include "cascfile.h"
 #include "Errors.h"
 #include "StringFormat.h"
+#include "ToolStatus.h"
 #include "Util.h"
 #include "VMapDefinitions.h"
 #include "vmapexport.h"
@@ -53,7 +54,7 @@ bool WMORoot::open()
     CASCFile f(CascStorage, filename.c_str());
     if(f.isEof ())
     {
-        printf("No such file.\n");
+        printf("Can't read WMO %s\n", filename.c_str());
         return false;
     }
 
@@ -67,13 +68,8 @@ bool WMORoot::open()
     std::vector<uint32> momtTexture1Offsets;
     std::vector<uint32> mdidFileDataIds;
 
-    while (!f.isEof())
+    while (f.readChunkHeader(fourcc, size))
     {
-        f.read(fourcc,4);
-        f.read(&size, 4);
-
-        std::ranges::reverse(fourcc);
-
         size_t nextpos = f.getPos() + size;
 
         if (!memcmp(fourcc, "MOHD", 4)) // header
@@ -95,13 +91,12 @@ bool WMORoot::open()
         else if (!memcmp(fourcc, "MODS", 4))
         {
             DoodadData.Sets.resize(size / sizeof(WMO::MODS));
-            f.read(DoodadData.Sets.data(), size);
+            f.read(DoodadData.Sets.data(), DoodadData.Sets.size() * sizeof(WMO::MODS));
         }
-        else if (!memcmp(fourcc, "MODN", 4))
+        else if (!memcmp(fourcc, "MODN", 4) && !DoodadData.FileDataIds)
         {
-            ASSERT(!DoodadData.FileDataIds);
-
-            DoodadData.Paths = std::make_unique<char[]>(size);
+            DoodadData.Paths = std::make_unique<char[]>(size + 1); // the last name ends with 0 even in a damaged file
+            DoodadData.PathsSize = size;
             f.read(DoodadData.Paths.get(), size);
             char* ptr = DoodadData.Paths.get();
             char* end = ptr + size;
@@ -117,13 +112,12 @@ bool WMORoot::open()
                     ValidDoodadNames.insert(doodadNameIndex);
             }
         }
-        else if (!memcmp(fourcc, "MODI", 4))
+        else if (!memcmp(fourcc, "MODI", 4) && !DoodadData.Paths)
         {
-            ASSERT(!DoodadData.Paths);
-
             uint32 fileDataIdCount = size / sizeof(uint32);
             DoodadData.FileDataIds = std::make_unique<uint32[]>(fileDataIdCount);
-            f.read(DoodadData.FileDataIds.get(), size);
+            DoodadData.FileDataIdsCount = fileDataIdCount;
+            f.read(DoodadData.FileDataIds.get(), fileDataIdCount * sizeof(uint32));
             for (uint32 i = 0; i < fileDataIdCount; ++i)
             {
                 if (!DoodadData.FileDataIds[i])
@@ -137,11 +131,11 @@ bool WMORoot::open()
         else if (!memcmp(fourcc, "MODD", 4))
         {
             DoodadData.Spawns.resize(size / sizeof(WMO::MODD));
-            f.read(DoodadData.Spawns.data(), size);
+            f.read(DoodadData.Spawns.data(), DoodadData.Spawns.size() * sizeof(WMO::MODD));
         }
         else if (!memcmp(fourcc, "MOGN", 4))
         {
-            GroupNames.resize(size);
+            GroupNames.resize(size + 1); // the last name ends with 0 even in a damaged file
             f.read(GroupNames.data(), size);
         }
         else if (!memcmp(fourcc, "GFID", 4))
@@ -160,7 +154,7 @@ bool WMORoot::open()
 
             //for (uint32 lod = 0; lod < lodCount; ++lod)
             //{
-                for (uint32 gp = 0; gp < nGroups; ++gp)
+                for (uint32 gp = 0; gp < std::min<uint32>(nGroups, size / sizeof(uint32)); ++gp)
                 {
                     uint32 fileDataId;
                     f.read(&fileDataId, 4);
@@ -212,7 +206,7 @@ bool WMORoot::open()
             // direct FileDataID per material. One uint32 per material.
             uint32 n = size / sizeof(uint32);
             mdidFileDataIds.assign(n, 0);
-            f.read(mdidFileDataIds.data(), size);
+            f.read(mdidFileDataIds.data(), n * sizeof(uint32));
         }
         /*
         else if (!memcmp(fourcc, "MOGI", 4))
@@ -237,7 +231,7 @@ bool WMORoot::open()
         {
         }
         */
-        f.seek((int)nextpos);
+        f.seek(nextpos);
     }
     f.close ();
 
@@ -306,16 +300,13 @@ bool WMOGroup::open(WMORoot* rootWMO)
     CASCFile f(CascStorage, filename.c_str());
     if(f.isEof ())
     {
-        printf("No such file.\n");
+        printf("Can't read WMO %s\n", filename.c_str());
         return false;
     }
     uint32 size;
     char fourcc[4] = { };
-    while (!f.isEof())
+    while (f.readChunkHeader(fourcc, size))
     {
-        f.read(fourcc,4);
-        f.read(&size, 4);
-        std::ranges::reverse(fourcc);
         if (!memcmp(fourcc, "MOGP", 4)) //size specified in MOGP chunk is all the other chunks combined, adjust to read MOGP-only
             size = 68;
 
@@ -362,24 +353,27 @@ bool WMOGroup::open(WMORoot* rootWMO)
         {
             MPY2 = std::make_unique<uint16[]>(size / 2);
             nTriangles = (int)size / 4;
-            f.read(MPY2.get(), size);
+            f.read(MPY2.get(), size / 2 * sizeof(uint16));
         }
         else if (!memcmp(fourcc, "MOVI", 4))
         {
             MOVX = std::make_unique<uint32[]>(size / 2);
+            nIndices = size / 2;
             std::unique_ptr<uint16[]> MOVI = std::make_unique<uint16[]>(size / 2);
-            f.read(MOVI.get(), size);
+            f.read(MOVI.get(), nIndices * sizeof(uint16));
             std::copy_n(MOVI.get(), size / 2, MOVX.get());
         }
         else if (!memcmp(fourcc, "MOVX", 4))
         {
             MOVX = std::make_unique<uint32[]>(size / 4);
-            f.read(MOVX.get(), size);
+            nIndices = size / 4;
+            f.read(MOVX.get(), nIndices * sizeof(uint32));
         }
         else if (!memcmp(fourcc, "MOVT", 4))
         {
+            delete[] MOVT;
             MOVT = new float[size / 4];
-            f.read(MOVT, size);
+            f.read(MOVT, size / 4 * sizeof(float));
             nVertices = (int)size / 12;
         }
         else if (!memcmp(fourcc, "MONR", 4))
@@ -390,9 +384,11 @@ bool WMOGroup::open(WMORoot* rootWMO)
         }
         else if (!memcmp(fourcc, "MOBA", 4))
         {
-            MOBA = new uint16[size / 2];
-            moba_size = size / 2;
-            f.read(MOBA, size);
+            // 12 values for each batch
+            delete[] MOBA;
+            moba_size = size / 2 / 12 * 12;
+            MOBA = new uint16[moba_size];
+            f.read(MOBA, moba_size * sizeof(uint16));
         }
         else if (!memcmp(fourcc, "MOBR", 4))
         {
@@ -402,18 +398,33 @@ bool WMOGroup::open(WMORoot* rootWMO)
             // ConvertToVMAPGroupWmo replays it rather than guessing from MOPY.
             nMOBR = size / static_cast<uint32>(sizeof(uint16));
             MOBR = std::make_unique<uint16[]>(nMOBR);
-            f.read(MOBR.get(), size);
+            f.read(MOBR.get(), nMOBR * sizeof(uint16));
         }
         else if (!memcmp(fourcc, "MODR", 4))
         {
             DoodadReferences.resize(size / sizeof(uint16));
-            f.read(DoodadReferences.data(), size);
+            f.read(DoodadReferences.data(), DoodadReferences.size() * sizeof(uint16));
         }
         else if (!memcmp(fourcc, "MLIQ", 4))
         {
             liquflags |= 1;
+            delete hlq;
+            delete[] LiquEx;
+            delete[] LiquBytes;
+            LiquEx = nullptr;
+            LiquBytes = nullptr;
             hlq = new WMOLiquidHeader();
             f.read(hlq, sizeof(WMOLiquidHeader));
+            constexpr int32 maxTiles = 4096;
+            // vmap4assembler has room for one height more than tiles in each direction
+            if (hlq->xtiles < 0 || hlq->ytiles < 0 || hlq->xtiles > maxTiles || hlq->ytiles > maxTiles
+                || hlq->xverts < 0 || hlq->yverts < 0 || hlq->xverts > maxTiles + 1 || hlq->yverts > maxTiles + 1
+                || hlq->xverts * hlq->yverts > (hlq->xtiles + 1) * (hlq->ytiles + 1)
+                || size_t(hlq->xverts * hlq->yverts) * sizeof(WMOLiquidVert) + size_t(hlq->xtiles * hlq->ytiles) > f.getSize() - f.getPos())
+            {
+                Trinity::ToolStatus::SkipFile(filename, "its liquid is outside the file");
+                return false;
+            }
             LiquEx_size = sizeof(WMOLiquidVert) * hlq->xverts * hlq->yverts;
             LiquEx = new WMOLiquidVert[hlq->xverts * hlq->yverts];
             f.read(LiquEx, LiquEx_size);
@@ -448,9 +459,31 @@ bool WMOGroup::open(WMORoot* rootWMO)
             }
             */
         }
-        f.seek((int)nextpos);
+        f.seek(nextpos);
     }
     f.close();
+    // a group that can't be used is left out (ShouldSkip); the other groups of the building stay
+    damaged = !HasValidTriangles();
+    return true;
+}
+
+bool WMOGroup::HasValidTriangles() const
+{
+    if (nTriangles && uint64(nTriangles) * 3 > nIndices)
+    {
+        Trinity::ToolStatus::SkipFile(filename, "it has fewer vertex numbers than its triangles need, this part of the building is left out");
+        return false;
+    }
+
+    for (int64 i = 0; i < int64(nTriangles) * 3; ++i)
+    {
+        if (MOVX[i] >= nVertices)
+        {
+            Trinity::ToolStatus::SkipFile(filename, "a triangle uses a vertex that is not there, this part of the building is left out");
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -495,54 +528,22 @@ int WMOGroup::ConvertToVMAPGroupWmo(FILE* output, bool preciseVectorData,
 
         uint32 nIdexes = nTriangles * 3;
 
-        if(fwrite("INDX",4, 1, output) != 1)
-        {
-            printf("Error while writing file nbraches ID");
-            exit(0);
-        }
+        fwrite("INDX",4, 1, output);
         int wsize = sizeof(uint32) + sizeof(unsigned short) * nIdexes;
-        if(fwrite(&wsize, sizeof(int), 1, output) != 1)
-        {
-            printf("Error while writing file wsize");
-            // no need to exit?
-        }
-        if(fwrite(&nIdexes, sizeof(uint32), 1, output) != 1)
-        {
-            printf("Error while writing file nIndexes");
-            exit(0);
-        }
+        fwrite(&wsize, sizeof(int), 1, output);
+        fwrite(&nIdexes, sizeof(uint32), 1, output);
         if(nIdexes >0)
         {
-            if (fwrite(MOVX.get(), sizeof(uint32), nIdexes, output) != nIdexes)
-            {
-                printf("Error while writing file indexarray");
-                exit(0);
-            }
+            fwrite(MOVX.get(), sizeof(uint32), nIdexes, output);
         }
 
-        if(fwrite("VERT",4, 1, output) != 1)
-        {
-            printf("Error while writing file nbraches ID");
-            exit(0);
-        }
+        fwrite("VERT",4, 1, output);
         wsize = sizeof(int) + sizeof(float) * 3 * nVertices;
-        if(fwrite(&wsize, sizeof(int), 1, output) != 1)
-        {
-            printf("Error while writing file wsize");
-            // no need to exit?
-        }
-        if(fwrite(&nVertices, sizeof(int), 1, output) != 1)
-        {
-            printf("Error while writing file nVertices");
-            exit(0);
-        }
+        fwrite(&wsize, sizeof(int), 1, output);
+        fwrite(&nVertices, sizeof(int), 1, output);
         if(nVertices >0)
         {
-            if(fwrite(MOVT, sizeof(float)*3, nVertices, output) != nVertices)
-            {
-                printf("Error while writing file vectors");
-                exit(0);
-            }
+            fwrite(MOVT, sizeof(float)*3, nVertices, output);
         }
 
         nColTriangles = nTriangles;
@@ -700,13 +701,10 @@ int WMOGroup::ConvertToVMAPGroupWmo(FILE* output, bool preciseVectorData,
 
         // write vertices
         uint32 VERT[] = {0x54524556u, nColVertices*3*static_cast<uint32>(sizeof(float))+4, nColVertices};// "VERT"
-        int check = 3*nColVertices;
         fwrite(VERT,4,3,output);
         for (uint32 i=0; i<nVertices; ++i)
             if(IndexRenum[i] >= 0)
-                check -= fwrite(MOVT+3*i, sizeof(float), 3, output);
-
-        ASSERT(check==0);
+                fwrite(MOVT+3*i, sizeof(float), 3, output);
     }
 
     //------LIQU------------------------
@@ -755,6 +753,9 @@ uint32 WMOGroup::GetLiquidTypeId(uint32 liquidTypeId)
 
 bool WMOGroup::ShouldSkip(WMORoot const* root) const
 {
+    if (damaged)
+        return true;
+
     // skip unreachable
     if (mogpFlags & 0x80)
         return true;
@@ -763,7 +764,7 @@ bool WMOGroup::ShouldSkip(WMORoot const* root) const
     if (mogpFlags & 0x4000000)
         return true;
 
-    if (groupName < std::ssize(root->GroupNames) && !strcmp(&root->GroupNames[groupName], "antiportal"))
+    if (groupName >= 0 && groupName < std::ssize(root->GroupNames) && !strcmp(&root->GroupNames[groupName], "antiportal"))
         return true;
 
     return false;

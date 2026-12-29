@@ -42,6 +42,7 @@
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "PoolMgr.h"
@@ -320,13 +321,14 @@ bool ForcedDespawnDelayEvent::Execute(uint64 /*e_time*/, uint32 /*p_time*/)
 
 Creature::Creature(bool isWorldObject) : Unit(isWorldObject), MapObject(), m_PlayerDamageReq(0), m_dontClearTapListOnEvade(false), _pickpocketLootRestore(0),
     m_corpseRemoveTime(0), m_respawnTime(0), m_respawnDelay(300), m_corpseDelay(60), m_ignoreCorpseDecayRatio(false), m_wanderDistance(0.0f),
-    m_boundaryCheckTime(2500), m_reactState(REACT_AGGRESSIVE),
+    m_boundaryCheckTime(2500), m_classicCallForHelpTimer(1000), m_reactState(REACT_AGGRESSIVE),
     m_defaultMovementType(IDLE_MOTION_TYPE), m_spawnId(UI64LIT(0)), m_equipmentId(0), m_originalEquipmentId(0),
     m_AlreadyCallAssistance(false), m_AlreadySearchedAssistance(false), m_cannotReachTarget(false), m_cannotReachTimer(0),
     m_meleeDamageSchoolMask(SPELL_SCHOOL_MASK_NORMAL), m_baseAttackPower(0), m_baseRangedAttackPower(0), m_originalEntry(0),
     m_homePosition(), m_transportHomePosition(), m_creatureInfo(nullptr), m_creatureData(nullptr), m_creatureDifficulty(nullptr), m_stringIds(),
     _waypointPathId(0), _currentWaypointNodeInfo(0, 0), m_formation(nullptr), m_triggerJustAppeared(true), m_respawnCompatibilityMode(false),
-    _aggroGracePeriodExpired(false), _lastDamagedTime(0), _regenerateHealth(true), _creatureImmunitiesId(0), _gossipMenuId(0), _sparringHealthPct(0)
+    _aggroGracePeriodExpired(false), _lastDamagedTime(0), _regenerateHealth(true), _creatureImmunitiesId(0), _gossipMenuId(0), _sparringHealthPct(0),
+    _lastManaUseTime(0)
 {
     m_regenTimer = CREATURE_REGEN_INTERVAL;
 
@@ -872,6 +874,9 @@ void Creature::Update(uint32 diff)
         }
         case ALIVE:
         {
+            // before Unit::Update: an evade ordered in the last tick starts its path home there, at the speed the creature has then
+            UpdateWoundedSlowdown();
+
             Unit::Update(diff);
 
             // creature can be dead after Unit::Update call
@@ -896,6 +901,21 @@ void Creature::Update(uint32 diff)
                     m_boundaryCheckTime = 2500;
                 } else
                     m_boundaryCheckTime -= diff;
+            }
+
+            // Classic 1.60 (VMaNGOS Creature::Update): a creature with a call for help range calls its friends in that range every
+            // second while its fight has drawn it more than 10 yards from home, so a town guard pulled away brings the guards nearby
+            if (!IsInEvadeMode() && IsEngaged() && !IsPet() && !IsCharmed())
+            {
+                if (diff >= m_classicCallForHelpTimer)
+                {
+                    m_classicCallForHelpTimer = 1000;
+                    if (float range = sObjectMgr->GetCreatureClassicCallForHelpRange(GetEntry()))
+                        if (!IsWithinDist3d(&m_homePosition, 10.0f))
+                            CallForHelp(range);
+                }
+                else
+                    m_classicCallForHelpTimer -= diff;
             }
 
             Unit::AIUpdateTick(diff);
@@ -1005,12 +1025,20 @@ void Creature::Regenerate(Powers power)
     }
     case POWER_MANA:
     {
-        // Combat and any controlled creature
-        if (IsInCombat() || GetCharmerOrOwnerGUID().IsEmpty())
+        // Combat and any controlled creature: the slow rate, and none for five seconds after paying mana. Out of combat a free creature
+        // gets a third of its mana per tick. Classic 1.60 (vanilla, as VMaNGOS Creature::RegenerateMana). Without the five second rule
+        // casters regenerated between every cast and never ran dry (Discord 12-21, Scourn); the old owner test was also inverted (IsEmpty),
+        // which gave free creatures the slow rate out of combat and controlled ones a third per tick
+        if (IsInCombat() || !GetCharmerOrOwnerGUID().IsEmpty())
         {
-            float ManaIncreaseRate = sWorld->getRate(RATE_POWER_MANA);
+            // WoW Forever: a demon in combat regains only its share of the warlock's intellect (effect 16 of its hidden scaling aura, added below;
+            // wowsims/forever, MIT, docs/evidence EV-0080: the pet pane shows exactly that share)
+            if (!IsUnderLastManaUseEffect() && !(IsInCombat() && IsPet() && HasAura(Pet::SPELL_FOREVER_WARLOCK_PET_SCALING)))
+            {
+                float ManaIncreaseRate = sWorld->getRate(RATE_POWER_MANA);
 
-            addvalue = uint32((27.0f / 5.0f + 17.0f) * ManaIncreaseRate);
+                addvalue = uint32((27.0f / 5.0f + 17.0f) * ManaIncreaseRate);
+            }
         }
         else
             addvalue = maxValue / 3;
@@ -1027,6 +1055,16 @@ void Creature::Regenerate(Powers power)
     addvalue += GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_POWER_REGEN, power) * (IsHunterPet() ? PET_FOCUS_REGEN_INTERVAL : CREATURE_REGEN_INTERVAL) / (5 * IN_MILLISECONDS);
 
     ModifyPower(power, int32(addvalue));
+}
+
+void Creature::SetLastManaUse()
+{
+    _lastManaUseTime = std::max<uint32>(GameTime::GetGameTimeMS(), 1);
+}
+
+bool Creature::IsUnderLastManaUseEffect() const
+{
+    return _lastManaUseTime && GameTime::GetGameTimeMS() - _lastManaUseTime < 5 * IN_MILLISECONDS;
 }
 
 void Creature::RegenerateHealth()
@@ -2375,9 +2413,15 @@ void Creature::setDeathState(DeathState s)
                 m_respawnTime = GameTime::GetGameTime() + respawnDelay;
         }
 
-        // Instance.PersistRaidTrash: inside a locked raid, killed spawns stay dead until the lockout resets
-        if (m_spawnId && !IsSummon() && m_respawnDelay && GetMap()->IsRaid() && GetMap()->PersistsRespawnTimes())
-            m_respawnTime = std::numeric_limits<time_t>::max();
+        // Instance.PersistRaidTrash: inside a locked raid, killed spawns stay dead until the lockout resets. A raid that has no
+        // lockout yet (no boss dead, Instance.BindOnEntry 0) notes the spawn, and the first boss kill keeps it dead from then on.
+        if (m_spawnId && !IsSummon() && m_respawnDelay && GetMap()->IsRaid())
+        {
+            if (GetMap()->PersistsRespawnTimes())
+                m_respawnTime = std::numeric_limits<time_t>::max();
+            else if (InstanceMap* instance = GetMap()->ToInstanceMap())
+                instance->NoteCreatureKilledBeforeLockout(m_spawnId);
+        }
 
         SaveRespawnTime();
 
@@ -2514,6 +2558,9 @@ void Creature::Respawn(bool force)
             uint32 poolid = GetCreatureData() ? GetCreatureData()->poolId : 0;
             if (poolid)
                 sPoolMgr->UpdatePool<Creature>(GetMap()->GetPoolData(), poolid, GetSpawnId());
+
+            if (CreatureGroup* formation = GetFormation())
+                formation->MemberRespawned(this);
         }
         UpdateObjectVisibility();
     }
@@ -2691,6 +2738,41 @@ bool Creature::IsElite() const
     return HasClassification(CreatureClassifications::Elite) || HasClassification(CreatureClassifications::RareElite);
 }
 
+// Wounded creatures run slower (vanilla, as VMaNGOS has it): 70 % of their run speed under 16 % health, 60 % under 11 %, 50 % under 6 %.
+// Not pets, guardians or other minions, not bosses (CREATURE_TYPE_FLAG_BOSS_MOB) and not creatures with
+// CREATURE_STATIC_FLAG_2_NO_WOUNDED_SLOWDOWN; never while evading, so a wounded creature walks home at its own pace.
+float Creature::GetWoundedSpeedRate() const
+{
+    switch (_woundedSlowdownBand)
+    {
+        case 1: return 0.7f;
+        case 2: return 0.6f;
+        case 3: return 0.5f;
+        default: return 1.0f;
+    }
+}
+
+void Creature::UpdateWoundedSlowdown()
+{
+    uint8 band = 0;
+    if (sWorld->getBoolConfig(CONFIG_CREATURE_WOUNDED_SLOWDOWN) && IsAlive() && !IsInEvadeMode() && !HasUnitTypeMask(UNIT_MASK_MINION)
+        && !IsControlledByPlayer() && !isWorldBoss() && !_staticFlags.HasFlag(CREATURE_STATIC_FLAG_2_NO_WOUNDED_SLOWDOWN))
+    {
+        if (HealthBelowPct(6))
+            band = 3;
+        else if (HealthBelowPct(11))
+            band = 2;
+        else if (HealthBelowPct(16))
+            band = 1;
+    }
+
+    if (band == _woundedSlowdownBand)
+        return;
+
+    _woundedSlowdownBand = band;
+    UpdateSpeed(MOVE_RUN);
+}
+
 bool Creature::isWorldBoss() const
 {
     if (IsPet())
@@ -2859,7 +2941,7 @@ bool Creature::_IsTargetAcceptable(Unit const* target) const
     if (target->HasUnitState(UNIT_STATE_DIED))
     {
         // some creatures can detect fake death
-        if (IsIgnoringFeignDeath() && target->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH))
+        if ((IsIgnoringFeignDeath() || target->IsFeignDeathResistedBy(this)) && target->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH))
             return true;
         else
             return false;
@@ -4071,7 +4153,11 @@ void Creature::AtDisengage()
     // a creature that dies leaves combat too (OnCreatureJustDied tells that), and a dismissed pet leaves combat after
     // it left the world (OnCreatureRemoveWorld told that)
     if (IsAlive() && IsInWorld())
+    {
         sScriptMgr->OnCreatureLeaveCombat(this);
+        if (CreatureGroup* formation = GetFormation())
+            formation->MemberDisengaged(this);
+    }
 }
 
 void Creature::ForcePartyMembersIntoCombat()

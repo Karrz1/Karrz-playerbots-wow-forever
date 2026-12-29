@@ -44,6 +44,8 @@ public:
     TradeData* GetTraderData() const;
 
     Item* GetItem(TradeSlots slot) const;
+    // an item was put here, but its owner no longer has it (sold, used up, merged into another stack)
+    bool IsItemGone(TradeSlots slot) const { return !_items[slot].IsEmpty() && !GetItem(slot); }
     bool HasItem(ObjectGuid itemGuid) const;
     TradeSlots GetTradeSlotForItem(ObjectGuid itemGuid) const;
     void SetItem(TradeSlots slot, Item* item, bool update = false);

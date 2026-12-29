@@ -166,29 +166,47 @@ PathGenerator::WaterRouteAdjust PathGenerator::_waterRouteAdjust = nullptr;
 // A source whose paths keep clear of closed doors (the ClosedDoorCheck says so): each leg of the route is tested against the
 // map's closed doors; the corridor polygon under a door is left out and the route searched again. Without a route that misses
 // every closed door, the target is unreachable for now: PATHFIND_NOPATH.
+// A creature outside instances (Pathfinding.LowWallCheck) also keeps clear of low walls in the same way: see FindLowWallOnLeg.
 bool PathGenerator::CalculatePath(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest)
 {
     _avoidedClosedDoor = false;
+    _avoidedLowWall = false;
     _filter.ClearExcludedPolys();
     bool ok = CalculateLiquidAwarePath(srcX, srcY, srcZ, destX, destY, destZ, forceDest);
-    if (!ok || forceDest || (_type & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)) || !_closedDoorCheck)
+    if (!ok || forceDest || (_type & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)))
         return FinishPath(ok);
-    ClosedDoorTest const doorTest = _closedDoorCheck(_source);
-    if (doorTest == ClosedDoorTest::None)
-        return FinishPath(ok);
+    ClosedDoorTest doorTest = _closedDoorCheck ? _closedDoorCheck(_source) : ClosedDoorTest::None;
     std::shared_ptr<std::vector<ClosedDoorShape> const> publishedDoors;
     if (doorTest == ClosedDoorTest::Published)
     {
         Map const* map = _source->GetMap();
         publishedDoors = map ? map->GetPublishedClosedDoors() : nullptr;
         if (!publishedDoors)
-            return FinishPath(ok);
+            doorTest = ClosedDoorTest::None;
     }
+    bool const wallTest = TestsLowWalls();
+    if (doorTest == ClosedDoorTest::None && !wallTest)
+        return FinishPath(ok);
+
+    // the first blocker on the route, a closed door before a low wall; each detour adds to the polygons left out
+    auto findBlocker = [&](G3D::Vector3& at)
+    {
+        if (doorTest != ClosedDoorTest::None && FindClosedDoorOnPath(at, publishedDoors.get()))
+        {
+            _avoidedClosedDoor = true;
+            return true;
+        }
+        if (wallTest && FindLowWallOnPath(at))
+        {
+            _avoidedLowWall = true;
+            return true;
+        }
+        return false;
+    };
 
     G3D::Vector3 hit;
-    for (uint32 detour = 0; FindClosedDoorOnPath(hit, publishedDoors.get()); ++detour)
+    for (uint32 detour = 0; findBlocker(hit); ++detour)
     {
-        _avoidedClosedDoor = true;
         dtPolyRef doorPoly = INVALID_POLYREF;
         if (detour < MAX_CLOSED_DOOR_DETOURS && _polyLength > 2)
         {
@@ -244,6 +262,100 @@ bool PathGenerator::FindClosedDoorOnPath(G3D::Vector3& hit, std::vector<ClosedDo
                            : map->FindClosedDoorOnSegment(_source->GetPhaseShift(), _pathPoints[i - 1] + lift, _pathPoints[i] + lift, hit))
             return true;
     return false;
+}
+
+// Pathfinding.LowWallCheck: the navmesh tiles players build carry walkableClimb 10 cells (2.67 yd, raised for the Aldrassil ramp)
+// where stock TrinityCore uses 6 (1.6 yd), so their corridors step straight over fences and low walls that stand between 1.6 and
+// 2.67 yd high (row 602: the Hillsbrad Fields fences). The walls are in the vmaps, so a creature's route is checked against them
+// at run time and searched again round them, as for closed doors. Not in instances, not for players (bots) or flying creatures.
+bool PathGenerator::TestsLowWalls() const
+{
+    if (!sWorld->getBoolConfig(CONFIG_PATHFINDING_LOW_WALL_CHECK))
+        return false;
+    Creature const* creature = _source->ToCreature();
+    if (!creature || creature->CanFly())
+        return false;
+    Map const* map = _source->GetMap();
+    return map && !map->Instanceable();
+}
+
+bool PathGenerator::FindLowWallOnPath(G3D::Vector3& hit) const
+{
+    for (std::size_t i = 1; i < _pathPoints.size(); ++i)
+        if (FindLowWallOnLeg(_pathPoints[i - 1], _pathPoints[i], hit))
+            return true;
+    return false;
+}
+
+// A leg crosses a low wall when, at the same place along it:
+//  - a ray half a yard above the leg meets a model from each end (the wall's two faces), at most 3 yd apart;
+//  - the ground half a yard before and half a yard past the wall lies within 2 yd of the leg (a real floor on both sides);
+//  - a ray a stock climb (1.6 yd) above the higher of those two floors still meets the model between them.
+// So the wall rises more than a stock climb above the floor on both sides: a stair step (the far floor is the step's top),
+// a slope, a hole in a ramp (no model at knee height) or a low curb (cleared at 1.6 yd) is not a wall.
+// The hit is returned a yard above the near floor, the height CalculatePath takes back down to the corridor (as for doors).
+// Cost per leg: one ray; three more and two height reads only where the first ray meets a model.
+bool PathGenerator::FindLowWallOnLeg(G3D::Vector3 const& from, G3D::Vector3 const& to, G3D::Vector3& hit) const
+{
+    constexpr float KNEE_HEIGHT = 0.5f;
+    constexpr float STOCK_CLIMB = 1.6f;   // stock walkableClimb: 6 cells * 0.2666 yd
+    constexpr float MAX_WALL_THICKNESS = 3.0f;
+    constexpr float FLOOR_PROBE_OFFSET = 0.5f;
+    constexpr float MAX_FLOOR_OFF_LEG = 2.0f;
+
+    G3D::Vector3 const delta = to - from;
+    float const flatLength = std::sqrt(delta.x * delta.x + delta.y * delta.y);
+    if (flatLength < 2.0f * FLOOR_PROBE_OFFSET)
+        return false;
+
+    Map* map = _source->GetMap();
+    VMAP::VMapManager* vmgr = VMAP::VMapFactory::createOrGetVMapManager();
+    PhaseShift const& phaseShift = _source->GetPhaseShift();
+    uint32 const terrainMapId = PhasingHandler::GetTerrainMapId(phaseShift, map->GetId(), map->GetTerrain(), from.x, from.y);
+
+    G3D::Vector3 nearFace, farFace;
+    if (!vmgr->getObjectHitPos(terrainMapId, from.x, from.y, from.z + KNEE_HEIGHT, to.x, to.y, to.z + KNEE_HEIGHT,
+        nearFace.x, nearFace.y, nearFace.z, 0.0f))
+        return false;
+    if (!vmgr->getObjectHitPos(terrainMapId, to.x, to.y, to.z + KNEE_HEIGHT, from.x, from.y, from.z + KNEE_HEIGHT,
+        farFace.x, farFace.y, farFace.z, 0.0f))
+        return false;
+
+    // fractions along the leg (flat): the far face must lie past the near one, close enough for a wall
+    G3D::Vector2 const dir(delta.x / flatLength, delta.y / flatLength);
+    auto along = [&](G3D::Vector3 const& p) { return (p.x - from.x) * dir.x + (p.y - from.y) * dir.y; };
+    float const nearAt = along(nearFace);
+    float const farAt = along(farFace);
+    if (farAt < nearAt || farAt - nearAt > MAX_WALL_THICKNESS)
+        return false;
+
+    auto legPoint = [&](float at)
+    {
+        float const t = std::clamp(at / flatLength, 0.0f, 1.0f);
+        return from + delta * t;
+    };
+    auto floorAt = [&](float at, float& floor)
+    {
+        G3D::Vector3 const p = legPoint(at);
+        floor = map->GetStaticHeight(phaseShift, p.x, p.y, p.z + 1.0f, true, MAX_FLOOR_OFF_LEG + 1.0f);
+        return floor > INVALID_HEIGHT && std::fabs(floor - p.z) <= MAX_FLOOR_OFF_LEG;
+    };
+    // a route point can stand in the wall itself (the wall is then met at the leg's end or start): the floor there is used
+    float const beforeAt = std::max(0.0f, nearAt - FLOOR_PROBE_OFFSET);
+    float const pastAt = std::min(flatLength, farAt + FLOOR_PROBE_OFFSET);
+    float nearFloor = 0.0f, farFloor = 0.0f;
+    if (!floorAt(beforeAt, nearFloor) || !floorAt(pastAt, farFloor))
+        return false;
+
+    G3D::Vector3 const before = legPoint(beforeAt);
+    G3D::Vector3 const past = legPoint(pastAt);
+    float const overClimb = std::max(nearFloor, farFloor) + STOCK_CLIMB;
+    float rx, ry, rz;
+    if (!vmgr->getObjectHitPos(terrainMapId, before.x, before.y, overClimb, past.x, past.y, overClimb, rx, ry, rz, 0.0f))
+        return false;
+
+    hit = G3D::Vector3(nearFace.x, nearFace.y, nearFloor + 1.0f);
+    return true;
 }
 
 // A source that keeps out of liquid (the LiquidRouteCheck says so): when the first route touches liquid, a land-only route is

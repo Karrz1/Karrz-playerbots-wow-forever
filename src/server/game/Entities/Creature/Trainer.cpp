@@ -216,6 +216,7 @@ namespace Trainer
         }
 
         player->ModifyMoney(-moneyCost);
+        player->SaveSoon();
 
         if (sendSpellVisual)
         {

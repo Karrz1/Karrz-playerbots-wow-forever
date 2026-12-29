@@ -29,6 +29,8 @@
 #include "MoveSpline.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
+#include "SpellInfo.h"
+#include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "classic_onyxias_lair.h"
 #include "classic_respawn.h"
@@ -868,8 +870,39 @@ struct classic_npc_onyxian_whelp : public ScriptedAI
     }
 };
 
+// 18435 - Flame Breath, 18500 - Wing Buffet
+// WoW Forever live (wowsims/forever EV-0294, Warcraft Logs, before the target's modifiers): Onyxia's Flame Breath hits for 5,862 to
+// 7,535 and her Wing Buffet for 3,352 to 5,579, 180% and 120% of the creature spell damage of her level 63 with the 1.1 raid spell
+// modifier, at the variance her vanilla rows already carry (0.25 and 0.499). The vanilla rows (Flame Breath 3,063 to 3,937, Wing
+// Buffet 563 to 937) stay for the other casters of the same spells (Narillasanz casts Flame Breath), so Onyxia's own hits are scaled
+// from the vanilla mean to the live one: the spread scales with them.
+class classic_spell_onyxia_breath_and_buffet : public SpellScript
+{
+    static constexpr float FlameBreathLiveMean = (5862.0f + 7535.0f) / 2.0f;
+    static constexpr float FlameBreathVanillaMean = 3062.0f + (1.0f + 875.0f) / 2.0f;
+    static constexpr float WingBuffetLiveMean = (3352.0f + 5579.0f) / 2.0f;
+    static constexpr float WingBuffetVanillaMean = 562.0f + (1.0f + 375.0f) / 2.0f;
+
+    void ScaleToLive()
+    {
+        Unit* caster = GetCaster();
+        if (!caster || caster->GetEntry() != CLASSIC_OL_NPC_ONYXIA)
+            return;
+
+        float const multiplier = GetSpellInfo()->Id == SPELL_ONY_FLAMEBREATH ? FlameBreathLiveMean / FlameBreathVanillaMean
+            : WingBuffetLiveMean / WingBuffetVanillaMean;
+        SetHitDamage(int32(GetHitDamage() * multiplier + 0.5f));
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(classic_spell_onyxia_breath_and_buffet::ScaleToLive);
+    }
+};
+
 void AddSC_classic_boss_onyxia()
 {
     RegisterCreatureAI(classic_boss_onyxia);
     RegisterCreatureAI(classic_npc_onyxian_whelp);
+    RegisterSpellScript(classic_spell_onyxia_breath_and_buffet);
 }

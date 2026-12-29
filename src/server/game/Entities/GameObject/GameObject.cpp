@@ -1429,8 +1429,17 @@ void GameObject::Update(uint32 diff)
                         // Hardcoded tooltip value
                         m_cooldownTime = GameTime::GetGameTimeMS() + 10 * IN_MILLISECONDS;
                     else if (Unit* owner = GetOwner())
-                        if (owner->IsInCombat())
-                            m_cooldownTime = GameTime::GetGameTimeMS() + goInfo->trap.startDelay * IN_MILLISECONDS;
+                    {
+                        if (goInfo->trap.startDelay)
+                        {
+                            if (owner->IsInCombat())
+                                m_cooldownTime = GameTime::GetGameTimeMS() + goInfo->trap.startDelay * IN_MILLISECONDS;
+                        }
+                        else if (owner->IsPlayer())
+                            // WoW Forever: a hunter's trap arms 0.8 s after it is placed and then looks for a target every 0.4 s, so the
+                            // first look comes 0.8 to 1.2 s after placing (combat logs; wowsims/forever, MIT, docs/evidence EV-0218)
+                            m_cooldownTime = GameTime::GetGameTimeMS() + urand(800, 1200);
+                    }
 
                     SetLootState(GO_READY);
                     break;
@@ -1910,8 +1919,22 @@ void GameObject::DespawnForPlayer(Player* seer, Seconds respawnTime)
     seer->UpdateVisibilityOf(this);
 }
 
+// Ends the channels of the players helping with a summoned ritual (a warlock's portal), see GAMEOBJECT_TYPE_RITUAL in GameObject::Use
+static void FinishRitualHelperChannels(GameObject const* ritual)
+{
+    for (ObjectGuid const& userGuid : ritual->GetUniqueUsers())
+        if (Player* user = ObjectAccessor::GetPlayer(*ritual, userGuid))
+            if (Spell const* channel = user->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+                if (ObjectGuid const* helpedRitual = std::any_cast<ObjectGuid>(&channel->m_customArg))
+                    if (*helpedRitual == ritual->GetGUID())
+                        user->FinishSpell(CURRENT_CHANNELED_SPELL);
+}
+
 void GameObject::Delete()
 {
+    if (GetGoType() == GAMEOBJECT_TYPE_RITUAL)
+        FinishRitualHelperChannels(this);
+
     SetLootState(GO_NOT_READY);
     RemoveFromOwner();
 
@@ -2420,6 +2443,8 @@ void GameObject::Respawn()
 // like the Tauren Cultivation twin's key spell 1312650). Anyone who can gather it may click it; a quest item in its loot is an extra
 // drop, not a gate. Live (1.60 sniffs): Peacebloom 3724 and Silverleaf 3725, whose loot holds the quest item Root Sample 5056, show
 // dynamic flags 0x8000 like the plain herbs (no conditional interaction) to players without that quest.
+// A lock that also opens by hand (259: kneeling or Herbalism) is on quest plants anyone can pick, such as Gloom Weed 175566, Doom Weed
+// 176753 and Serpentbloom 13891. Those are quest objects: the client needs the activate flag to let a player on the quest click them.
 static bool IsGatheringChest(GameObjectTemplate const* goInfo)
 {
     if (goInfo->type != GAMEOBJECT_TYPE_CHEST)
@@ -2430,6 +2455,10 @@ static bool IsGatheringChest(GameObjectTemplate const* goInfo)
         return false;
 
     auto isGatheringLockType = [](int32 lockType) { return lockType == LOCKTYPE_HERBALISM || lockType == LOCKTYPE_MINING; };
+    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+        if (lock->Type[i] == LOCK_KEY_SKILL && lock->Index[i] == LOCKTYPE_OPEN_KNEELING)
+            return false;
+
     for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
     {
         if (lock->Type[i] == LOCK_KEY_SKILL && isGatheringLockType(lock->Index[i]))
@@ -2963,6 +2992,11 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
             // Send loot
             if (Loot* loot = GetLootForPlayer(player))
                 player->SendLoot(*loot);
+            // A consumable chest that holds no loot at all (booby-trapped Shellfish Traps 176635, Warpwood Pods, Supply Crate 176304)
+            // opens no loot window, so no loot release ever despawns it: it stayed open and clickable with nothing inside.
+            // Being used is all it does, so it goes now, as a looted chest does on release.
+            else if (info->IsDespawnAtAction() && !info->GetLootId() && !info->chest.chestPersonalLoot)
+                SetLootState(GO_JUST_DEACTIVATED);
             break;
         }
         case GAMEOBJECT_TYPE_TRAP:                          //6
@@ -3260,6 +3294,10 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
             if (user->GetTypeId() != TYPEID_PLAYER)
                 return;
 
+            // already completed, waits for its despawn
+            if (getLootState() == GO_JUST_DEACTIVATED)
+                return;
+
             Player* player = user->ToPlayer();
 
             Unit* owner = GetOwner();
@@ -3305,7 +3343,13 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
             if (info->ritual.animSpell)
             {
-                player->CastSpell(player, info->ritual.animSpell, true);
+                CastSpellExtraArgs animArgs(TRIGGERED_FULL_MASK);
+                // Ritual of Summoning and Ritual of Doom: the helpers channel the very spell that summoned this object. Name the object they
+                // help with, so that Spell::EffectTransmitted does not summon another one for each of them
+                if (info->ritual.animSpell == GetSpellId())
+                    animArgs.SetCustomArg(GetGUID());
+
+                player->CastSpell(player, info->ritual.animSpell, animArgs);
 
                 // for this case, summoningRitual.spellId is always triggered
                 spellArgs.TriggerFlags = TRIGGERED_FULL_MASK;
@@ -3318,6 +3362,17 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
                     spellCaster = m_ritualOwner;
 
                 spellId = info->ritual.spell;
+
+                // summon the player who was targeted when the ritual began, whoever the caster has selected by now
+                if (owner)
+                {
+                    if (Player* ritualTarget = ObjectAccessor::FindPlayer(m_ritualTargetGUID))
+                        if (ritualTarget != owner && ritualTarget->IsInSameRaidWith(owner->ToPlayer()))
+                            spellArgs.SetCustomArg(m_ritualTargetGUID);
+
+                    // tell the caster why nobody is summoned
+                    spellArgs.TriggerFlags = TriggerCastFlags(spellArgs.TriggerFlags & ~TRIGGERED_DONT_REPORT_CAST_ERROR);
+                }
 
                 if (spellId == 62330)                       // GO store nonexistent spell, replace by expected
                 {
@@ -3342,7 +3397,10 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
                 // can be deleted now, if
                 if (!info->ritual.ritualPersistent)
+                {
+                    FinishRitualHelperChannels(this);
                     SetLootState(GO_JUST_DEACTIVATED);
+                }
                 else
                 {
                     // reset ritual for this GO

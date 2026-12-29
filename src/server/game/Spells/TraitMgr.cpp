@@ -650,6 +650,9 @@ std::vector<TraitCondEntry const*> GetGateConditionsForNode(Node const* node)
 void AddSpentCurrenciesForEntry(WorldPackets::Traits::TraitEntry const& entry, std::map<int32, SpentCurrency>& cachedCurrencies, int32 multiplier)
 {
     Node const* node = Trinity::Containers::MapGetValuePtr(_traitNodes, entry.TraitNodeID);
+    if (!node)
+        return;
+
     std::vector<TraitCondEntry const*> gateConditions = GetGateConditionsForNode(node);
 
     auto addCurrencies = [&](std::vector<TraitCostEntry const*> const& costs)
@@ -730,6 +733,9 @@ TraitNodeRankCounts CountTraitNodeRanks(WorldPackets::Traits::TraitConfig const&
     for (WorldPackets::Traits::TraitEntry const& traitEntry : traitConfig.Entries)
     {
         Node const* node = Trinity::Containers::MapGetValuePtr(_traitNodes, traitEntry.TraitNodeID);
+        if (!node)
+            continue;
+
         if (traitNodeGroupId)
         {
             auto groupItr = std::ranges::find(node->Groups, uint32(traitNodeGroupId), [](NodeGroup const* group) { return group->Data->ID; });
@@ -981,6 +987,19 @@ bool IsValidEntry(WorldPackets::Traits::TraitEntry const& traitEntry)
         return false;
 
     return true;
+}
+
+bool IsEntryOfConfigTrees(WorldPackets::Traits::TraitConfig const& traitConfig, WorldPackets::Traits::TraitEntry const& traitEntry)
+{
+    std::vector<Tree const*> const* trees = GetTreesForConfig(traitConfig);
+    if (!trees)
+        return false;
+
+    Node const* node = Trinity::Containers::MapGetValuePtr(_traitNodes, traitEntry.TraitNodeID);
+    if (!node || std::ranges::none_of(*trees, [&](Tree const* tree) { return tree->Data->ID == uint32(node->Data->TraitTreeID); }))
+        return false;
+
+    return std::ranges::any_of(node->Entries, [&](NodeEntry const& entry) { return entry.Data->ID == uint32(traitEntry.TraitNodeEntryID); });
 }
 
 LearnResult ValidateConfig(WorldPackets::Traits::TraitConfig& traitConfig, PlayerDataAccessor player, bool requireSpendingAllCurrencies /*= false*/, bool removeInvalidEntries /*= false*/)

@@ -39,12 +39,27 @@
 #include "World.h"
 #include "WorldSession.h"
 
+namespace
+{
+// Classic 1.60 ships every Legacy challenge twice ("Novice Warrior" 61499 and 63969, same criteria and text). The copies flagged
+// 0x10000000 belong to the other ruleset: in 36 captures of the main realm, characters earned 62012, 62018, 62021, 62028 and 62032
+// (flag 0x08000000) and never one of 63969-64033, and the login achievement lists hold none of them. Awarding both announced each
+// challenge twice. Player::UpdateClassicLegacyUnlock already counts only one copy's Legacy Points.
+constexpr uint32 ACHIEVEMENT_FLAG_OTHER_RULESET_COPY = 0x10000000;
+
+bool IsOtherRulesetCopy(AchievementEntry const* achievement)
+{
+    return (achievement->Flags & ACHIEVEMENT_FLAG_OTHER_RULESET_COPY) != 0;
+}
+}
+
 struct VisibleAchievementCheck
 {
     AchievementEntry const* operator()(std::pair<uint32 const, CompletedAchievementData> const& val)
     {
         AchievementEntry const* achievement = sAchievementStore.LookupEntry(val.first);
-        if (achievement && !(achievement->Flags & ACHIEVEMENT_FLAG_HIDDEN))
+        // a copy that older builds awarded stays in the database but is not shown
+        if (achievement && !(achievement->Flags & ACHIEVEMENT_FLAG_HIDDEN) && !IsOtherRulesetCopy(achievement))
             return achievement;
         return nullptr;
     }
@@ -119,6 +134,9 @@ bool AchievementMgr::CanUpdateCriteriaTree(Criteria const* criteria, CriteriaTre
 {
     AchievementEntry const* achievement = tree->Achievement;
     if (!achievement)
+        return false;
+
+    if (IsOtherRulesetCopy(achievement))
         return false;
 
     if (HasAchieved(achievement->ID))
@@ -426,7 +444,7 @@ void PlayerAchievementMgr::SendAllData(Player const* /*receiver*/) const
             continue;
 
         AchievementEntry const* achievement = sAchievementStore.LookupEntry(achievementId);
-        if (!achievement || achievement->Flags & ACHIEVEMENT_FLAG_HIDDEN)
+        if (!achievement || achievement->Flags & ACHIEVEMENT_FLAG_HIDDEN || IsOtherRulesetCopy(achievement))
             continue;
 
         WorldPackets::Achievement::EarnedAchievement& earned = achievementData.Data.Earned.emplace_back();

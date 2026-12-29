@@ -7,7 +7,7 @@ Built on [TrinityCore](https://github.com/TrinityCore/TrinityCore). ForeverCore 
 Built ForeverCore yourself, or joining a friend? Put `WoWForeverLauncher.exe` in any folder, start it, pick join and
 enter the server's address. Send the same link to friends who want to join.
 
-A server for the **WoW Forever client (Classic 1.60.1, build 70938)**, based on TrinityCore. Older supported builds (70888, 70790 and the rest in `repack/client-builds.txt`) keep working.
+A server for the **WoW Forever client (Classic 1.60.1, build 71619)**, based on TrinityCore. The older builds 71542, 71427 and 71346 keep working (the `build_info` rows in `sql/custom/auth`).
 
 - Blizzlike: it plays like Blizzard's realms. Fixes come from real game data or fix the server itself.
 - No custom items, quests or rates. Every option starts at Blizzard's setting.
@@ -15,7 +15,8 @@ A server for the **WoW Forever client (Classic 1.60.1, build 70938)**, based on 
 
 **Want to play?** Download the Windows repack from the
 [latest release](https://github.com/Karrz1/Karrz-playerbots-wow-forever/releases/latest) (the
-`WoW-Forever-Bots-<version>.zip` file). You turn bots on or off when you start it.
+`WoW-Forever-Bots-<version>.zip` file), extract it, open `WoWForeverLauncher.exe`, press Install, then PLAY NOW. You turn
+bots on or off when you start it.
 
 ## Build it with us
 
@@ -27,7 +28,7 @@ so jump in:
 - **Have a fix?** Send a pull request against `forever` (or `forever-bots` for the bots). One fix per pull request,
   and say where the data comes from (sniff, Wowhead, Questie, a video). [CONTRIBUTING.md](CONTRIBUTING.md) has the
   few rules for SQL and C++.
-- **Want to talk it over first, or need help?** Come say hi on our [Discord](https://discord.gg/eJt62dDh54).
+- **Want to talk it over first, or need help?** Come say hi on our [Discord](https://discord.gg/7kJH4YyvZf).
 - **Have packet captures or WDB caches from the official Forever realms?** Share them on Discord. They are the best
   source we have.
 
@@ -51,12 +52,10 @@ More on each one: [doc/OptionalServerOptions.md](doc/OptionalServerOptions.md) a
 | `Instance.MoltenCoreRagnarosReady` | 0 | Ragnaros can be fought at once, no Majordomo talk |
 | `Instance.MoltenCoreHoundsLinked` | 0 | Core Hound packs must die together, as in 1.12 |
 | `Instance.BindOnEntry`, `Instance.PersistRaidTrash` | 0 | Raid lock when you walk in; killed trash stays dead until the reset |
-| `Classic.ForeverCreatureHealth` | 0 | Creature health from sniffed Forever creatures instead of the vanilla numbers |
 | `Classic.ForeverKillXp` | 0 | Kill XP for lower level mobs from the Forever sniff formula |
 | `Classic.Shop.Enabled` | 0 | In-game store |
 | `Forever.VanillaAoE` | 0 | Vanilla Consecration and Improved Blizzard |
 | `Classic.AdventureGuide` | 0 | The Adventure Guide is shown |
-| `Respawn.DynamicOpenWorld` | 0 | Open world respawns speed up when lots of players are around (thanks SIN) |
 | `Instance.NefarianCapAdds` | 0 | Nefarian phase 1 calls at most 42 drakonids |
 
 These follow Forever's own changes and are on by default:
@@ -64,7 +63,10 @@ These follow Forever's own changes and are on by default:
 | Switch | Default | What it does |
 |---|---|---|
 | `Classic.Respawn.Level1to10Pct` ... `Level31to60Pct` | 50, 70, 85, 100 | Faster respawns in low level zones. All 100 = off |
-| `Classic.CreatureHealth.RaiseFromLevel`, `.RaiseAt60Pct`, `.Raids` | 20, 20, 0 | More health for higher level creatures, up to +20% at 60, not in raids |
+| `Classic.ForeverCreatureHealth` | 1 | Creature health from the curve of the official Forever creatures; 0 = the vanilla numbers |
+| `Classic.EnemyDamage.OutdoorPct`, `.HighDungeonPct`, `.AlteracValleyPct` | 20, 10, 35 | Enemies hit harder outdoors, in level 50+ dungeons and in Alterac Valley, as Blizzard's hotfixes. 0 = off |
+| `Classic.PvPRank.PointsBattlegroundWin`, `...Loss`, `PointsCallToArmsWin`, `...Loss` | 100, 25, 150, 35 | PvP rank points for a battleground win or loss, more during its Call to Arms holiday |
+| `MinDiscoveredScaledXPRatio` | 10 | Discovering a low-level area gives at least 10% of its experience, as the official realm |
 | `Forever.DayCycle.Speed` | 1 | Day and night speed, 1 to 24. Players can use `.time day`, `.time night` and `.time auto` for themselves |
 
 All `Rate.*` settings are 1, and the auction house bot is off.
@@ -75,7 +77,7 @@ You need a C++20 compiler, CMake, MySQL 8, Boost and OpenSSL (versions: TrinityC
 [install guide](https://trinitycore.info/install)).
 
 ```
-git clone -b forever https://github.com/Karrz1/TrinityCore.git ForeverCore
+git clone -b forever https://github.com/Karrz1/ForeverCore.git ForeverCore
 cmake -S ForeverCore -B build -DSERVERS=1 -DSCRIPTS=static -DTOOLS=1
 cmake --build build --config RelWithDebInfo
 ```
@@ -90,7 +92,7 @@ The bots are a module in `src/modules/PlayerbotV2` (this branch). Without it, or
 server runs exactly like `forever`.
 
 ```
-git clone -b forever-bots https://github.com/Karrz1/TrinityCore.git ForeverCore-bots
+git clone -b forever-bots https://github.com/Karrz1/ForeverCore.git ForeverCore-bots
 cmake -S ForeverCore-bots -B build -DSERVERS=1 -DSCRIPTS=static -DBUILD_PLAYERBOT_V2=1
 cmake --build build --config RelWithDebInfo --target worldserver
 ```
@@ -99,7 +101,7 @@ Turn them on in `playerbot.conf` (`Playerbot.Enable`, `Playerbot.World.Enable`).
 program are off by default. Database setup for the bots: [src/modules/PlayerbotV2/INSTALL.md](src/modules/PlayerbotV2/INSTALL.md).
 Other modules go in `src/modules/` too, see [src/modules/README.md](src/modules/README.md).
 
-New in 0.1.37:
+Bot commands and options:
 
 - `.bot lead on` / `.bot lead off`: your bot tank leads the dungeon (also the Tank leads button in the bot panel).
 - `/fb plates`: enemy nameplates only in combat (add-on option).

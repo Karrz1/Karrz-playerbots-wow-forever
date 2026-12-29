@@ -25,13 +25,16 @@
 #include "MapBuilder.h"
 #include "MMapDefines.h"
 #include "RoadOverrides.h"
+#include "ToolStatus.h"
 #include "Memory.h"
 #include "PathCommon.h"
 #include "Timer.h"
 #include "Util.h"
 #include "VMapManager.h"
+#include <DetourAlloc.h>
 #include <DetourCommon.h>
 #include <DetourNavMeshQuery.h>
+#include <RecastAlloc.h>
 #include <boost/filesystem/operations.hpp>
 #include <algorithm>
 #include <cmath>
@@ -62,7 +65,7 @@ namespace MMAP
 
             do
             {
-                int32 parentMapId = sMapStore[mapId].ParentMapID;
+                int32 parentMapId = GetParentMapId(mapId);
 
                 vmgr->InitializeThreadUnsafe(mapId, parentMapId);
                 if (parentMapId < 0)
@@ -325,6 +328,12 @@ bool handleArgs(int argc, char** argv,
 
             char* stileX = strtok(param, ",");
             char* stileY = strtok(nullptr, ",");
+            if (!stileX || !stileY)
+            {
+                TC_LOG_ERROR("tool.mmapgen.commandline", "invalid tile coords.");
+                return false;
+            }
+
             int tilex = atoi(stileX);
             int tiley = atoi(stileY);
 
@@ -503,10 +512,11 @@ std::unordered_map<uint32, uint8> LoadLiquid(boost::filesystem::path const& inpu
     }
     catch (std::exception const& e)
     {
+        std::string message = Trinity::StringFormat("The game table LiquidType.db2 could not be read: {}", e.what());
         if (silent)
-            exit(errorExitCode);
+            Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, message.c_str());
 
-        exit(finish(e.what(), errorExitCode));
+        exit(finish(message.c_str(), errorExitCode));
     }
 
     return liquidData;
@@ -535,13 +545,29 @@ void LoadMap(boost::filesystem::path const& inputDirectory, std::string const& l
             map.ParentMapID = parentMapId;
             map.Flags = record.GetInt32("Flags1");
         }
+
+        // Everything that looks for a parent goes on until there is none: cut a chain that goes round in a circle
+        for (auto& [mapId, map] : MMAP::sMapStore)
+        {
+            std::size_t depth = 0;
+            for (int32 parentMapId = map.ParentMapID; parentMapId >= 0; parentMapId = MMAP::GetParentMapId(parentMapId))
+            {
+                if (++depth > MMAP::sMapStore.size())
+                {
+                    TC_LOG_ERROR("tool.mmapgen", "Map {} is its own parent in Map.db2, it is built without one", mapId);
+                    map.ParentMapID = -1;
+                    break;
+                }
+            }
+        }
     }
     catch (std::exception const& e)
     {
+        std::string message = Trinity::StringFormat("The game table Map.db2 could not be read: {}", e.what());
         if (silent)
-            exit(errorExitCode);
+            Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, message.c_str());
 
-        exit(finish(e.what(), errorExitCode));
+        exit(finish(message.c_str(), errorExitCode));
     }
 }
 
@@ -1011,7 +1037,17 @@ void RunNavmeshAudit(boost::filesystem::path const& mmapsDir, int mapId)
     dtFreeNavMesh(navmesh);
 }
 
-int main(int argc, char** argv)
+// Recast and Detour go on after a failed allocation, the tile would only be missing in the end
+static void* AllocateOrStop(std::size_t size)
+{
+    void* memory = malloc(size);
+    if (!memory && size)
+        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_OUT_OF_MEMORY,
+            "Not enough memory. Close other programs, then start again; finished tiles are kept.");
+    return memory;
+}
+
+static int GenerateAll(int argc, char** argv)
 {
     Trinity::VerifyOsVersion();
 
@@ -1143,6 +1179,12 @@ int main(int argc, char** argv)
         }
     }
 
+    // An estimate for the busiest tiles, most need less
+    threads = Trinity::ToolStatus::LimitThreadsByMemory(threads, 1536ull * 1024 * 1024);
+
+    rcAllocSetCustom([](std::size_t size, rcAllocHint) { return AllocateOrStop(size); }, &free);
+    dtAllocSetCustom([](std::size_t size, dtAllocHint) { return AllocateOrStop(size); }, &free);
+
     MMAP::MapBuilder builder(inputDirectory, outputDirectory, maxAngle, maxAngleNotSteep, skipLiquid, skipContinents, skipJunkMaps,
                        skipBattlegrounds, debugOutput, bigBaseUnit, mapnum, offMeshInputPath, threads);
 
@@ -1166,7 +1208,13 @@ int main(int argc, char** argv)
     if (!silent)
         TC_LOG_INFO("tool.mmapgen", "Finished. MMAPS were built in {}", secsToTimeString(GetMSTimeDiffToNow(start) / 1000));
 
+    Trinity::ToolStatus::PrintSkippedFiles("Creatures can't find their way in these parts of the world.");
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    return Trinity::ToolStatus::Run("mmaps_generator", [&] { return GenerateAll(argc, argv); });
 }
 
 #if TRINITY_COMPILER_IS_MICROSOFT

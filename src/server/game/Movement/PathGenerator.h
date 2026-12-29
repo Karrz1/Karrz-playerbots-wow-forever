@@ -119,6 +119,8 @@ class TC_GAME_API PathGenerator
         static void SetClosedDoorCheck(ClosedDoorCheck check) { _closedDoorCheck = check; }
         // The last CalculatePath left out at least one closed door, or found the target only behind one (then PATHFIND_NOPATH).
         bool AvoidedClosedDoor() const { return _avoidedClosedDoor; }
+        // The last CalculatePath left out at least one low wall (Pathfinding.LowWallCheck), or found the target only behind one.
+        bool AvoidedLowWall() const { return _avoidedLowWall; }
         bool CalculatePath(float destX, float destY, float destZ, bool forceDest = false);
         bool IsInvalidDestinationZ(WorldObject const* target) const;
 
@@ -192,6 +194,10 @@ class TC_GAME_API PathGenerator
         std::string _incompleteReason;
         std::string _swimNote;
         bool _avoidedClosedDoor = false;
+        bool _avoidedLowWall = false;
+        bool TestsLowWalls() const;
+        bool FindLowWallOnPath(G3D::Vector3& hit) const;
+        bool FindLowWallOnLeg(G3D::Vector3 const& from, G3D::Vector3 const& to, G3D::Vector3& hit) const;
         bool CalculatePathImpl(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
         bool CalculateLiquidAwarePath(float srcX, float srcY, float srcZ, float destX, float destY, float destZ, bool forceDest);
         bool FindClosedDoorOnPath(G3D::Vector3& hit, std::vector<ClosedDoorShape> const* publishedDoors) const;

@@ -54,6 +54,27 @@ namespace ClassicSpellValue
         int32_t ManaCostPct = 0;       // percent of the caster's base mana
     };
 
+    // Weapon and item procs that creatures cast too: the row (with its scaling by the creature's level) serves the creatures, while a player's
+    // item takes live's own value from the client data.
+    inline bool IsForCreaturesOnly(uint32_t spellId)
+    {
+        switch (spellId)
+        {
+            case 10578: // Fireball, Helm of Fire
+            case 12686: // Enrage, Ragehammer
+            case 13439: // Frostbolt, Hammer of the Northern Wind
+            case 13532: // Thunder Clap, The Hand of Antu'sul
+            case 14118: // Rend, Drakefang Butcher
+            case 18089: // Lightning Bolt, Linken's Sword of Mastery
+            case 18200: // Rend, Bloodspiller
+            case 19874: // Lightning Bolt, Shimmering Platinum Warhammer
+            case 21949: // Rend, Gatorbite Axe
+                return true;
+            default:
+                return false;
+        }
+    }
+
     // The average roll: base points plus the mean of 1..sides (Flamestrike 75 + 1d13 = 82, its DoT 15 + 1 = 16, Smash 809 + 1d181 = 900).
     inline float Mean(Value const& v)
     {
@@ -99,26 +120,6 @@ namespace ClassicSpellValue
     inline float BonusCoefficientOr(Value const* v, float clientCoefficient)
     {
         return v && v->BonusCoefficient >= 0.0f ? v->BonusCoefficient : clientCoefficient;
-    }
-
-    // Vanilla (VMaNGOS SpellCaster::CalculateLevelPenalty): a spell learned below level 20 gets less from spell power,
-    // 1 - (20 - spell level) x 3.75% (a level 1 spell keeps 28.75%).
-    inline float LevelPenalty(int32_t spellLevel)
-    {
-        if (spellLevel <= 0 || spellLevel >= 20)
-            return 1.0f;
-        return 1.0f - (20.0f - float(spellLevel)) * 0.0375f;
-    }
-
-    // The spell power factor an effect gets with the level penalty in: a table value is VMaNGOS's effectBonusCoefficient, which
-    // already carries the penalty (Fireball rank 1: 0.123 = 0.429 x 0.2875), so it is taken as it is; the client's unpenalized
-    // value takes the penalty here. VMaNGOS SpellCaster.cpp only penalises a coefficient it computed from the cast time, never a
-    // table value; penalising the table value again gave Fireball rank 1 0.035.
-    inline float BonusCoefficientWithLevelPenalty(Value const* v, float clientCoefficient, int32_t spellLevel)
-    {
-        if (v && v->BonusCoefficient >= 0.0f)
-            return v->BonusCoefficient;
-        return clientCoefficient * LevelPenalty(spellLevel);
     }
 
     // The base points of a finisher with the caster's combo points: vanilla points per combo point on top of the base.

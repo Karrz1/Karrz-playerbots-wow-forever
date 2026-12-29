@@ -284,7 +284,13 @@ bool IsClassicScarceMaterial(uint32 itemId)
     {
         case 249391:    // Pyrite (ore)
         case 249399:    // Frilled Lichen (herbs)
+        case 249424:    // Rosecap (herbs)
+        case 249274:    // Stranglevine (herbs)
+        case 249425:    // Bauxite (ore)
+        case 249426:    // Pitchblende (ore)
         case 249427:    // Pristine Leather (skinning)
+        case 249428:    // Pristine Hide (skinning)
+        case 249429:    // Pristine Scale (skinning)
         case 268415:    // Commonplace Herb Seeds
         case 268418:    // Scarce Herb Seeds
             return true;

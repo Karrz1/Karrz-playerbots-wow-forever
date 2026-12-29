@@ -24,6 +24,7 @@
 #include "StringFormat.h"
 #include "VMapManager.h"
 #include <DetourNavMeshBuilder.h>
+#include <boost/filesystem/operations.hpp>
 #include <cmath>
 #include <limits>
 #include <queue>
@@ -205,6 +206,7 @@ namespace MMAP
                 "[Map {:04}] SEH 0x{:08X} building tile [{:02},{:02}] — SKIPPED "
                 "(degenerate input geometry?)",
                 mapID, seh, tileX, tileY);
+            OnTileFailed(mapID, tileX, tileY, Trinity::StringFormat("exception 0x{:08X} while it was built", seh));
             OnTileDone();
             return;
         }
@@ -951,6 +953,7 @@ namespace MMAP
         if (params.vertCount >= 0xffff)
         {
             TC_LOG_ERROR("maps.mmapgen", "{} Too many vertices!", tileString);
+            OnTileFailed(mapID, tileX, tileY, "too many vertices");
             return tileResult;
         }
 
@@ -1002,6 +1005,7 @@ namespace MMAP
                 }
             }
             TC_LOG_ERROR("maps.mmapgen", "{} Failed building navmesh tile!", tileString);
+            OnTileFailed(mapID, tileX, tileY, "its navigation mesh could not be created");
             return tileResult;
         }
 
@@ -1027,6 +1031,7 @@ namespace MMAP
             if (!tileRef || !dtStatusSucceed(dtResult))
             {
                 TC_LOG_ERROR("maps.mmapgen", "[Map {:04}] [{:02},{:02}]: Failed adding tile to navmesh!", mapID, tileX, tileY);
+                OnTileFailed(mapID, tileX, tileY, "its navigation mesh could not be used");
                 return;
             }
 
@@ -1035,10 +1040,13 @@ namespace MMAP
 
         // file output
         std::string fileName = Trinity::StringFormat("{}/mmaps/{:04}_{:02}_{:02}{}.mmtile", m_outputDirectory.generic_string(), mapID, tileX, tileY, fileNameSuffix);
-        auto file = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(fileName.c_str(), "wb"));
+        // Written under another name first: a tile that exists counts as finished in the next run
+        std::string temporaryName = fileName + ".tmp";
+        FILE* file = fopen(temporaryName.c_str(), "wb");
         if (!file)
         {
             TC_LOG_ERROR("maps.mmapgen", "[Map {:04}] [{:02},{:02}]: {}: Failed to open {} for writing!", mapID, tileX, tileY, strerror(errno), fileName);
+            OnFileWriteFailed(fileName);
             return;
         }
 
@@ -1048,10 +1056,24 @@ namespace MMAP
         MmapTileHeader header;
         header.usesLiquids = m_terrainBuilder.usesLiquids();
         header.size = uint32(tileResult.size);
-        fwrite(&header, sizeof(MmapTileHeader), 1, file.get());
+        bool written = fwrite(&header, sizeof(MmapTileHeader), 1, file) == 1;
 
         // write data
-        fwrite(tileResult.data.get(), sizeof(unsigned char), tileResult.size, file.get());
+        written = written && fwrite(tileResult.data.get(), sizeof(unsigned char), tileResult.size, file) == std::size_t(tileResult.size);
+
+        // the last part reaches the disk here
+        written = fclose(file) == 0 && written;
+
+        boost::system::error_code error;
+        if (written)
+            boost::filesystem::rename(temporaryName, fileName, error);
+
+        if (!written || error)
+        {
+            TC_LOG_ERROR("maps.mmapgen", "[Map {:04}] [{:02},{:02}]: Failed to write {}!", mapID, tileX, tileY, fileName);
+            boost::filesystem::remove(temporaryName, error);
+            OnFileWriteFailed(fileName);
+        }
     }
 
     /**************************************************************************/

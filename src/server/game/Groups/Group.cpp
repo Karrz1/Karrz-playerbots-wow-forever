@@ -210,8 +210,16 @@ bool Group::Create(Player* leader)
 
         CharacterDatabase.Execute(stmt);
 
+        // The dungeon copy the leader is in becomes the group's: a friend invited inside a dungeon zones into the leader's copy (Classic
+        // and retail). A dungeon with no lockout picks its copy only by the group's recent instance, which a new group does not have
+        // yet, so without it the first member to zone in opened a second, fresh copy. Only the copy the leader stands in: an older solo
+        // instance id may since have been freed and given to someone else's copy. A dungeon finder group is not sent into a used copy.
         if (InstanceMap* leaderInstance = leader->GetMap()->ToInstanceMap())
+        {
             leaderInstance->TrySetOwningGroup(this);
+            if (leaderInstance->GetOwningGroup() == this && !isLFGGroup())
+                SetRecentInstance(leaderInstance->GetId(), leader->GetGUID(), leaderInstance->GetInstanceId());
+        }
 
         bool addMemberResult = AddMember(leader);
         ASSERT(addMemberResult); // If the leader can't be added to a new group because it appears full, something is clearly wrong.
@@ -236,6 +244,10 @@ void Group::LoadGroupFromDB(Field* fields)
     m_leaderFactionGroup = Player::GetFactionGroupForRace(leader->Race);
     m_leaderName = leader->Name;
     m_lootMethod = LootMethod(fields[1].GetUInt8());
+    // a group saved with a method Classic mode no longer offers (made before it, or before the methods were limited) goes back to
+    // Group Loot, the method every new group starts with
+    if (!IsLootMethodAllowed(m_lootMethod))
+        m_lootMethod = GROUP_LOOT;
     m_looterGuid = ObjectGuid::Create<HighGuid::Player>(fields[2].GetUInt64());
     m_lootThreshold = ItemQualities(fields[3].GetUInt8());
 
@@ -1472,6 +1484,24 @@ Group::CountdownInfo const* Group::GetCountdownInfo(CountdownTimerType timerType
 void Group::SetLootMethod(LootMethod method)
 {
     m_lootMethod = method;
+}
+
+bool Group::IsLootMethodAllowed(LootMethod method)
+{
+    switch (method)
+    {
+        case FREE_FOR_ALL:
+        case MASTER_LOOT:
+        case GROUP_LOOT:
+            return true;
+        case ROUND_ROBIN:
+        case NEED_BEFORE_GREED:
+        case PERSONAL_LOOT:
+            // live groups never use these (no kill in any capture); Personal Loot would also leave a shared boss corpse open to everyone
+            return !sWorld->getBoolConfig(CONFIG_LOOT_SHARED_ENCOUNTER_LOOT);
+        default:
+            return false;
+    }
 }
 
 void Group::SetLooterGuid(ObjectGuid guid)

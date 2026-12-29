@@ -2512,8 +2512,10 @@ struct ConsumablesState
 struct WeaponUpkeep
 {
     ObjectGuid guid;               // empty when the slot holds no weapon
-    uint32     temp_enchant = 0;   // SpellItemEnchantment id in TEMP_ENCHANTMENT_SLOT, 0 = none
+    uint32     temp_enchant = 0;   // stone or oil: SpellItemEnchantment id in TEMP_ENCHANTMENT_SLOT, 0 = none
     Ms         temp_remaining{0};
+    uint32     imbue_enchant = 0;  // poison or shaman imbue: the id in IMBUE_ENCHANTMENT_SLOT, 0 = none
+    Ms         imbue_remaining{0};
 };
 struct TotemUpkeep
 {

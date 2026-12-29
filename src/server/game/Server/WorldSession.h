@@ -596,6 +596,7 @@ namespace WorldPackets
         class PartyInviteResponse;
         class PartyUninvite;
         class GroupDecline;
+        class QuickJoinRequestInvite;
         class RequestPartyMemberStats;
         class PartyMemberFullState;
         class SetPartyLeader;
@@ -629,6 +630,7 @@ namespace WorldPackets
         class RaidMarkersChanged;
         class ClearRaidMarker;
         class SetRestrictPingsToAssistants;
+        class DoCountdown;
         class SendPingUnit;
         class SendPingWorldPoint;
         class SendPingCooldown;
@@ -1490,6 +1492,7 @@ class TC_GAME_API WorldSession
         void HandleRequestRaidInfoOpcode(WorldPackets::Party::RequestRaidInfo& packet);
 
         void HandlePartyInviteOpcode(WorldPackets::Party::PartyInviteClient& packet);
+        void HandleQuickJoinRequestInvite(WorldPackets::Party::QuickJoinRequestInvite& packet);
         void HandlePartyInviteResponseOpcode(WorldPackets::Party::PartyInviteResponse& packet);
         void HandlePartyUninviteOpcode(WorldPackets::Party::PartyUninvite& packet);
         void HandleSetPartyLeaderOpcode(WorldPackets::Party::SetPartyLeader& packet);
@@ -1512,6 +1515,7 @@ class TC_GAME_API WorldSession
         void HandleSetEveryoneIsAssistant(WorldPackets::Party::SetEveryoneIsAssistant& packet);
         void HandleClearRaidMarker(WorldPackets::Party::ClearRaidMarker& packet);
         void HandleSetRestrictPingsToAssistants(WorldPackets::Party::SetRestrictPingsToAssistants const& setRestrictPingsToAssistants);
+        void HandleDoCountdown(WorldPackets::Party::DoCountdown const& doCountdown);
         void HandleSendPingUnit(WorldPackets::Party::SendPingUnit const& pingUnit);
         void HandleSendPingWorldPoint(WorldPackets::Party::SendPingWorldPoint const& pingWorldPoint);
         void HandleSendPingCooldown(WorldPackets::Party::SendPingCooldown const& pingCooldown);
@@ -2035,6 +2039,8 @@ class TC_GAME_API WorldSession
         TransactionCallback& AddTransactionCallback(TransactionCallback&& callback);
         SQLQueryHolderCallback& AddQueryHolderCallback(SQLQueryHolderCallback&& callback);
 
+        bool CanUseBank(ObjectGuid bankerGUID = ObjectGuid::Empty) const;
+
     private:
         void ProcessQueryCallbacks();
 
@@ -2090,8 +2096,6 @@ class TC_GAME_API WorldSession
     private:
         // private trade methods
         void moveItems(Item* myItems[], Item* hisItems[]);
-
-        bool CanUseBank(ObjectGuid bankerGUID = ObjectGuid::Empty) const;
 
         // logging helper
         void LogUnexpectedOpcode(WorldPacket* packet, char const* status, const char *reason);

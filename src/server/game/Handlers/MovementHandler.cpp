@@ -238,6 +238,31 @@ void WorldSession::HandleMoveWorldportAck()
         return;
     }
 
+    // A map left behind by an earlier battleground (players stuck on it) can carry the instance id of the one the player is going to:
+    // it has no or another Battleground, so AddPlayer below would find no map of its own and assert in GetBgMap. Send the player home.
+    if (player->InBattleground())
+    {
+        if (BattlegroundMap* bgMap = newMap->ToBattlegroundMap())
+        {
+            Battleground* bg = player->GetBattleground();
+            if (!bgMap->GetBG() || bgMap->GetBG() != bg)
+            {
+                TC_LOG_ERROR("network", "Battleground map {} (instance {}) belongs to no or another battleground, porting {} ({}) to homebind",
+                    newMap->GetId(), newMap->GetInstanceId(), player->GetName(), player->GetGUID().ToString());
+                if (bg)
+                {
+                    if (player->IsInvitedForBattlegroundInstance(player->GetBattlegroundId()))
+                        bg->DecreaseInvitedCount(player->GetBGTeam());
+                    player->RemoveBattlegroundQueueId(player->m_bgData.queueId);
+                }
+                player->SetBattlegroundId(0, BATTLEGROUND_TYPE_NONE, BATTLEGROUND_QUEUE_NONE);
+                player->SetBGTeam(TEAM_OTHER);
+                player->TeleportTo(player->m_homebind);
+                return;
+            }
+        }
+    }
+
     // Classic 1.60: a release to a graveyard on another map is checked for a buried Z here, once the map exists (Player::RepopAtGraveyard)
     WorldLocation arrival = loc.Location;
     if (graveyardId)

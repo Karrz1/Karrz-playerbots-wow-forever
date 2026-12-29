@@ -55,6 +55,12 @@ using namespace ClassicBlackrockSpire;
 
 namespace
 {
+    // Dark Iron Dwarf Runes on Emberseer's platform: West, SW, NW, S, N, SE, NE and the hidden one under the platform
+    constexpr uint32 EmberseerRuneEntries[] = { 175266, 175267, 175268, 175269, 175270, 175271, 175272, 175187 };
+}
+
+namespace
+{
     enum ClassicBrsInstanceData : uint32
     {
         AREATRIGGER_ENTER_UBRS      = 2046,
@@ -328,6 +334,7 @@ public:
             _dialogueTimer = 0;
             _emberseerCheckTimer = 0;
             _emberseerFightTimer = 0;
+            _emberseerRuneTimer = 0;
         }
 
         ClassicDungeonEncounterTracker _encounterTracker{ *this, ClassicBlackrockSpireEncounterBossEntries };
@@ -378,6 +385,14 @@ public:
             InstanceScript::OnGameObjectCreate(go);
 
             bool const ubrsDoorDone = GetData(TYPE_EVENT_DOOR_UBRS) == DONE;
+
+            // the Dark Iron Dwarf Runes around Emberseer's platform (VMaNGOS generic scripts 175266-175270)
+            if (std::ranges::find(EmberseerRuneEntries, go->GetEntry()) != std::end(EmberseerRuneEntries))
+            {
+                _emberseerRuneGUIDs.push_back(go->GetGUID());
+                if (GetData(TYPE_EMBERSEER) == IN_PROGRESS && !_emberseerRuneTimer)
+                    go->SetGoState(GO_STATE_ACTIVE);
+            }
 
             switch (go->GetEntry())
             {
@@ -499,6 +514,16 @@ public:
                 case NPC_THE_BEAST:
                     _beastGUID = creature->GetGUID();
                     break;
+                case 16080: // Mor Grayhoof
+                case 16042: // Lord Valthalak
+                    // Dungeon Set 2 boss, summoned once by a trigger that despawns: lost to a grid unload after a wipe, the quest
+                    // could not be done again in this instance
+                    ClassicKeepEventSummonLoaded(creature);
+                    break;
+                case NPC_SOLAKAR:
+                    // Summoned after the last Rookery wave, with TYPE_SOLAKAR set DONE: Father Flame cannot call him again
+                    ClassicKeepEventSummonLoaded(creature);
+                    break;
                 case NPC_BLACKHAND_SUMMONER:
                 case NPC_BLACKHAND_VETERAN:
                     _roomEventMobGUIDs.push_back(creature->GetGUID());
@@ -540,6 +565,7 @@ public:
                         HandleGameObject(_emberseerCombatDoorGUID, false);
                         _emberseerCheckTimer = 1200;
                         _emberseerFightTimer = 68000;
+                        _emberseerRuneTimer = 65000;
                     }
                     else if (data == DONE)
                     {
@@ -547,6 +573,7 @@ public:
                         HandleGameObject(_emberseerOutDoorGUID, true);
                         _emberseerCheckTimer = 0;
                         _emberseerFightTimer = 0;
+                        SetEmberseerRunes(false);
                     }
                     else
                     {
@@ -555,6 +582,7 @@ public:
                         HandleGameObject(_emberseerCombatDoorGUID, true);
                         _emberseerCheckTimer = 0;
                         _emberseerFightTimer = 0;
+                        SetEmberseerRunes(false);
                     }
                     _encounter[TYPE_EMBERSEER] = data;
                     break;
@@ -591,6 +619,9 @@ public:
                         _stadiumMobsAlive = 0;
                         _stadiumWaves = 0;
                         _stadiumWaveGroups.clear();
+                        _stadiumDesertedChecks = 0;
+                        _dialogueTimer = 0;                 // the talk stops too, or it goes on and sends the waves by itself
+                        _rendGUID.Clear();                  // the next try brings a new Rend
                     }
                     _encounter[type] = data;
                     break;
@@ -619,6 +650,15 @@ public:
                         DoUseDoorOrButton(_drakkisathDoor1GUID);
                         DoUseDoorOrButton(_drakkisathDoor2GUID);
                     }
+                    // WoW Forever hotfix of 10 December 2026: "Chromatic Elite Guards will now respawn with General Drakkisath". A
+                    // party that killed the two guards and then wiped on him found him alone on the next pull; the guards beside
+                    // his dais now come back when he resets (his evade sets NOT_STARTED, SAI event 7).
+                    if (data == NOT_STARTED && _encounter[TYPE_DRAKKISATH] == IN_PROGRESS)
+                        if (Creature* drakkisath = instance->GetCreature(_drakkisathGUID))
+                        {
+                            Position const drakkisathHome = drakkisath->GetHomePosition();
+                            ClassicRespawnDeadSpawns(instance, NPC_CHROMATIC_ELITE_GUARD, &drakkisathHome, 30.0f);
+                        }
                     _encounter[TYPE_DRAKKISATH] = data;
                     break;
                 case DATA_SORT_ROOM_EVENT_MOBS:
@@ -832,10 +872,34 @@ public:
         // VMaNGOS fail script 48842 (no player alive within 100 yards): Emberseer and the Incarcerators respawn caged,
         // the doors reopen. The fight itself starts 68 s after the altar (65 s growth + 3 s yell), when the flags the
         // template sets (immune to players, uninteractible) come off and he engages the room.
+        // VMaNGOS: at growth 3 (65 s after the altar, with Full Strength) every rune lights up (generic 175267, SET_GO_STATE
+        // active; the West rune by its use, IN_USE taken off 1 s later); when the event ends, kill or wipe (map event end
+        // scripts 48841 / 48842 -> 175270), they all go back to ready (the West one by a reset to its spawn state).
+        void SetEmberseerRunes(bool active)
+        {
+            _emberseerRuneTimer = 0;
+            for (ObjectGuid const& guid : _emberseerRuneGUIDs)
+            {
+                if (GameObject* rune = instance->GetGameObject(guid))
+                {
+                    rune->SetGoState(active ? GO_STATE_ACTIVE : GO_STATE_READY);
+                    rune->RemoveFlag(GO_FLAG_IN_USE);
+                }
+            }
+        }
+
         void UpdateEmberseerEvent(uint32 diff)
         {
             if (GetData(TYPE_EMBERSEER) != IN_PROGRESS)
                 return;
+
+            if (_emberseerRuneTimer)
+            {
+                if (_emberseerRuneTimer <= diff)
+                    SetEmberseerRunes(true);
+                else
+                    _emberseerRuneTimer -= diff;
+            }
 
             if (_emberseerFightTimer)
             {
@@ -1303,10 +1367,49 @@ public:
                 _stadiumEventTimer = 60000;
         }
 
+        // Inside: near the middle of the arena and on its side of the entry door (a raid waiting outside the shut door does not count)
+        bool IsLivingPlayerInStadium() const
+        {
+            Position const& center = aStadiumLocs[2];
+            GameObject const* door = instance->GetGameObject(_gythEntryDoorGUID);
+            for (MapReference const& ref : instance->GetPlayers())
+            {
+                Player const* player = ref.GetSource();
+                if (!player || !player->IsAlive() || !player->IsWithinDist2d(center.GetPositionX(), center.GetPositionY(), 100.0f))
+                    continue;
+
+                if (!door)
+                    return true;
+
+                float const inwardX = center.GetPositionX() - door->GetPositionX();
+                float const inwardY = center.GetPositionY() - door->GetPositionY();
+                if ((player->GetPositionX() - door->GetPositionX()) * inwardX + (player->GetPositionY() - door->GetPositionY()) * inwardY > 0.0f)
+                    return true;
+            }
+            return false;
+        }
+
         // Replaces VMaNGOS InstanceData::OnCreatureEvade (no TC hook): a summoned stadium creature that evades fails the event.
         // Also emulates OPTION_AGGRO_TOGETHER for the wave groups.
         void CheckStadiumCreatures()
         {
+            // Between two waves there is nobody who could evade: a raid that died or left then would find the entry door shut for good
+            if (_encounter[TYPE_STADIUM] == IN_PROGRESS && !IsLivingPlayerInStadium())
+            {
+                if (++_stadiumDesertedChecks >= 10)
+                {
+                    SetData(TYPE_STADIUM, FAIL);
+                    std::vector<ObjectGuid> const summons = std::exchange(_stadiumEvadeWatch, {});
+                    for (ObjectGuid const& guid : summons)
+                        if (Creature* creature = instance->GetCreature(guid))
+                            if (creature->IsAlive())
+                                creature->DespawnOrUnsummon();
+                    return;
+                }
+            }
+            else
+                _stadiumDesertedChecks = 0;
+
             std::vector<ObjectGuid> watch = _stadiumEvadeWatch;
             _stadiumEvadeWatch.clear();
             bool failed = false;
@@ -1407,12 +1510,15 @@ public:
         uint32 _stadiumCheckTimer;
 
         std::array<ObjectGuid, MAX_ROOMS> _roomRuneGUID;
+        GuidVector _emberseerRuneGUIDs;
+        uint32 _emberseerRuneTimer = 0;
         std::array<std::list<ObjectGuid>, MAX_ROOMS> _roomEventMobGUIDSorted;
         std::list<ObjectGuid> _roomEventMobGUIDs;
         std::list<ObjectGuid> _incanceratorGUIDs;   // VMaNGOS GetIncanceratorGUIDList() - used by scripts outside this folder
         std::list<ObjectGuid> _rookeryEggGUIDs;     // VMaNGOS GetRookeryEggGUIDList() - used by scripts outside this folder
         std::vector<ObjectGuid> _stadiumSpectatorGUIDs;
         std::vector<ObjectGuid> _stadiumEvadeWatch;
+        uint32 _stadiumDesertedChecks = 0;
         std::vector<std::vector<ObjectGuid>> _stadiumWaveGroups;
 
         bool _bannokSpawned;
@@ -1708,7 +1814,8 @@ private:
 
 // Rookery Egg (175124). The vanilla chain is trap spell 16474 -> trap 175622 -> spell 15745 -> Rookery Whelp 10161 and depends
 // on those spells existing in the client data. The egg's trap radius is zeroed in the database so the core trap stays quiet and
-// this script hatches the whelp itself: a living player within three yards of an egg that is not frozen (VMaNGOS radius 3).
+// this script hatches the whelp itself: a living player within three yards of an egg that is not frozen (VMaNGOS radius 3), or a
+// Rookery Hatcher's Disturb Rookery Egg (below).
 struct classic_go_rookery_egg : public GameObjectAI
 {
     enum
@@ -1729,7 +1836,7 @@ struct classic_go_rookery_egg : public GameObjectAI
         }
         _tickMs = EGG_TICK_MS;
 
-        if (!me->isSpawned() || me->getLootState() != GO_READY || me->GetGoState() != GO_STATE_READY)
+        if (!CanHatch(me))
             return;
 
         for (MapReference const& ref : me->GetMap()->GetPlayers())
@@ -1738,16 +1845,49 @@ struct classic_go_rookery_egg : public GameObjectAI
             if (!player || !player->IsAlive() || !player->IsWithinDist(me, float(EGG_RADIUS)))
                 continue;
 
-            if (Creature* whelp = me->SummonCreature(NPC_ROOKERY_WHELP, me->GetPosition(), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 30s))
-                if (whelp->AI())
-                    whelp->AI()->AttackStart(player);
-            me->DespawnOrUnsummon(0ms, 5min);
+            Hatch(me, player);
             return;
         }
     }
 
+    static bool CanHatch(GameObject* egg)
+    {
+        return egg->isSpawned() && egg->getLootState() == GO_READY && egg->GetGoState() == GO_STATE_READY;
+    }
+
+    // the whelp comes out and attacks, the egg is gone for five minutes
+    static void Hatch(GameObject* egg, Unit* target)
+    {
+        if (Creature* whelp = egg->SummonCreature(NPC_ROOKERY_WHELP, egg->GetPosition(), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 30s))
+            if (whelp->AI() && target)
+                whelp->AI()->AttackStart(target);
+        egg->DespawnOrUnsummon(0ms, 5min);
+    }
+
 private:
     uint32 _tickMs;
+};
+
+// 15746 - Disturb Rookery Egg. Live (EG Link combat logs, CC BY 4.0, 42 kills): a Rookery Hatcher casts it about once a fight. Its
+// effect would only "use" the egg's trap, whose spell chain the client lacks (see the egg above), so the egg hatches here and the
+// whelp attacks the hatcher's target. The egg it reaches is chosen by conditions (world 2026_12_25_72).
+class classic_spell_ubrs_disturb_rookery_egg : public SpellScript
+{
+    void HandleDisturb(SpellEffIndex effIndex)
+    {
+        PreventHitDefaultEffect(effIndex);
+        GameObject* egg = GetHitGObj();
+        if (!egg || !classic_go_rookery_egg::CanHatch(egg))
+            return;
+
+        Unit* caster = GetCaster();
+        classic_go_rookery_egg::Hatch(egg, caster ? caster->GetVictim() : nullptr);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_ubrs_disturb_rookery_egg::HandleDisturb, EFFECT_0, SPELL_EFFECT_ACTIVATE_OBJECT);
+    }
 };
 
 void AddSC_classic_instance_blackrock_spire()
@@ -1759,4 +1899,5 @@ void AddSC_classic_instance_blackrock_spire()
     RegisterGameObjectAI(classic_go_rookery_egg);
     new classic_at_ubrs_the_beast();
     RegisterSpellScript(classic_spell_ubrs_freeze_rookery_egg);
+    RegisterSpellScript(classic_spell_ubrs_disturb_rookery_egg);
 }

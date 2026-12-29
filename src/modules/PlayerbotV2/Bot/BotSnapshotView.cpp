@@ -1141,7 +1141,7 @@ std::vector<uint32> BotSnapshotView::known_ranks(uint32 spell_id) const
 
 bool BotSnapshotView::weapon_enchant_from(WeaponUpkeep const& w, uint32 spell_id) const
 {
-    if (!w.temp_enchant)
+    if (!w.temp_enchant && !w.imbue_enchant)
         return false;
     for (uint32 const rank : SpellFamily::Ranks(spell_id))
     {
@@ -1151,8 +1151,8 @@ bool BotSnapshotView::weapon_enchant_from(WeaponUpkeep const& w, uint32 spell_id
         // 54 alone never found Windfury / Flametongue Weapon on the weapon, so an idle shaman cast it again every 30 s (Orgrimmar meter 12-12:
         // ~65 imbue casts an hour, live players 0.03).
         for (SpellEffectInfo const& eff : si->GetEffects())
-            if ((eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) || eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2))
-                && uint32(eff.MiscValue) == w.temp_enchant)
+            if ((eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) && uint32(eff.MiscValue) == w.temp_enchant)
+                || (eff.IsEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY_2) && uint32(eff.MiscValue) == w.imbue_enchant))
                 return true;
     }
     return false;

@@ -29,6 +29,7 @@
 #include "StringConvert.h"
 #include "StringFormat.h"
 #include "ThreadPool.h"
+#include "ToolStatus.h"
 #include "Util.h"
 #include "VMapDefinitions.h"
 #include "WmoRoadFile.h"
@@ -44,10 +45,6 @@
 #include <unordered_map>
 #include <vector>
 #include <cstdio>
-
-#if defined(_WIN32) && defined(_M_X64)
-#include <Windows.h>
-#endif
 
 //-----------------------------------------------------------------------------
 
@@ -203,10 +200,12 @@ uint32 GenerateUniqueObjectId(uint32 clientId, uint16 clientDoodadId, bool isWmo
 static std::mutex ExtractedModelsMutex;
 std::unordered_map<std::string, ExtractedModelData> ExtractedModels;
 
-std::pair<ExtractedModelData*, bool> BeginModelExtraction(std::string const& outputName)
+std::pair<ExtractedModelData*, bool> BeginModelExtraction(std::string const& outputName, bool isWmo)
 {
     std::scoped_lock lock(ExtractedModelsMutex);
     auto [itr, isNew] = ExtractedModels.try_emplace(outputName);
+    if (isNew)
+        itr->second.IsWmo = isWmo;
     return { &itr->second, isNew };
 }
 
@@ -218,7 +217,7 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
     fname = GetPlainName(fname);
     NormalizeFileName(fname);
 
-    auto [model, shouldExtract] = BeginModelExtraction(fname);
+    auto [model, shouldExtract] = BeginModelExtraction(fname, true);
     if (!shouldExtract)
     {
         model->Wait();
@@ -246,19 +245,14 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
         return nullptr;
 
     bool file_ok = true;
+    Trinity::ToolStatus::CurrentFile currentFile(originalName);
     WMORoot froot(originalName);
     if (!froot.open())
-    {
-        printf("Couldn't open RootWmo!!!\n");
         return nullptr;
-    }
+
     std::string szLocalFile = Trinity::StringFormat("{}/{}", szWorkDirWmo, fname);
-    FILE* output = fopen(szLocalFile.c_str(), "wb");
-    if(!output)
-    {
-        printf("couldn't open %s for writing!\n", szLocalFile.c_str());
-        return nullptr;
-    }
+    Trinity::ToolStatus::OutputFile outputFile(szLocalFile);
+    FILE* output = outputFile.get();
     froot.ConvertToVMAPRootWmo(output);
     WMODoodadData& doodads = *(model->Doodads = std::make_unique<WMODoodadData>());
     std::swap(doodads, froot.DoodadData);
@@ -271,11 +265,13 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
     {
         std::string s = Trinity::StringFormat("FILE{:08X}.xxx", froot.groupFileDataIDs[i]);
         WMOGroup& fgroup = groups.emplace_back(s);
+        Trinity::ToolStatus::SetCurrentFile(s);
         if (!fgroup.open(&froot))
         {
             printf("Could not open all Group file for: %s\n", fname.c_str());
-            file_ok = false;
-            break;
+            outputFile.Close();
+            remove(szLocalFile.c_str());
+            return nullptr;
         }
     }
 
@@ -318,7 +314,7 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
     fwrite(&Wmo_nVertices, sizeof(int), 1, output);
     // store the correct no of groups
     fwrite(&groupCount, sizeof(uint32), 1, output);
-    fclose(output);
+    outputFile.Close();
 
     // Road-aware mmaps Phase 2: write the .vmo.road sidecar IF this WMO
     // had any road materials. Skipping when there are no road materials
@@ -330,8 +326,8 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
     if (anyRoadMaterial && hasAnyRoadTriangle)
     {
         std::string sidecarPath = szLocalFile + ".road";
-        FILE* sf = fopen(sidecarPath.c_str(), "wb");
-        if (sf)
+        Trinity::ToolStatus::OutputFile sidecar(sidecarPath);
+        FILE* sf = sidecar.get();
         {
             TrinityCore::WmoRoad::WmoRoadFileHeader hdr;
             hdr.nGroups = static_cast<uint32>(perGroupRoadFlags.size());
@@ -351,7 +347,6 @@ ExtractedModelData const* ExtractSingleWmo(std::string& fname)
                 if (gh.flagsBytes > 0)
                     fwrite(packed.data(), 1, packed.size(), sf);
             }
-            fclose(sf);
         }
     }
 
@@ -411,15 +406,20 @@ void ParsMapFiles()
 
         for (MapEntry const* mapEntry : maps)
         {
-            threadPool.PostWork([mapEntry, &wdts]
+            threadPool.PostWork(Trinity::ToolStatus::Guarded([mapEntry, &wdts]
             {
                 if (WDTFile* WDT = Trinity::Containers::MapGetValuePtr(wdts, mapEntry->Id))
                 {
                     int16 parentMapId = mapEntry->ParentMapID;
                     std::vector<WDTFile*> parentWDTs;
-                    while (parentMapId >= 0)
+                    while (parentMapId >= 0 && parentWDTs.size() < map_ids.size())
                     {
-                        parentWDTs.push_back(Trinity::Containers::MapGetValuePtr(wdts, mapEntry->ParentMapID));
+                        // the WDT of the parent can be missing (not installed, damaged)
+                        WDTFile* parentWDT = Trinity::Containers::MapGetValuePtr(wdts, mapEntry->ParentMapID);
+                        if (!parentWDT)
+                            break;
+
+                        parentWDTs.push_back(parentWDT);
 
                         auto parentMapItr = std::ranges::find(map_ids, uint32(parentMapId), &MapEntry::Id);
                         if (parentMapItr == map_ids.end())
@@ -458,7 +458,7 @@ void ParsMapFiles()
                     }
                     printf("Processing Map %u Done\n", mapEntry->Id);
                 }
-            });
+            }));
         }
 
         threadPool.Join();
@@ -473,8 +473,8 @@ void TryLoadDB2(char const* name, DB2CascFileSource* source, DB2FileLoader* db2,
     }
     catch (std::exception const& e)
     {
-        printf("Fatal error: Invalid %s file format! %s\n%s\n", name, CASC::HumanReadableCASCError(GetCascError()), e.what());
-        exit(1);
+        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, Trinity::StringFormat("The game table {} could not be read ({}): {}",
+            name, CASC::HumanReadableCASCError(GetCascError()), e.what()).c_str());
     }
 }
 
@@ -522,11 +522,15 @@ void ReadMapTable()
     for (MapEntry& map : map_ids)
     {
         int16 parentMapId = map.ParentMapID;
-        while (parentMapId >= 0)
+        while (parentMapId >= 0 && map.ChildDepth < map_ids.size()) // a chain longer than the list goes round in a circle
         {
+            auto parentItr = idToIndex.find(parentMapId);
+            if (parentItr == idToIndex.end())
+                break;
+
             ++map.ChildDepth;
 
-            MapEntry& parent = map_ids[idToIndex[parentMapId]];
+            MapEntry& parent = map_ids[parentItr->second];
             parent.IsParent = true;
 
             parentMapId = parent.ParentMapID;
@@ -738,42 +742,8 @@ static bool RetardCheck()
     return true;
 }
 
-#if defined(_WIN32) && defined(_M_X64)
-// Prints where the extractor crashed as offsets into this exe, so that a player's install log is enough to look the crash up in the pdb
-static LONG WINAPI PrintCrashLocation(EXCEPTION_POINTERS* exception)
+static int ExtractAll(int argc, char ** argv)
 {
-    DWORD64 const base = reinterpret_cast<DWORD64>(GetModuleHandleW(nullptr));
-    CONTEXT context = *exception->ContextRecord;
-    printf("\nCRASH 0x%08lX at exe+0x%llX, please report these lines:\n", exception->ExceptionRecord->ExceptionCode, context.Rip - base);
-    for (int32 frame = 0; frame < 32 && context.Rip; ++frame)
-    {
-        DWORD64 imageBase = 0;
-        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
-        printf("  %s+0x%llX\n", imageBase == base ? "exe" : "other", context.Rip - (imageBase ? imageBase : base));
-        if (function)
-        {
-            PVOID handlerData = nullptr;
-            DWORD64 establisherFrame = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisherFrame, nullptr);
-        }
-        else
-        {
-            // a leaf function: the return address is on top of the stack
-            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
-            context.Rsp += 8;
-        }
-    }
-    fflush(stdout);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-#endif
-
-int main(int argc, char ** argv)
-{
-#if defined(_WIN32) && defined(_M_X64)
-    SetUnhandledExceptionFilter(&PrintCrashLocation);
-#endif
-
     Trinity::VerifyOsVersion();
 
     Trinity::Locale::Init();
@@ -865,6 +835,9 @@ int main(int argc, char ** argv)
         return 1;
     }
 
+    // An estimate: the largest buildings need a few hundred MB while they are converted
+    Threads = Trinity::ToolStatus::LimitThreadsByMemory(Threads, 512 * 1024 * 1024);
+
     // Extract models, listed in GameObjectDisplayInfo.dbc
     ExtractGameobjectModels();
 
@@ -891,8 +864,14 @@ int main(int argc, char ** argv)
         static_cast<unsigned long long>(g_wmoGroupsWithMOBR.load()),
         static_cast<unsigned long long>(g_wmoGroupsNoMOBR.load()));
 
-    printf("Extract %s. Work complete. No errors.\n", VMAP::VMAP_MAGIC);
+    Trinity::ToolStatus::PrintSkippedFiles("Run Battle.net's Scan and Repair if something is missing in the world.");
+    printf("Extract %s. Work complete. " SZFMTD " damaged files.\n", VMAP::VMAP_MAGIC, Trinity::ToolStatus::GetSkippedFileCount());
     return 0;
+}
+
+int main(int argc, char ** argv)
+{
+    return Trinity::ToolStatus::Run("vmap4extractor", [&] { return ExtractAll(argc, argv); }, false);
 }
 
 #if TRINITY_COMPILER_IS_MICROSOFT

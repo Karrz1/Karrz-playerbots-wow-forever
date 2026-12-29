@@ -33,6 +33,7 @@
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "GridStates.h"
+#include "CreatureGroups.h"
 #include "Group.h"
 #include "InstanceLockMgr.h"
 #include "InstancePackets.h"
@@ -2447,6 +2448,8 @@ void Map::DoRespawn(SpawnObjectType type, ObjectGuid::LowType spawnId, uint32 gr
             Creature* obj = new Creature();
             if (!obj->LoadFromDB(spawnId, this, true, true))
                 delete obj;
+            else if (CreatureGroup* formation = obj->GetFormation())
+                formation->MemberRespawned(obj);
             break;
         }
         case SPAWN_TYPE_GAMEOBJECT:
@@ -3562,6 +3565,9 @@ void InstanceMap::UpdateInstanceLock(UpdateBossStateSaveDataEvent const& updateS
 
         MapDb2Entries entries{ GetEntry(), GetMapDifficulty() };
 
+        // the first boss kill gives the raid its lockout: from then on its dead creatures are kept (Instance.PersistRaidTrash)
+        bool const respawnsWerePersisted = PersistsRespawnTimes();
+
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
         if (entries.IsInstanceIdBound())
@@ -3595,6 +3601,9 @@ void InstanceMap::UpdateInstanceLock(UpdateBossStateSaveDataEvent const& updateS
                 InstanceLockUpdateEvent(GetInstanceId(), i_data->UpdateBossStateSaveData(oldData ? *oldData : "", updateSaveDataEvent),
                     instanceCompletedEncounters, updateSaveDataEvent.DungeonEncounter, i_data->GetEntranceLocationForCompletedEncounters(playerCompletedEncounters)));
 
+            // a player is saved to this instance now, whoever first opened it (that player may have left)
+            i_respawnsPersisted = true;
+
             if (isNewLock)
             {
                 WorldPackets::Instance::InstanceSaveCreated data;
@@ -3606,6 +3615,15 @@ void InstanceMap::UpdateInstanceLock(UpdateBossStateSaveDataEvent const& updateS
 
             // the Classic raid info panel only refreshes from SMSG_INSTANCE_INFO
             player->SendRaidInfo();
+        }
+
+        // what was killed on the way to this boss had its normal respawn time and was only kept in memory: from now on it stays
+        // dead until the lockout resets, as what dies after the kill does, and it is written so it survives an unload or a restart
+        if (!respawnsWerePersisted && PersistsRespawnTimes())
+        {
+            KeepCreatureSpawnsDead(i_creaturesKilledBeforeLockout, trans);
+            i_creaturesKilledBeforeLockout.clear();
+            SaveAllRespawnInfosDB(trans);
         }
 
         CharacterDatabase.CommitTransaction(trans);
@@ -3644,6 +3662,11 @@ void InstanceMap::UpdateInstanceLock(UpdateAdditionalSaveDataEvent const& update
                 oldData = &playerLock->GetData()->Data;
 
             bool isNewLock = !playerLock || playerLock->IsNew() || playerLock->IsExpired();
+
+            // a raid saves a player only with a boss kill (live: no raid ID for trash or events before the first boss); script
+            // values set before that (ZG's Edge of Madness pick, ...) travel with the instance until the first kill writes them
+            if (isNewLock && IsRaid() && !instanceCompletedEncounters && !sWorld->getBoolConfig(CONFIG_INSTANCE_BIND_ON_ENTRY))
+                continue;
 
             InstanceLock const* newLock = sInstanceLockMgr.UpdateInstanceLockForPlayer(trans, player->GetGUID(), entries,
                 InstanceLockUpdateEvent(GetInstanceId(), i_data->UpdateAdditionalSaveData(oldData ? *oldData : "", updateSaveDataEvent),
@@ -3977,7 +4000,9 @@ void BattlegroundMap::RemoveAllPlayers()
 void BattlegroundMap::Update(uint32 diff)
 {
     Map::Update(diff);
-    _battlegroundScript->OnUpdate(diff);
+    // a map whose players could not be moved out outlives its Battleground, the script still points to it
+    if (m_bg)
+        _battlegroundScript->OnUpdate(diff);
 }
 
 AreaTrigger* Map::GetAreaTrigger(ObjectGuid const& guid)
@@ -4122,6 +4147,72 @@ void Map::SaveRespawnInfoDB(RespawnInfo const& info, CharacterDatabaseTransactio
     stmt->setUInt16(3, GetId());
     stmt->setUInt32(4, GetInstanceId());
     CharacterDatabase.ExecuteOrAppend(dbTrans, stmt);
+}
+
+// Everything that died before this map started keeping its respawn times (a raid's first boss kill gives it a lockout) is
+// only in memory; write it now so it stays dead over an unload or a restart like what dies afterwards.
+void Map::SaveAllRespawnInfosDB(CharacterDatabaseTransaction dbTrans)
+{
+    if (!PersistsRespawnTimes())
+        return;
+
+    for (RespawnInfo const* info : *_respawnTimes)
+        SaveRespawnInfoDB(*info, dbTrans);
+}
+
+// Creature spawns that died before this map kept its respawn times (a raid before its first boss kill) stay dead from now on,
+// like those that die afterwards (Creature::setDeathState). A spawn that has respawned in the meantime is left alone.
+void Map::KeepCreatureSpawnsDead(std::unordered_set<ObjectGuid::LowType> const& spawnIds, CharacterDatabaseTransaction dbTrans)
+{
+    time_t const never = std::numeric_limits<time_t>::max();
+    for (ObjectGuid::LowType spawnId : spawnIds)
+    {
+        Creature* deadCreature = nullptr;
+        bool respawned = false;
+        auto bounds = _creatureBySpawnIdStore.equal_range(spawnId);
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        {
+            if (itr->second->IsAlive())
+                respawned = true;
+            else
+                deadCreature = itr->second;
+        }
+        if (respawned)
+            continue;
+
+        // its own timer: a corpse that is still there, or a compatibility-mode spawn that respawns by itself
+        if (deadCreature)
+            deadCreature->KeepDeadUntilLockoutReset();
+
+        RespawnInfo kept{};
+        if (RespawnInfo* info = GetRespawnInfo(SPAWN_TYPE_CREATURE, spawnId))
+        {
+            if (info->respawnTime == never)
+                continue;
+
+            // the respawn queue only takes an earlier time for a spawn, so the entry is replaced
+            kept.type = info->type;
+            kept.spawnId = info->spawnId;
+            kept.entry = info->entry;
+            kept.gridId = info->gridId;
+            kept.respawnTime = never;
+            DeleteRespawnInfo(info, dbTrans);
+            if (!AddRespawnInfo(kept))
+                continue;
+        }
+        else if (deadCreature)
+        {
+            // compatibility mode: the creature holds its respawn time itself and the queue has no entry for it
+            kept.type = SPAWN_TYPE_CREATURE;
+            kept.spawnId = spawnId;
+            kept.entry = deadCreature->GetEntry();
+            kept.respawnTime = never;
+        }
+        else
+            continue;
+
+        SaveRespawnInfoDB(kept, dbTrans);
+    }
 }
 
 void Map::LoadRespawnTimes()

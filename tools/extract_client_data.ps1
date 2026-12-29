@@ -86,7 +86,40 @@ function Write-Step($msg) {
 function Fail($msg) {
     Write-Host ""
     Write-Host "ERROR: $msg" -ForegroundColor Red
+    $global:ExtractFailReason = "$msg"   # extract-data.ps1 puts it in its own message, which is the one the launcher shows
     exit 1
+}
+
+# The map tools write why they stopped (one short text) to extract-error.txt in the folder they run in and end with one of these exit codes.
+$EXIT_WRITE_FAILED = 3; $EXIT_OUT_OF_MEMORY = 4
+function Clear-ToolReason { Remove-Item -LiteralPath (Join-Path $OutputPath 'extract-error.txt') -Force -ErrorAction SilentlyContinue }
+function Get-ToolReason {
+    try { ((Get-Content -LiteralPath (Join-Path $OutputPath 'extract-error.txt') -Encoding UTF8 -ErrorAction Stop) -join ' ').Trim() } catch { '' }
+}
+# Ends the run for a tool that stopped: its own reason first, then what is known about the exit code, else the given general advice.
+function Stop-Tool([string]$Tool, [int]$Code, [string]$Advice) {
+    $why = Get-ToolReason
+    $hint = Get-CrashHint $Code
+    $head = if ($Code -ge 0 -and $Code -lt 256) { "$Tool failed with exit code $Code." } else { "$Tool failed with exit code $Code ($('0x{0:X8}' -f $Code))." }
+    Fail (@($head, $why, $(if ($hint) { $hint } elseif (-not $why) { $Advice })) | Where-Object { $_ } | Out-String).Trim()
+}
+
+# What an exit code of a tool means when it is Windows that ended it. Empty for the tools' own codes.
+function Get-CrashHint([int]$Code) {
+    $url = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+    $fix = "Install the current Microsoft Visual C++ runtime from $url (run the file, press Install or Repair), restart the PC, then run this again; finished steps are kept."
+    if ($Code -in -1073741515, -1073741701) { return "Windows could not load a part the tool needs: the Microsoft Visual C++ runtime (x64) is missing or damaged. $fix" }   # 0xC0000135, 0xC000007B
+    if ($Code -ne -1073741819) { return '' }   # 0xC0000005
+    # Known cause: a runtime older than 14.40 crashes our programs at their first lock.
+    $have = ''
+    foreach ($dir in $OutputPath, (Join-Path "$env:SystemRoot" 'System32')) {
+        $dll = Join-Path $dir 'msvcp140.dll'
+        if (-not (Test-Path -LiteralPath $dll)) { continue }
+        try { $v = (Get-Item -LiteralPath $dll).VersionInfo; if ($v.FileMajorPart) { $have = [version]"$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)" } } catch { }
+        break
+    }
+    if ($have -and $have -lt [version]'14.40') { return "The tool crashed, and this PC has an old Microsoft Visual C++ runtime ($have), which is a known cause. $fix" }
+    "The tool crashed. If its last lines above name a file, run Battle.net's Scan and Repair. Otherwise post the lines that start with CRASH in our Discord."
 }
 
 function Format-Size($bytes) {
@@ -201,15 +234,13 @@ try {
     if (Test-Done 'maps') { Write-Host "Already done (resuming)." }
     else {
         $eFlag = if ($MapsOnly) { "3" } else { "15" }
+        Clear-ToolReason
         & ".\mapextractor.exe" -i "$ClientPath" -o "$OutputPath" -e $eFlag -f 1 -l $Locale @productArgs
         if ($LASTEXITCODE -eq 2) {
             Fail "mapextractor could not read some map tiles of Eastern Kingdoms / Kalimdor from the game client (exit code 2).
 The game is not completely downloaded or is damaged: let Battle.net finish downloading it, run its Scan and Repair, then run this again."
         }
-        if ($LASTEXITCODE -ne 0) {
-            Fail "mapextractor failed with exit code $LASTEXITCODE.
-Check stdout above; usual culprits: CASC init failure, wrong client path, antivirus."
-        }
+        if ($LASTEXITCODE -ne 0) { Stop-Tool 'mapextractor' $LASTEXITCODE 'Check stdout above; usual culprits: CASC init failure, wrong client path, antivirus.' }
         # mapextractor ends with exit code 0 when it could open no locale of the client ("No locales detected"): check what it wrote
         if (-not (Test-Path (Join-Path $OutputPath 'dbc')) -or -not (Get-ChildItem (Join-Path $OutputPath 'maps') -Filter '*.map' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
             Fail "mapextractor could not read the game client in $ClientPath as product '$Product' (no dbc or maps were written). Check stdout above."
@@ -240,19 +271,21 @@ Check stdout above; usual culprits: CASC init failure, wrong client path, antivi
     $localeArgs = @("-dl", $Locale)
     $vmapArgs = @("-d", "$ClientPath") + $productArgs + $localeArgs
     if ($Threads -gt 0) { $vmapArgs += @("--threads", "$Threads") }
+    Clear-ToolReason
     & ".\vmap4extractor.exe" @vmapArgs
     $vmapExit = $LASTEXITCODE
-    if ($vmapExit -ne 0 -and $Threads -ne 1) {
+    # a full disk or a blocked file stays that way with one thread
+    if ($vmapExit -ne 0 -and $vmapExit -ne $EXIT_WRITE_FAILED -and $Threads -ne 1) {
         # A crash with all cores (seen on a many-core VPS: 0xC0000005) is retried once on one thread, which also needs the least memory.
         # The first exit code stays in the log so the crash itself can be looked into.
         Write-Warning ("vmap4extractor stopped with exit code $vmapExit ({0}). Trying again on one thread (slower)..." -f ('0x{0:X8}' -f $vmapExit))
         foreach ($junk in 'Buildings', 'dir_bin') { Remove-Item (Join-Path $OutputPath $junk) -Recurse -Force -ErrorAction SilentlyContinue }
+        Clear-ToolReason
         & ".\vmap4extractor.exe" (@("-d", "$ClientPath") + $productArgs + $localeArgs + @("--threads", "1"))
         $vmapExit = $LASTEXITCODE
     }
     if ($vmapExit -ne 0) {
-        Fail "vmap4extractor failed with exit code $vmapExit ($('0x{0:X8}' -f $vmapExit)).
-Its output above says why (the client could not be opened as product '$Product', or a leftover Buildings/dir_bin/ in $OutputPath).
+        Stop-Tool 'vmap4extractor' $vmapExit "Its output above says why (the client could not be opened as product '$Product', or a leftover Buildings/dir_bin/ in $OutputPath).
 If the game shows an update in the Battle.net app, let it finish first; with a game that is up to date, run Battle.net's Scan and Repair for it."
     }
 
@@ -260,10 +293,14 @@ If the game shows an update in the Battle.net app, let it finish first; with a g
     Write-Step "Step 3/4: vmap4assembler (Buildings/ -> vmaps/)"
     $asmArgs = @("Buildings", "vmaps")
     if ($Threads -gt 0) { $asmArgs += @("--threads", "$Threads") }
+    Clear-ToolReason
     & ".\vmap4assembler.exe" @asmArgs
-    if ($LASTEXITCODE -ne 0) {
-        Fail "vmap4assembler failed with exit code $LASTEXITCODE."
+    if ($LASTEXITCODE -eq $EXIT_OUT_OF_MEMORY -and $Threads -ne 1) {
+        Write-Warning 'vmap4assembler ran out of memory. Trying again on one thread (slower)...'
+        Clear-ToolReason
+        & ".\vmap4assembler.exe" 'Buildings' 'vmaps' '--threads' '1'
     }
+    if ($LASTEXITCODE -ne 0) { Stop-Tool 'vmap4assembler' $LASTEXITCODE 'Check stdout above, then run it again.' }
     $noTile = @($StartTiles | Where-Object { $m = $_.Substring(0, 4); -not (Test-Path -LiteralPath (Join-Path $OutputPath "vmaps\$m\$_.vmtile")) })
     foreach ($m in '0000', '0001') { if (-not (Test-Path -LiteralPath (Join-Path $OutputPath "vmaps\$m\$m.vmtree"))) { $noTile += $m } }
     if ($noTile.Count) {
@@ -274,12 +311,14 @@ If the game shows an update in the Battle.net app, let it finish first; with a g
 
     # --- Step 4: mmaps_generator -------------------------------------------
     Write-Step "Step 4/4: mmaps_generator (dbc+maps+vmaps -> mmaps/)"
-    $mmapArgs = @("--input", "$OutputPath", "--output", "$OutputPath", "--silent")
-    if ($Threads -gt 0) { $mmapArgs += @("--threads", "$Threads") }
+    $mmapThreads = $Threads
     # run it as a process so the progress can be shown: one line per minute with the number of maps finished so far
     $expect = @{}
     foreach ($f in Get-ChildItem (Join-Path $OutputPath 'maps') -Filter '*.tilelist' -ErrorAction SilentlyContinue) { if ($f.Name -match '^(\d{4})') { $expect[[int]$Matches[1]] = 1 } }
     foreach ($d in Get-ChildItem (Join-Path $OutputPath 'vmaps') -Directory -ErrorAction SilentlyContinue) { if ($d.Name -match '^\d+$') { $expect[[int]$d.Name] = 1 } }
+    while ($true) {
+    $mmapArgs = @("--input", "$OutputPath", "--output", "$OutputPath", "--silent", "--threads", "$mmapThreads")
+    Clear-ToolReason
     $gen = Start-Process (Join-Path (Get-Location).Path 'mmaps_generator.exe') -ArgumentList $mmapArgs -WorkingDirectory (Get-Location).Path -NoNewWindow -PassThru
     $null = $gen.Handle   # Windows PowerShell 5.1 leaves ExitCode empty unless the process handle is read right after the start
     try { $gen.PriorityClass = 'BelowNormal' } catch { }
@@ -290,10 +329,12 @@ If the game shows an update in the Battle.net app, let it finish first; with a g
         Write-Host ("Pathfinding data: {0} tiles written, {1} of about {2} maps started, still working ({3} minutes so far)..." -f $tiles, $done, $expect.Count, [math]::Round($clock.Elapsed.TotalMinutes))
     }
     $genCode = $gen.ExitCode
-    if ($genCode -ne 0) {
-        Fail "mmaps_generator failed with exit code $genCode.
-Check that dbc/, maps/, and vmaps/0000/*.vmtree exist in OutputPath."
+    if ($genCode -ne $EXIT_OUT_OF_MEMORY -or $mmapThreads -le 1) { break }
+    # the tiles it finished are kept, so the next try goes on from there
+    $mmapThreads = [math]::Max(1, [math]::Floor($mmapThreads / 2))
+    Write-Warning "mmaps_generator ran out of memory. Going on with $mmapThreads thread(s)..."
     }
+    if ($genCode -ne 0) { Stop-Tool 'mmaps_generator' $genCode 'Check that dbc/, maps/, and vmaps/0000/*.vmtree exist in OutputPath.' }
     # Safety net: a map that has game files but still no navmesh (the generator skips "junk"/dev maps by default) is built on its own,
     # because naming a map id builds it whatever the skip options say. Without one the server logs "Could not load MMAP ... result: 2".
     $ids = @()
@@ -302,9 +343,16 @@ Check that dbc/, maps/, and vmaps/0000/*.vmtree exist in OutputPath."
     $missing = @($ids | Sort-Object -Unique | Where-Object { -not (Test-Path (Join-Path $OutputPath ('mmaps\{0:D4}.mmap' -f $_))) })
     foreach ($id in $missing) {
         Write-Host "Building the navigation mesh of map $id on its own..."
-        $one = @("--input", "$OutputPath", "--output", "$OutputPath", "--silent", "$id")
-        if ($Threads -gt 0) { $one += @("--threads", "$Threads") }
-        & ".\mmaps_generator.exe" @one
+        Clear-ToolReason
+        & ".\mmaps_generator.exe" --input "$OutputPath" --output "$OutputPath" --silent "$id" --threads "$mmapThreads"
+        if ($LASTEXITCODE -eq $EXIT_OUT_OF_MEMORY -and $mmapThreads -gt 1) {
+            $mmapThreads = 1
+            Write-Warning 'mmaps_generator ran out of memory. Trying again on one thread...'
+            Clear-ToolReason
+            & ".\mmaps_generator.exe" --input "$OutputPath" --output "$OutputPath" --silent "$id" --threads 1
+        }
+        # a map without ground may end with another code and is only reported below; these two would leave a map half built
+        if ($LASTEXITCODE -in $EXIT_WRITE_FAILED, $EXIT_OUT_OF_MEMORY) { Stop-Tool 'mmaps_generator' $LASTEXITCODE '' }
     }
     $still = @($missing | Where-Object { -not (Test-Path (Join-Path $OutputPath ('mmaps\{0:D4}.mmap' -f $_))) })
     $have = @(Get-ChildItem (Join-Path $OutputPath 'mmaps') -Filter '*.mmap' -ErrorAction SilentlyContinue).Count

@@ -173,7 +173,7 @@ void AuctionPosting::BuildAuctionItem(WorldPackets::AuctionHouse::AuctionItem* a
         auctionItem->Item.emplace();
         auctionItem->Item->Initialize(Items[0]);
         auctionItem->Charges = Items[0]->GetSpellCharges();
-        for (uint8 i = 0; i < MAX_INSPECTED_ENCHANTMENT_SLOT; i++)
+        for (uint8 i = 0; i <= IMBUE_ENCHANTMENT_SLOT; i++)    // the imbue slot (8) right after the inspected ones
         {
             uint32 enchantId = Items[0]->GetEnchantmentId(EnchantmentSlot(i));
             if (!enchantId)
@@ -197,7 +197,8 @@ void AuctionPosting::BuildAuctionItem(WorldPackets::AuctionHouse::AuctionItem* a
         if (MinBid)
             auctionItem->MinBid = MinBid;
 
-        if (uint64 minIncrement = CalculateMinIncrement())
+        // live sends no increment while nobody has bid: the first bid is the starting bid
+        if (uint64 minIncrement = !Bidder.IsEmpty() ? CalculateMinIncrement() : 0)
             auctionItem->MinIncrement = minIncrement;
 
         if (BuyoutOrUnitPrice)

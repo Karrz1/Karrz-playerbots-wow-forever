@@ -880,8 +880,8 @@ struct TC_GAME_API ItemTemplate
     float GetPriceRandomValue() const { return ExtendedData->PriceRandomValue; }
     float GetPriceVariance() const { return ExtendedData->PriceVariance; }
     uint32 GetBuyCount() const { return std::max<uint32>(ExtendedData->VendorStackCount, 1u); }
-    uint32 GetBuyPrice() const { return ExtendedData->BuyPrice; }
-    uint32 GetSellPrice() const { return ExtendedData->SellPrice; }
+    uint32 GetBuyPrice() const { return ClassicBuyPrice; }            // what a vendor asks, see Item::GetBuyPrice
+    uint32 GetSellPrice() const { return ClassicSellPrice; }          // what a vendor pays, see Item::GetSellPrice
     InventoryType GetInventoryType() const { return InventoryType(ExtendedData->InventoryType); }
     int32 GetAllowableClass() const { return ExtendedData->AllowableClass; }
     Trinity::RaceMask<int32, 2> GetAllowableRace() const { return ExtendedData->AllowableRace; }
@@ -943,6 +943,8 @@ struct TC_GAME_API ItemTemplate
     // Classic 1.60: the vanilla weapon damage (classic_item_damage). The client data only gives an item level, and the item level
     // tables match vanilla for melee weapons alone: bows, guns, crossbows, wands, thrown and caster weapons were hand-set in vanilla.
     // 0 = not set, the item level tables apply.
+    uint32 ClassicBuyPrice;         // Classic 1.60: vendor asking price at the base item level, worked out at load (Item::GetBuyPrice)
+    uint32 ClassicSellPrice;        // Classic 1.60: vendor price at the base item level, worked out at load (Item::GetSellPrice)
     float ClassicMinDamage;
     float ClassicMaxDamage;
 

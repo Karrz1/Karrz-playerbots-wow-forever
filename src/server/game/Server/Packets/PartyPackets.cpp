@@ -148,6 +148,48 @@ void PartyUninvite::Read()
     _worldPacket >> SizedString::Data(Reason);
 }
 
+WorldPacket const* ConfirmPartyInvite::Write()
+{
+    // Field by field as in the 20 official messages: party, target, 12 zero bytes, the referrer's name length (9 bits) and a bit that
+    // is set when the 13 bytes after the referrer's realm are all zero (they hold 3 or 1 only in messages about friends and club
+    // members, which this server does not send), the referrer, their realm, the 13 bytes, the referrer's name, the time, the target's
+    // level, specialization, item level, a byte that is 3 in every message, the target's roles, the target's name length (9 bits and
+    // a clear bit) and the target's name.
+    _worldPacket << PartyGUID;
+    _worldPacket << TargetGUID;
+    _worldPacket << uint64(0);
+    _worldPacket << uint32(0);
+    _worldPacket << SizedString::BitsSize<9>(ReferrerName);
+    _worldPacket << Bits<1>(true);
+    _worldPacket.FlushBits();
+    _worldPacket << ReferrerGUID;
+    _worldPacket << uint32(ReferrerVirtualRealmAddress);
+    _worldPacket << uint32(0);
+    _worldPacket << uint32(0);
+    _worldPacket << uint32(0);
+    _worldPacket << uint8(0);
+    _worldPacket << SizedString::Data(ReferrerName);
+    _worldPacket << Time;
+    _worldPacket << uint8(TargetLevel);
+    _worldPacket << uint32(TargetSpecID);
+    _worldPacket << uint32(TargetItemLevel);
+    _worldPacket << uint8(3);
+    _worldPacket << uint8(TargetRoles);
+    _worldPacket << SizedString::BitsSize<9>(TargetName);
+    _worldPacket << Bits<1>(false);
+    _worldPacket.FlushBits();
+    _worldPacket << SizedString::Data(TargetName);
+
+    return &_worldPacket;
+}
+
+void QuickJoinRequestInvite::Read()
+{
+    _worldPacket >> TargetGUID;
+    _worldPacket >> PartyGUID;
+    _worldPacket >> Bits<1>(Accept);
+}
+
 WorldPacket const* GroupDecline::Write()
 {
     _worldPacket << SizedString::BitsSize<9>(Name);
@@ -815,6 +857,14 @@ void SetRestrictPingsToAssistants::Read()
 {
     _worldPacket >> OptionalInit(PartyIndex);
     _worldPacket >> As<int32>(RestrictTo);
+    if (PartyIndex)
+        _worldPacket >> *PartyIndex;
+}
+
+void DoCountdown::Read()
+{
+    _worldPacket >> OptionalInit(PartyIndex);
+    _worldPacket >> TotalTime;
     if (PartyIndex)
         _worldPacket >> *PartyIndex;
 }

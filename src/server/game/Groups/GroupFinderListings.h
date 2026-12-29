@@ -38,6 +38,8 @@ namespace GroupFinderListings
     TC_GAME_API void PostBotListing(Player const* leader, uint32 categoryId, std::vector<uint32> const& activities,
                                     std::string const& name, std::string const& comment, uint8 playStyle);
     TC_GAME_API void RemoveBotListing(Player const* leader);
+    // The roles a player ticked in the Group Finder (lfg::PLAYER_ROLE_* mask, 0 = none)
+    TC_GAME_API uint8 RolesOf(Player const* player);
     // The category a player's own listing was posted in (0 = none): the module learns the dungeon category from it.
     TC_GAME_API uint32 CategoryOf(Player const* leader);
 }

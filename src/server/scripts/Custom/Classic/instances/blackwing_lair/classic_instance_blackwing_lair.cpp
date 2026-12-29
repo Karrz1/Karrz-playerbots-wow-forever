@@ -43,6 +43,7 @@
 #include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "ThreatManager.h"
+#include "World.h"
 #include "classic_blackwing_lair.h"
 #include "classic_script_text.h"
 #include <algorithm>
@@ -1034,6 +1035,30 @@ class classic_spell_bwl_suppression_aura : public SpellScript
     }
 };
 
+// 23170 - Brood Affliction: Bronze (Chromaggus): every 5 s a 25% chance of Time Stop 23171 on the afflicted player, as VMaNGOS rolls it
+// (SpellAuras.cpp, periodic trigger of 23170, sourced there). The core's spell fix names 23171 as the trigger, which stunned on every tick.
+class classic_spell_bwl_brood_affliction_bronze : public AuraScript
+{
+    static constexpr uint32 SPELL_TIME_STOP = 23171;
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_TIME_STOP });
+    }
+
+    void HandlePeriodic(AuraEffect const* aurEff)
+    {
+        PreventDefaultAction();
+        if (roll_chance(25))
+            GetTarget()->CastSpell(GetTarget(), SPELL_TIME_STOP, CastSpellExtraArgs(aurEff));
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(classic_spell_bwl_brood_affliction_bronze::HandlePeriodic, EFFECT_0, SPELL_AURA_PERIODIC_TRIGGER_SPELL);
+    }
+};
+
 /*######
 ## at_orb_of_command (Blackrock Spire, map 0)
 ######*/
@@ -1047,15 +1072,16 @@ public:
     {
         if (pAt->ID == CLASSIC_BWL_AT_ORB_OF_COMMAND)
         {
-            Corpse* pCorpse = pPlayer->GetCorpse();
-            if (pCorpse &&
-                pPlayer->isDead() &&
-                pPlayer->GetQuestRewardStatus(CLASSIC_BWL_QUEST_BLACKHANDS_COMMAND) &&
-                pCorpse->GetMapId() == CLASSIC_BWL_MAP_ID)
+            // A ghost whose corpse lies in Blackwing Lair goes back in at the orb. Player::GetCorpse only finds a corpse on the
+            // player's own map, and this trigger is in Blackrock Mountain, so the corpse is found by its location. The ghost comes
+            // back to life on arrival (HandleMoveWorldportAck), where the corpse is turned to bones on its own map.
+            if (pPlayer->isDead() &&
+                pPlayer->HasCorpse() &&
+                pPlayer->GetCorpseLocation().GetMapId() == CLASSIC_BWL_MAP_ID &&
+                (sWorld->getBoolConfig(CONFIG_INSTANCE_IGNORE_ATTUNEMENT) || pPlayer->GetQuestRewardStatus(CLASSIC_BWL_QUEST_BLACKHANDS_COMMAND)))
             {
-                pPlayer->ResurrectPlayer(0.5f);
-                pPlayer->SpawnCorpseBones();
                 pPlayer->TeleportTo(CLASSIC_BWL_MAP_ID, -7672.32f, -1107.05f, 396.651f, 0.785398f);
+                return true;
             }
         }
 
@@ -1424,6 +1450,7 @@ void AddSC_classic_instance_blackwing_lair()
     RegisterGameObjectAI(classic_go_suppression);
     RegisterGameObjectAI(classic_go_chromaggus_lever);
     RegisterSpellScript(classic_spell_bwl_suppression_aura);
+    RegisterSpellScript(classic_spell_bwl_brood_affliction_bronze);
     new classic_at_orb_of_command();
     new classic_at_enter_vael_room();
     RegisterCreatureAI(classic_npc_death_talon);

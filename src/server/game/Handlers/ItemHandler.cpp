@@ -67,6 +67,13 @@ void WorldSession::HandleSplitItemOpcode(WorldPackets::Item::SplitItem& splitIte
         return;
     }
 
+    // moving part of a stack out of the bank or into it needs the bank open, like a swap (AzerothCore 08d517d)
+    if ((_player->IsBankPos(src) || _player->IsBankPos(dst)) && !CanUseBank())
+    {
+        TC_LOG_DEBUG("network", "HandleSplitItemOpcode - Unit ({}) not found or you can't interact with him.", _player->PlayerTalkClass->GetInteractionData().SourceGuid.ToString());
+        return;
+    }
+
     _player->SplitItem(src, dst, splitItem.Quantity);
 }
 
@@ -144,6 +151,10 @@ void WorldSession::HandleAutoEquipItemSlotOpcode(WorldPackets::Item::AutoEquipIt
     if (!item || item->GetPos() != srcPos || srcPos == dstPos)
         return;
 
+    // equipping straight from the bank needs the bank open (AzerothCore 08d517d)
+    if (_player->IsBankPos(srcPos) && !CanUseBank())
+        return;
+
     _player->SwapItem(srcPos, dstPos);
 }
 
@@ -206,6 +217,10 @@ void WorldSession::HandleAutoEquipItemOpcode(WorldPackets::Item::AutoEquipItem& 
     Item* srcItem  = _player->GetItemByPos(autoEquipItem.PackSlot, autoEquipItem.Slot);
     if (!srcItem)
         return;                                         // only at cheat
+
+    // equipping straight from the bank needs the bank open (AzerothCore 08d517d)
+    if (_player->IsBankPos(autoEquipItem.PackSlot, autoEquipItem.Slot) && !CanUseBank())
+        return;
 
     uint16 dest;
     InventoryResult msg = _player->CanEquipItem(NULL_SLOT, dest, srcItem, !srcItem->IsBag());
@@ -328,6 +343,15 @@ void WorldSession::HandleAutoEquipItemOpcode(WorldPackets::Item::AutoEquipItem& 
         if ((autoEquipItem.PackSlot == INVENTORY_SLOT_BAG_0 && autoEquipItem.Slot < REAGENT_BAG_SLOT_END) || (dstbag == INVENTORY_SLOT_BAG_0 && dstslot < REAGENT_BAG_SLOT_END))
             _player->ApplyItemDependentAuras((Item*)nullptr, false);
     }
+
+    // Live opens a bag's window when it is equipped into a bag slot: SMSG_OPEN_CONTAINER with the bag's guid, seen 5 times in the
+    // December 2026 captures, each right after the CMSG_AUTO_EQUIP_ITEM that put the bag on
+    if (srcItem->IsBag() && srcItem->GetBagSlot() == INVENTORY_SLOT_BAG_0 && srcItem->GetSlot() >= INVENTORY_SLOT_BAG_START && srcItem->GetSlot() < INVENTORY_SLOT_BAG_END)
+    {
+        WorldPacket openContainer(SMSG_OPEN_CONTAINER, 18);
+        openContainer << srcItem->GetGUID();
+        SendPacket(&openContainer);
+    }
 }
 
 void WorldSession::HandleDestroyItemOpcode(WorldPackets::Item::DestroyItem& destroyItem)
@@ -354,6 +378,10 @@ void WorldSession::HandleDestroyItemOpcode(WorldPackets::Item::DestroyItem& dest
         _player->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND);
         return;
     }
+
+    // an item in the bank can only be reached with the bank open (AzerothCore 08d517d)
+    if (_player->IsBankPos(pos) && !CanUseBank())
+        return;
 
     if (item->GetTemplate()->HasFlag(ITEM_FLAG_NO_USER_DESTROY))
     {
@@ -453,7 +481,8 @@ void WorldSession::HandleSellItemOpcode(WorldPackets::Item::SellItem const& sell
     }
 
     Item* pItem = _player->GetItemByGuid(sellItem.ItemGUID);
-    if (!pItem)
+    // GetItemByGuid also finds bank items: a vendor only buys from the bags (AzerothCore 08d517d)
+    if (!pItem || _player->IsBankPos(pItem->GetPos()))
     {
         _player->SendSellError(SELL_ERR_CANT_FIND_ITEM, creature, sellItem.ItemGUID);
         return;
@@ -630,7 +659,9 @@ void WorldSession::HandleListInventoryOpcode(WorldPackets::NPC::Hello& packet)
     // Fix: on the initial click, send NIOR only and mark the interaction.
     // The client event handler sets PIM+48, opens MerchantFrame, which then
     // sends another CMSG_LIST_INVENTORY to fetch the actual vendor data.
-    if (!GetPlayer()->PlayerTalkClass->GetInteractionData().IsInteractingWith(packet.Unit, PlayerInteractionType::Vendor))
+    // Only a vendor in reach starts the interaction; for anything else SendListInventory answers with the error.
+    if (!GetPlayer()->PlayerTalkClass->GetInteractionData().IsInteractingWith(packet.Unit, PlayerInteractionType::Vendor)
+        && GetPlayer()->GetNPCIfCanInteractWith(packet.Unit, UNIT_NPC_FLAG_VENDOR, UNIT_NPC_FLAG_2_NONE))
     {
         GetPlayer()->PlayerTalkClass->GetInteractionData().StartInteraction(packet.Unit, PlayerInteractionType::Vendor);
 
@@ -720,15 +751,20 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid)
             if (ItemExtendedCostEntry const* iece = sItemExtendedCostStore.LookupEntry(vendorItem->ExtendedCost))
                 basePrice = iece->Money;
 
-            uint64 price = uint64(floor(basePrice * discountMod));
+            // Classic 1.60: live vendors round a reputation discount up (3855 copper less 10% = 3470, EG Link vendor lists, 627 of 627)
+            uint64 price = discountMod < 1.0f ? uint64(std::ceil(double(basePrice) * discountMod)) : basePrice;
 
             if (float priceMod = _player->GetTotalAuraModifier(SPELL_AURA_MOD_VENDOR_ITEMS_PRICES))
                 price -= CalculatePct(price, priceMod);
 
-            price = _player->ApplyClassicLegacyPriceMod(price, 0);   // Legacy perk Bartering
+            price = _player->ApplyClassicLegacyPriceMod(price, 1);   // Legacy perk Bartering
 
             if (basePrice > 0)
+            {
                 price = std::max(uint64(1), price);
+                if (!vendorItem->ExtendedCost)          // discounts never go below what a vendor pays for it
+                    price = std::max(uint64(Item::GetSellPrice(itemTemplate, itemTemplate->GetQuality(), itemTemplate->GetBaseItemLevel())) * itemTemplate->GetBuyCount(), price);
+            }
 
             item.MuID = slot + 1; // client expects counting to start at 1
             item.Type = vendorItem->Type;
@@ -790,6 +826,10 @@ void WorldSession::HandleAutoStoreBagItemOpcode(WorldPackets::Item::AutoStoreBag
 
     Item* item = _player->GetItemByPos(packet.ContainerSlotA, packet.SlotA);
     if (!item)
+        return;
+
+    // out of a bank bag, or into one, needs the bank open (AzerothCore 08d517d)
+    if ((_player->IsBankPos(packet.ContainerSlotA, packet.SlotA) || _player->IsBankPos(packet.ContainerSlotB, NULL_SLOT)) && !CanUseBank())
         return;
 
     if (!_player->IsValidPos(packet.ContainerSlotB, NULL_SLOT, false))      // can be autostore pos
@@ -872,7 +912,7 @@ void WorldSession::HandleWrapItem(WorldPackets::Item::WrapItem& packet)
     TC_LOG_DEBUG("network", "HandleWrapItem - Receive giftContainerSlot = {}, giftSlot = {}, itemContainerSlot = {}, itemSlot = {}", giftContainerSlot, giftSlot, itemContainerSlot, itemSlot);
 
     Item* gift = _player->GetItemByPos(giftContainerSlot, giftSlot);
-    if (!gift)
+    if (!gift || (Player::IsBankPos(gift->GetPos()) && !CanUseBank()))
     {
         _player->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, gift, nullptr);
         return;
@@ -885,7 +925,7 @@ void WorldSession::HandleWrapItem(WorldPackets::Item::WrapItem& packet)
     }
 
     Item* item = _player->GetItemByPos(itemContainerSlot, itemSlot);
-    if (!item)
+    if (!item || (Player::IsBankPos(item->GetPos()) && !CanUseBank()))
     {
         _player->SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, item, nullptr);
         return;
@@ -973,16 +1013,13 @@ void WorldSession::HandleWrapItem(WorldPackets::Item::WrapItem& packet)
     item->ReplaceAllItemFlags(ITEM_FIELD_FLAG_WRAPPED);
     item->SetState(ITEM_CHANGED, _player);
 
-    if (item->GetState() == ITEM_NEW) // save new item, to have alway for `character_gifts` record in `item_instance`
-    {
-        // after save it will be impossible to remove the item from the queue
-        RemoveItemFromUpdateQueueOf(item, _player);
-        item->SaveToDB(trans);                                   // item gave inventory record unchanged and can be save standalone
-    }
-    CharacterDatabase.CommitTransaction(trans);
-
     uint32 count = 1;
     _player->DestroyItemCount(gift, count, true);
+
+    // The `character_gifts` record needs the item in `item_instance`. Save the bags with it: an item that was never saved before
+    // has no place in `character_inventory` yet, saved alone it was gone at the next login.
+    _player->SaveInventoryAndGoldToDB(trans);
+    CharacterDatabase.CommitTransaction(trans);
 }
 
 void WorldSession::HandleSocketGems(WorldPackets::Item::SocketGems& socketGems)
@@ -1225,11 +1262,13 @@ void WorldSession::HandleCancelTempEnchantmentOpcode(WorldPackets::Item::CancelT
     if (!item)
         return;
 
-    if (!item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+    // Classic 1.60: the packet names only the equipment slot. The stone or oil goes first, the poison or imbue on the next cancel.
+    EnchantmentSlot const slot = item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT) ? TEMP_ENCHANTMENT_SLOT : IMBUE_ENCHANTMENT_SLOT;
+    if (!item->GetEnchantmentId(slot))
         return;
 
-    GetPlayer()->ApplyEnchantment(item, TEMP_ENCHANTMENT_SLOT, false);
-    item->ClearEnchantment(TEMP_ENCHANTMENT_SLOT);
+    GetPlayer()->ApplyEnchantment(item, slot, false);
+    item->ClearEnchantment(slot);
 }
 
 void WorldSession::HandleGetItemPurchaseData(WorldPackets::Item::GetItemPurchaseData& packet)

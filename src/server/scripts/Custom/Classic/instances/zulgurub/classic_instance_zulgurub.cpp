@@ -26,8 +26,10 @@
 #include "GameEventMgr.h"
 #include "GameTime.h"
 #include "InstanceScript.h"
+#include "GameObject.h"
 #include "Log.h"
 #include "Map.h"
+#include "MapReference.h"
 #include "MotionMaster.h"
 #include "Player.h"
 #include "Random.h"
@@ -60,8 +62,11 @@ ClassicZgEncounterId const ClassicZgEncounterIds[] =
     { CLASSIC_ZG_BOSS_GAHZRANKA, 790 },
     { CLASSIC_ZG_BOSS_ARLOKK,    791 },
     { CLASSIC_ZG_BOSS_JINDO,     792 },
-    { CLASSIC_ZG_BOSS_HAKKAR,    793 }
-    // TODO(classic): 787 (Bloodlord Mandokir) and 788 (Edge of Madness) have no VMaNGOS boss state
+    { CLASSIC_ZG_BOSS_HAKKAR,    793 },
+    // VMaNGOS kept no state for these two. Without one their kill wrote no instance lock: with Instance.BindOnEntry 0 a raid that
+    // killed only Mandokir or the madness boss was not saved to the instance.
+    { CLASSIC_ZG_BOSS_MANDOKIR,  787 },
+    { CLASSIC_ZG_BOSS_EDGE_OF_MADNESS, 788 }
 };
 
 // VMaNGOS TYPE_* -> TC boss id (-1: not a boss state)
@@ -94,7 +99,7 @@ public:
     struct classic_instance_zulgurub_InstanceScript : public InstanceScript
     {
         explicit classic_instance_zulgurub_InstanceScript(InstanceMap* map) : InstanceScript(map),
-            m_ohgan(*this, "Ohgan", NOT_STARTED), m_randomBoss(*this, "RandomBoss", 0)
+            m_ohgan(*this, "Ohgan", NOT_STARTED), m_randomBoss(*this, "RandomBoss", 0), m_madnessSummoned(*this, "MadnessSummoned", 0)
         {
             SetHeaders(ClassicZulGurubDataHeader);
             SetBossNumber(CLASSIC_ZG_MAX_BOSSES);
@@ -114,6 +119,11 @@ public:
         // VMaNGOS m_auiEncounter[]: boss slots are TC boss states, the rest are kept here
         PersistentInstanceScriptValue<uint32> m_ohgan;          // [7]
         PersistentInstanceScriptValue<uint32> m_randomBoss;     // [9]
+        PersistentInstanceScriptValue<uint32> m_madnessSummoned;    // TC only: the Edge of Madness boss is up (summoned, not dead)
+        ObjectGuid m_madnessBossGUID;
+        ObjectGuid m_arlokkGongGUID;
+        ObjectGuid::LowType m_arlokkGongSpawnId = 0;
+        uint32 m_madnessCheckTimer = 3 * IN_MILLISECONDS;
         uint32 m_thekalDeathTime;                               // [5] (not persisted: transient timer)
         uint32 m_thekalRezTime;                                 // [6] (not persisted: transient timer)
         bool m_randomBossSpawned;
@@ -256,9 +266,80 @@ public:
                     if (pCreature->GetSpawnId())
                         m_gahzrankaSpawnId = pCreature->GetSpawnId();
                     break;
+                case CLASSIC_ZG_BOSS_ENTRY_GRILEK:
+                case CLASSIC_ZG_BOSS_ENTRY_HAZZARAH:
+                case CLASSIC_ZG_BOSS_ENTRY_RENATAKI:
+                case CLASSIC_ZG_BOSS_ENTRY_WUSHOOLAY:
+                    m_madnessBossGUID = pCreature->GetGUID();
+                    // The madness boss is summoned at the brazier. TC deletes a summon when its grid unloads (GridUnload, 5 min with
+                    // nobody near), so a long corpse run after a wipe lost him with the raid's Mojo Madness. VMaNGOS never had that.
+                    if (pCreature->IsSummon())
+                        pCreature->setActive(true);
+                    break;
                 default:
                     break;
             }
+        }
+
+        void OnGameObjectCreate(GameObject* go) override
+        {
+            InstanceScript::OnGameObjectCreate(go);
+
+            if (go->GetEntry() == CLASSIC_ZG_GO_GONG_OF_BETHEKK)
+            {
+                m_arlokkGongGUID = go->GetGUID();
+                if (go->GetSpawnId())
+                    m_arlokkGongSpawnId = go->GetSpawnId();
+            }
+        }
+
+        // Arlokk is summoned by the Gong of Bethekk, which sets her encounter IN_PROGRESS and refuses to ring again while it is.
+        // Only her return home after a wipe put it back. A summon that goes away any other way (her 15 minutes run out before
+        // anyone pulls her, or her grid unloads with nobody near) left the encounter IN_PROGRESS and the gong silent for the rest of
+        // the instance. Leaving alive and unbeaten now puts the gong back the way her wipe reset does.
+        void OnCreatureRemove(Creature* creature) override
+        {
+            InstanceScript::OnCreatureRemove(creature);
+
+            if (creature->GetEntry() != CLASSIC_ZG_NPC_ARLOKK || !creature->IsAlive() || GetBossState(CLASSIC_ZG_BOSS_ARLOKK) != IN_PROGRESS)
+                return;
+
+            SetData(CLASSIC_ZG_TYPE_ARLOKK, NOT_STARTED);
+            if (GameObject* gong = instance->GetGameObject(m_arlokkGongGUID))
+                gong->Respawn();
+            else if (m_arlokkGongSpawnId)
+                instance->Respawn(SPAWN_TYPE_GAMEOBJECT, m_arlokkGongSpawnId);
+        }
+
+        // The madness boss is not saved with the map: after a restart (or anything else that took him away) he is summoned again
+        // once a player comes near his spot, as long as this instance's Mojo Madness summoned him and he has not died.
+        void Update(uint32 diff) override
+        {
+            if (m_madnessCheckTimer > diff)
+            {
+                m_madnessCheckTimer -= diff;
+                return;
+            }
+            m_madnessCheckTimer = 3 * IN_MILLISECONDS;
+
+            uint32 const boss = GetData(CLASSIC_ZG_TYPE_RANDOM_BOSS);
+            if (!uint32(m_madnessSummoned) || !boss)
+                return;
+
+            if (Creature* present = instance->GetCreature(m_madnessBossGUID))
+                if (present->IsAlive())
+                    return;
+
+            bool playerNear = false;
+            for (MapReference const& ref : instance->GetPlayers())
+                if (Player* player = ref.GetSource())
+                    if (player->IsAlive() && player->GetDistance(CLASSIC_ZG_MADNESS_SPOT_X, CLASSIC_ZG_MADNESS_SPOT_Y, CLASSIC_ZG_MADNESS_SPOT_Z) < 100.0f)
+                        playerNear = true;
+            if (!playerNear)
+                return;
+
+            if (!ClassicZgSummonMadnessBoss(instance, boss))
+                TC_LOG_ERROR("scripts", "[ZulGurub] could not summon the Edge of Madness boss {} again in instance {}", boss, instance->GetInstanceId());
         }
 
         // VMaNGOS OnCreatureDeath()
@@ -269,7 +350,12 @@ public:
                 return;
 
             if (pCreature->GetEntry() >= CLASSIC_ZG_BOSS_ENTRY_GRILEK && pCreature->GetEntry() <= CLASSIC_ZG_BOSS_ENTRY_WUSHOOLAY)
+            {
                 SetData(CLASSIC_ZG_TYPE_RANDOM_BOSS, DONE);
+                m_madnessSummoned = 0;
+                // the encounter is saved with the kill (no start: three of the four bosses run on SmartAI, which tells the instance nothing)
+                SetBossState(CLASSIC_ZG_BOSS_EDGE_OF_MADNESS, DONE);
+            }
 
             if (pCreature->GetEntry() == CLASSIC_ZG_NPC_NIGHTMARE_ILLUSION)
                 pCreature->DespawnOrUnsummon(3s, Seconds(345600000));    // VMaNGOS SetRespawnTime(345600000)
@@ -318,6 +404,9 @@ public:
                 case CLASSIC_ZG_TYPE_OHGAN:
                     m_ohgan = uiData;
                     break;
+                case CLASSIC_ZG_TYPE_MADNESS_SUMMONED:
+                    m_madnessSummoned = uiData;
+                    break;
                 case CLASSIC_ZG_TYPE_RANDOM_BOSS:
                     if (uiData == 0)
                     {
@@ -354,6 +443,8 @@ public:
                     return m_thekalRezTime;
                 case CLASSIC_ZG_TYPE_OHGAN:
                     return m_ohgan;
+                case CLASSIC_ZG_TYPE_MADNESS_SUMMONED:
+                    return m_madnessSummoned;
                 case CLASSIC_ZG_TYPE_RANDOM_BOSS:
                 {
                     uint32 randomBoss = m_randomBoss;

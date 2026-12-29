@@ -32,6 +32,7 @@
 #include "RoadFileWriter.h"
 #include "StringConvert.h"
 #include "StringFormat.h"
+#include "ToolStatus.h"
 #include "Util.h"
 #include "adt.h"
 #include "wdt.h"
@@ -40,9 +41,12 @@
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
+#include <algorithm>
 #include <bitset>
 #include <set>
+#include <span>
 #include <unordered_map>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -317,8 +321,8 @@ void TryLoadDB2(char const* name, DB2CascFileSource* source, DB2FileLoader* db2,
     }
     catch (std::exception const& e)
     {
-        printf("Fatal error: Invalid %s file format! %s\n%s\n", name, CASC::HumanReadableCASCError(GetCascError()), e.what());
-        exit(1);
+        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, Trinity::StringFormat("The game table {} could not be read ({}): {}",
+            name, CASC::HumanReadableCASCError(GetCascError()), e.what()).c_str());
     }
 }
 
@@ -562,6 +566,11 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
     for (auto const& [_, rawChunk] : Trinity::Containers::MapEqualRange(adt.chunks, "MCNK"))
     {
         adt_MCNK* mcnk = rawChunk.As<adt_MCNK>();
+        if (!mcnk || mcnk->ix >= ADT_CELLS_PER_GRID || mcnk->iy >= ADT_CELLS_PER_GRID)
+        {
+            Trinity::ToolStatus::SkipFile(adt.name, "one of its map cells is not valid");
+            return false;
+        }
 
         // Area data
         area_ids[mcnk->iy][mcnk->ix] = mcnk->areaid;
@@ -609,6 +618,11 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
         if (FileChunk const* chunk = rawChunk.GetSubChunk("MCVT"))
         {
             adt_MCVT* mcvt = chunk->As<adt_MCVT>();
+            if (!mcvt)
+            {
+                Trinity::ToolStatus::SkipFile(adt.name, "the heights of a map cell are outside the file");
+                return false;
+            }
             // get V9 height map
             for (int y = 0; y <= ADT_CELL_SIZE; y++)
             {
@@ -638,6 +652,11 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
             if (FileChunk const* chunk = rawChunk.GetSubChunk("MCLQ"))
             {
                 adt_MCLQ* liquid = chunk->As<adt_MCLQ>();
+                if (!liquid)
+                {
+                    Trinity::ToolStatus::SkipFile(adt.name, "the liquid of a map cell is outside the file");
+                    return false;
+                }
                 int count = 0;
                 for (int y = 0; y < ADT_CELL_SIZE; ++y)
                 {
@@ -706,10 +725,22 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
     if (FileChunk const* chunk = adt.GetChunk("MH2O"))
     {
         adt_MH2O* h2o = chunk->As<adt_MH2O>();
+        if (!h2o)
+        {
+            Trinity::ToolStatus::SkipFile(adt.name, "its liquid is outside the file");
+            return false;
+        }
         for (int32 i = 0; i < ADT_CELLS_PER_GRID; i++)
         {
             for (int32 j = 0; j < ADT_CELLS_PER_GRID; j++)
             {
+                if (!h2o->IsValid(*chunk, i, j))
+                {
+                    // the ground of the tile is still good
+                    Trinity::ToolStatus::SkipFile(adt.name, "the liquid of a map cell is not valid, the cell gets no liquid");
+                    continue;
+                }
+
                 adt_liquid_instance const* h = h2o->GetLiquidInstance(i, j);
                 if (!h)
                     continue;
@@ -779,10 +810,12 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
 
     if (FileChunk const* chunk = adt.GetChunk("MFBO"))
     {
-        adt_MFBO* mfbo = chunk->As<adt_MFBO>();
-        memcpy(flight_box_max, &mfbo->max, sizeof(flight_box_max));
-        memcpy(flight_box_min, &mfbo->min, sizeof(flight_box_min));
-        hasFlightBox = true;
+        if (adt_MFBO* mfbo = chunk->As<adt_MFBO>())
+        {
+            memcpy(flight_box_max, &mfbo->max, sizeof(flight_box_max));
+            memcpy(flight_box_min, &mfbo->min, sizeof(flight_box_min));
+            hasFlightBox = true;
+        }
     }
 
     //============================================
@@ -823,6 +856,14 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
     //============================================
     // Try pack height data
     //============================================
+    auto isValidHeight = [](float h) { return std::isfinite(h); };
+    if (!std::ranges::all_of(std::span(&V8[0][0], ADT_GRID_SIZE * ADT_GRID_SIZE), isValidHeight)
+        || !std::ranges::all_of(std::span(&V9[0][0], (ADT_GRID_SIZE + 1) * (ADT_GRID_SIZE + 1)), isValidHeight))
+    {
+        Trinity::ToolStatus::SkipFile(adt.name, "one of its heights is not a number");
+        return false;
+    }
+
     float maxHeight = -20000;
     float minHeight =  20000;
     for (int y=0; y<ADT_GRID_SIZE; y++)
@@ -1035,12 +1076,7 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
     }
 
     // Ok all data prepared - store it
-    auto outFile = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(outputPath.c_str(), "wb"));
-    if (!outFile)
-    {
-        printf("Can't create the output file '%s'\n", outputPath.c_str());
-        return false;
-    }
+    Trinity::ToolStatus::OutputFile outFile(outputPath);
 
     fwrite(&map, sizeof(map), 1, outFile.get());
     // Store area data
@@ -1099,6 +1135,7 @@ bool ConvertADT(ChunkedFile& adt, std::string const& mapName, std::string const&
 
 bool ConvertADT(std::string const& fileName, std::string const& mapName, std::string const& outputPath, int gx, int gy, uint32 build, bool ignoreDeepWater)
 {
+    Trinity::ToolStatus::CurrentFile currentFile(fileName);
     ChunkedFile adt;
 
     if (!adt.loadFile(CascStorage, fileName))
@@ -1109,9 +1146,11 @@ bool ConvertADT(std::string const& fileName, std::string const& mapName, std::st
 
 bool ConvertADT(uint32 fileDataId, std::string const& mapName, std::string const& outputPath, int gx, int gy, uint32 build, bool ignoreDeepWater)
 {
+    std::string description = Trinity::StringFormat("Map {} grid [{},{}]", mapName, gx, gy);
+    Trinity::ToolStatus::CurrentFile currentFile(description);
     ChunkedFile adt;
 
-    if (!adt.loadFile(CascStorage, fileDataId, Trinity::StringFormat("Map {} grid [{},{}]", mapName, gx, gy)))
+    if (!adt.loadFile(CascStorage, fileDataId, description))
         return false;
 
     return ConvertADT(adt, mapName, outputPath, gx, gy, build, ignoreDeepWater);
@@ -1178,25 +1217,42 @@ void ExtractMaps(uint32 build)
         // Loadup map grid data
         ChunkedFile wdt;
         std::bitset<(WDT_MAP_SIZE) * (WDT_MAP_SIZE)> existingTiles;
-        if (wdt.loadFile(CascStorage, map_ids[z].WdtFileDataId, Trinity::StringFormat("WDT for map {}", map_ids[z].Id), false))
+        bool wdtOk = wdt.loadFile(CascStorage, map_ids[z].WdtFileDataId, Trinity::StringFormat("WDT for map {}", map_ids[z].Id), false);
+        FileChunk const* mphdChunk = wdt.GetChunk("MPHD");
+        FileChunk const* mainChunk = wdt.GetChunk("MAIN");
+        FileChunk const* maidChunk = wdt.GetChunk("MAID");
+        wdt_MPHD const* mphd = mphdChunk ? mphdChunk->As<wdt_MPHD>() : nullptr;
+        wdt_MAIN const* main = mainChunk ? mainChunk->As<wdt_MAIN>() : nullptr;
+        wdt_MAID const* maid = maidChunk ? maidChunk->As<wdt_MAID>() : nullptr;
+        if (wdtOk && (!main || (mphd && mphd->flags & 0x200 && !maid)))
         {
-            FileChunk const* mphd = wdt.GetChunk("MPHD");
-            FileChunk const* main = wdt.GetChunk("MAIN");
-            FileChunk const* maid = wdt.GetChunk("MAID");
+            Trinity::ToolStatus::SkipFile(wdt.name, "the list of its map tiles is missing");
+            wdtOk = false;
+        }
+
+        // Eastern Kingdoms and Kalimdor are in every client
+        if (!wdtOk && (map_ids[z].Id == 0 || map_ids[z].Id == 1))
+        {
+            printf("  map %04u could not be extracted\n", map_ids[z].Id);
+            ++FailedTilesContinents;
+        }
+
+        if (wdtOk)
+        {
             for (uint32 y = 0; y < WDT_MAP_SIZE; ++y)
             {
                 for (uint32 x = 0; x < WDT_MAP_SIZE; ++x)
                 {
-                    if (!(main->As<wdt_MAIN>()->adt_list[y][x].flag & 0x1))
+                    if (!(main->adt_list[y][x].flag & 0x1))
                         continue;
 
                     outputFileName = Trinity::StringFormat("{}/maps/{:04}_{:02}_{:02}.map", output_path.string(), map_ids[z].Id, y, x);
                     bool ignoreDeepWater = IsDeepWaterIgnored(map_ids[z].Id, y, x);
                     bool tileOk = false;
-                    if (mphd && mphd->As<wdt_MPHD>()->flags & 0x200)
+                    if (mphd && mphd->flags & 0x200)
                     {
                         auto const& maidEntry =
-                            maid->As<wdt_MAID>()->adt_files[y][x];
+                            maid->adt_files[y][x];
                         tileOk = ConvertADT(maidEntry.rootADT, map_ids[z].Name, outputFileName, y, x, build, ignoreDeepWater);
 
                         // Road-aware mmaps: write parallel .road file alongside
@@ -1204,7 +1260,7 @@ void ExtractMaps(uint32 build)
                         // overall extraction. See ROAD_AWARE_PATHFINDING_PLAN.md.
                         if (tileOk)
                         {
-                            uint32 mphdFlags = mphd->As<wdt_MPHD>()->flags;
+                            uint32 mphdFlags = mphd->flags;
                             Road::AdtTexture::WdtFlags wdtFlags;
                             wdtFlags.adtHasBigAlpha        = (mphdFlags & 0x4)   != 0;
                             wdtFlags.adtHasHeightTexturing = (mphdFlags & 0x80)  != 0;
@@ -1264,8 +1320,8 @@ void ExtractMaps(uint32 build)
             }
         }
 
-        if (auto tileList = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(Trinity::StringFormat("{}/maps/{:04}.tilelist", output_path.string(), map_ids[z].Id).c_str(), "wb")))
         {
+            Trinity::ToolStatus::OutputFile tileList(Trinity::StringFormat("{}/maps/{:04}.tilelist", output_path.string(), map_ids[z].Id));
             fwrite(MapMagic.data(), 1, MapMagic.size(), tileList.get());
             fwrite(&MapVersionMagic, 1, sizeof(MapVersionMagic), tileList.get());
             fwrite(&build, sizeof(build), 1, tileList.get());
@@ -1290,6 +1346,24 @@ void ExtractMaps(uint32 build)
     printf("\n");
 }
 
+// Gives a completely written file its real name, removes one that could only be read in part
+bool FinishFile(std::string const& temporaryName, std::string const& filename, int64 missingBytes)
+{
+    boost::system::error_code error;
+    if (missingBytes > 0)
+    {
+        Trinity::ToolStatus::SkipFile(filename, "the client has only a part of it");
+        boost::filesystem::remove(temporaryName, error);
+        return false;
+    }
+
+    boost::filesystem::rename(temporaryName, filename, error);
+    if (error)
+        Trinity::ToolStatus::StopWriteFailed(filename);
+
+    return true;
+}
+
 bool ExtractFile(CASC::File* fileInArchive, std::string const& filename)
 {
     int64 fileSize = fileInArchive->GetSize();
@@ -1299,12 +1373,9 @@ bool ExtractFile(CASC::File* fileInArchive, std::string const& filename)
         return false;
     }
 
-    auto output = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(filename.c_str(), "wb"));
-    if (!output)
-    {
-        printf("Can't create the output file '%s'\n", filename.c_str());
-        return false;
-    }
+    // Written under another name first: a file that exists counts as finished in the next run
+    std::string temporaryName = filename + ".tmp";
+    Trinity::ToolStatus::OutputFile output(temporaryName);
 
     char  buffer[0x10000];
     uint32 readBytes;
@@ -1314,10 +1385,8 @@ bool ExtractFile(CASC::File* fileInArchive, std::string const& filename)
         readBytes = 0;
         if (!fileInArchive->ReadFile(buffer, std::min<uint32>(fileSize, sizeof(buffer)), &readBytes))
         {
-            printf("Can't read file '%s'\n", filename.c_str());
-            output = nullptr;
-            boost::filesystem::remove(filename);
-            return false;
+            printf("Can't read file '%s': %s\n", filename.c_str(), CASC::HumanReadableCASCError(GetCascError()));
+            readBytes = 0;
         }
 
         if (!readBytes)
@@ -1330,7 +1399,8 @@ bool ExtractFile(CASC::File* fileInArchive, std::string const& filename)
 
     } while (true);
 
-    return true;
+    output.Close();
+    return FinishFile(temporaryName, filename, fileSize);
 }
 
 bool ExtractDB2File(uint32 fileDataId, char const* cascFileName, int locale, boost::filesystem::path const& outputPath)
@@ -1361,12 +1431,9 @@ bool ExtractDB2File(uint32 fileDataId, char const* cascFileName, int locale, boo
     }
 
     std::string outputFileName = outputPath.string();
-    auto output = Trinity::make_unique_ptr_with_deleter<&::fclose>(fopen(outputFileName.c_str(), "wb"));
-    if (!output)
-    {
-        printf("Can't create the output file '%s'\n", outputFileName.c_str());
-        return false;
-    }
+    // Written under another name first: a table that exists counts as finished in the next run
+    std::string temporaryName = outputFileName + ".tmp";
+    Trinity::ToolStatus::OutputFile output(temporaryName);
 
     DB2Header header = db2.GetHeader();
 
@@ -1383,6 +1450,8 @@ bool ExtractDB2File(uint32 fileDataId, char const* cascFileName, int locale, boo
         posAfterHeaders += fwrite(&sectionHeader, 1, sizeof(sectionHeader), output.get());
     }
 
+    fileSize -= posAfterHeaders;
+
     char buffer[0x10000];
     uint32 readBatchSize = 0x10000;
     uint32 readBytes;
@@ -1393,10 +1462,8 @@ bool ExtractDB2File(uint32 fileDataId, char const* cascFileName, int locale, boo
         readBytes = 0;
         if (!source.GetNativeHandle()->ReadFile(buffer, std::min<uint32>(fileSize, readBatchSize), &readBytes))
         {
-            printf("Can't read file '%s'\n", outputFileName.c_str());
-            output = nullptr;
-            boost::filesystem::remove(outputPath);
-            return false;
+            printf("Can't read file '%s': %s\n", outputFileName.c_str(), CASC::HumanReadableCASCError(GetCascError()));
+            readBytes = 0;
         }
 
         if (!readBytes)
@@ -1410,7 +1477,8 @@ bool ExtractDB2File(uint32 fileDataId, char const* cascFileName, int locale, boo
 
     } while (true);
 
-    return true;
+    output.Close();
+    return FinishFile(temporaryName, outputFileName, fileSize);
 }
 
 char const* GetCascFilenamePart(char const* cascPath)
@@ -1444,6 +1512,14 @@ void ExtractDBFilesClient(int l)
     }
 
     printf("Extracted %u files\n\n", count);
+
+    // Which encryption key lists this extraction had. Tables extracted without any ("none") miss every record locked by a
+    // published key, so the install scripts extract them again at the next start instead of keeping them as finished.
+    if (FILE* keys = fopen((output_path / "dbc" / ".tact-keys").string().c_str(), "w"))
+    {
+        fprintf(keys, "%s\n", CASC::Storage::GetTactKeySources());
+        fclose(keys);
+    }
 }
 
 void ExtractCameraFiles()
@@ -1624,7 +1700,7 @@ static bool RetardCheck()
     return true;
 }
 
-int main(int argc, char * arg[])
+static int ExtractAll(int argc, char * arg[])
 {
     Trinity::VerifyOsVersion();
 
@@ -1727,21 +1803,24 @@ int main(int argc, char * arg[])
 
     if (CONF_extract & EXTRACT_CAMERA)
     {
-        OpenCascStorage(firstInstalledLocale);
+        if (!OpenCascStorage(firstInstalledLocale))
+            return 1;
         ExtractCameraFiles();
         CascStorage.reset();
     }
 
     if (CONF_extract & EXTRACT_GT)
     {
-        OpenCascStorage(firstInstalledLocale);
+        if (!OpenCascStorage(firstInstalledLocale))
+            return 1;
         ExtractGameTables();
         CascStorage.reset();
     }
 
     if (CONF_extract & EXTRACT_MAP)
     {
-        OpenCascStorage(firstInstalledLocale);
+        if (!OpenCascStorage(firstInstalledLocale))
+            return 1;
         ExtractMaps(build);
         CascStorage.reset();
 
@@ -1757,7 +1836,13 @@ int main(int argc, char * arg[])
         }
     }
 
+    Trinity::ToolStatus::PrintSkippedFiles("Run Battle.net's Scan and Repair if something is missing in the world.");
     return 0;
+}
+
+int main(int argc, char * arg[])
+{
+    return Trinity::ToolStatus::Run("mapextractor", [&] { return ExtractAll(argc, arg); });
 }
 
 #if TRINITY_COMPILER_IS_MICROSOFT

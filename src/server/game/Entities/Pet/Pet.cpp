@@ -49,7 +49,10 @@
 #include <sstream>
 #include <unordered_set>
 
-#define PET_XP_FACTOR 0.05f
+// Classic 1.60: a tamed pet needs a quarter of the experience its hunter needs for the same level. The live captures of December 2026 send
+// PetNextLevelExperience for pets of every level from 4 to 60, always this quarter (525 at level 4, 27950 at 44, 54350 at 60); it was the
+// Wrath of the Lich King 5%.
+#define PET_XP_FACTOR 0.25f
 
 Pet::Pet(Player* owner, PetType type) :
     Guardian(nullptr, owner, true), m_removed(false),
@@ -944,7 +947,7 @@ void Pet::Update(uint32 diff)
                     switch (GetPowerType())
                     {
                         case POWER_FOCUS:
-                            Regenerate(POWER_FOCUS);
+                            RegenerateFocus();
                             m_focusRegenTimer += PET_FOCUS_REGEN_INTERVAL - diff;
                             if (!m_focusRegenTimer) ++m_focusRegenTimer;
 
@@ -1051,8 +1054,10 @@ void Pet::GivePetXP(uint32 xp)
 
         nextLvlXP = m_unitData->PetNextLevelExperience;
     }
-    // Not affected by special conditions - give it new XP
-    SetPetExperience(petlevel < maxlevel ? newXP : 0);
+    // What is left over stays, also when the pet has just caught up with its hunter (live: pets of their hunter's level stand still at the few
+    // points left from that level up)
+    SetPetExperience(newXP);
+    GetOwner()->UpdateStablePetExperience(m_charmInfo->GetPetNumber(), petlevel, newXP);
 
     // Classic 1.60: kills that give experience also give loyalty (VMaNGOS Pet::KillLoyaltyBonus)
     if (HasLoyalty())
@@ -1494,7 +1499,7 @@ bool Pet::CreateBaseAtTamed(CreatureTemplate const* cinfo, Map* map)
 
     SetPetNameTimestamp(0);
     SetPetExperience(0);
-    SetPetNextLevelExperience(uint32(sObjectMgr->GetXPForLevel(GetLevel() + 1) * PET_XP_FACTOR));
+    SetPetNextLevelExperience(GetHunterPetNextLevelExperience(GetLevel()));
     ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
     ReplaceAllNpcFlags2(UNIT_NPC_FLAG_2_NONE);
 
@@ -1522,6 +1527,49 @@ void Pet::SendNewlyTamed(bool playPingFx /*= true*/) const
 }
 
 /// @todo Move stat mods code to pet passive auras
+// WoW Forever: a tamed pet's and a demon's own swing, before attack power, is a share of the damage a warrior creature of its level deals in the
+// same 2 sec (creature_classic_classlevelstats, the 24.69 a second of level 30 and 60.45 of level 60 the shares were read against), each kind
+// with its own roll. Read off live pet sheets and combat logs (wowsims/forever, MIT, docs/evidence EV-0071 tamed pet, EV-0075 Imp and Sayaad,
+// EV-0076 Voidwalker, EV-0078; the Felhunter's from the same project's pet model, not read in game). The Imp's log gives no roll of its own and
+// takes the Sayaad's. A Voidwalker's whole swing, attack power included, is halved on live, a Felhunter's is 80%.
+void Guardian::InitForeverPetWeapon(uint8 petlevel)
+{
+    ClassicCreatureClassLevelStats const* creatureStats = sObjectMgr->GetCreatureClassicClassLevelStats(petlevel, CLASS_WARRIOR);
+    if (!creatureStats || creatureStats->MeleeDamage <= 0.0f)
+        return;
+
+    float share = 0.7f;
+    float roll = 0.2f;
+    float swingPct = 1.0f;
+    if (!IsHunterPet())
+    {
+        roll = 0.215f;
+        if (IsPetImp())
+            share = 0.513f;
+        else if (IsPetSayaad())
+            share = 0.698f;
+        else if (IsPetVoidwalker())
+        {
+            share = 0.494f;
+            roll = 0.264f;
+            swingPct = 0.5f;
+        }
+        else if (IsPetFelhunter())
+        {
+            share = 0.691f;
+            roll = 0.162f;
+            swingPct = 0.8f;
+        }
+        else
+            return;
+    }
+
+    float const average = creatureStats->MeleeDamage * share;
+    SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, average * (1.0f - roll));
+    SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, average * (1.0f + roll));
+    SetStatPctModifier(UNIT_MOD_DAMAGE_MAINHAND, BASE_PCT, swingPct);
+}
+
 bool Guardian::InitStatsForLevel(uint8 petlevel)
 {
     CreatureTemplate const* cinfo = GetCreatureTemplate();
@@ -1623,19 +1671,22 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
             // Classic 1.60 (vanilla): no bonus damage from the warlock's fire or shadow damage (The Burning Crusade)
             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel - (petlevel / 4)));
             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel + (petlevel / 4)));
+            if (IsWarlockPet())
+                InitForeverPetWeapon(petlevel);
 
             //SetStatFlatModifier(UNIT_MOD_ATTACK_POWER, BASE_VALUE, float(cinfo->attackpower));
             break;
         }
         case HUNTER_PET:
         {
-            ToPet()->SetPetNextLevelExperience(uint32(sObjectMgr->GetXPForLevel(petlevel)*PET_XP_FACTOR));
+            ToPet()->SetPetNextLevelExperience(Pet::GetHunterPetNextLevelExperience(petlevel));
             //these formula may not be correct; however, it is designed to be close to what it should be
             //this makes dps 0.5 of pets level
             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel - (petlevel / 4)));
             //damage range is then petlevel / 2
             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel + (petlevel / 4)));
             //damage is increased afterwards as strength and pet scaling modify attack power
+            InitForeverPetWeapon(petlevel);
             break;
         }
         default:
@@ -1746,17 +1797,16 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                     // Live combat logs (wowsims/forever, MIT, docs/evidence EV-0073): the hawk's own roll is 0.153 of the creature damage per
                     // second for its level over a 2.5 sec swing, 22% either side of it, with Unleashed Fury 5/5 and Focused Fire 2/2 in it
                     // (taken out here, they go on top for the hunter who has them); the attack power part comes on top in
-                    // Guardian::UpdateDamagePhysical. It swings every 2.5 sec with its hunter's ranged haste (quiver, Quick Shots) as summoned.
+                    // Guardian::UpdateDamagePhysical. It swings every 2.5 sec with its hunter's ranged haste (UpdateHunterHawkAttackTime).
                     // It has no armor of its own (EV-0074): Guardian::UpdateArmor gives it 30% of its hunter's.
-                    float const roll = GetBaseDamageForLevel(petlevel) * 0.153f * 2.5f / HUNTER_HAWK_LOG_TALENT_MULTIPLIER;
+                    // The creature damage is the one the logs were read against: a 2 sec swing of the level's warrior row.
+                    ClassicCreatureClassLevelStats const* creatureStats = sObjectMgr->GetCreatureClassicClassLevelStats(petlevel, CLASS_WARRIOR);
+                    float const damagePerSecond = creatureStats && creatureStats->MeleeDamage > 0.0f ? creatureStats->MeleeDamage / 2.0f : GetBaseDamageForLevel(petlevel);
+                    float const roll = damagePerSecond * 0.153f * 2.5f / HUNTER_HAWK_LOG_TALENT_MULTIPLIER;
                     SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, 0.0f);
                     SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, roll * 0.78f);
                     SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, roll * 1.22f);
-                    uint32 swingTime = 2500;
-                    if (Player const* hunter = GetOwner()->ToPlayer())
-                        if (uint32 const rangedBase = hunter->GetBaseAttackTime(RANGED_ATTACK))
-                            swingTime = uint32(2500.0f * float(hunter->m_unitData->RangedAttackRoundBaseTime) / float(rangedBase));
-                    SetBaseAttackTime(BASE_ATTACK, swingTime);
+                    UpdateHunterHawkAttackTime();
                     break;
                 }
                 case 28017: // Bloodworms
@@ -1803,6 +1853,10 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                 SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, float(pInfo->armor));
         }
     }
+    // A player's guardian has its create health alone too: Creature::UpdateLevelDependantStats left the health of the level it was created at in
+    // the flat modifier, and Guardian::UpdateMaxHealth adds the two up.
+    else if (!IsPet() && GetOwner()->IsCharmedOwnedByPlayerOrPlayer())
+        SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, 0.0f);
 
     UpdateAllStats();
 
@@ -2444,6 +2498,29 @@ bool Pet::Create(ObjectGuid::LowType guidlow, Map* map, uint32 Entry, uint32 /*p
     return true;
 }
 
+// WoW Forever: focus comes back at 10 a second in and out of combat (PowerType.db2 RegenPeace / RegenCombat of the 1.60.1 client; vanilla gave 24
+// every 4 seconds), raised by Bestial Discipline through the pet's focus passive (19589) and by the hunter's own ranged haste (Quick Shots,
+// Rapid Fire, Berserking) but not by the quiver's (wowsims/forever, MIT, docs/evidence EV-0072, 263,724 pairs of casts)
+void Pet::RegenerateFocus()
+{
+    if (!HasUnitFlag2(UNIT_FLAG2_REGENERATE_POWER) || GetPower(POWER_FOCUS) >= GetMaxPower(POWER_FOCUS))
+    {
+        m_focusRegenFraction = 0.0f;
+        return;
+    }
+
+    float amount = 10.0f * sWorld->getRate(RATE_POWER_FOCUS);
+    amount *= GetTotalAuraMultiplierByMiscValue(SPELL_AURA_MOD_POWER_REGEN_PERCENT, POWER_FOCUS);
+    if (Player const* owner = GetOwner())
+        amount *= owner->GetTotalAuraMultiplier(SPELL_AURA_MOD_RANGED_HASTE);
+    amount += GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_POWER_REGEN, POWER_FOCUS) / 5.0f;
+
+    m_focusRegenFraction += amount * PET_FOCUS_REGEN_INTERVAL / float(IN_MILLISECONDS);
+    int32 const whole = int32(m_focusRegenFraction);
+    m_focusRegenFraction -= whole;
+    ModifyPower(POWER_FOCUS, whole);
+}
+
 bool Pet::HasSpell(uint32 spell) const
 {
     PetSpellMap::const_iterator itr = m_spells.find(spell);
@@ -2499,6 +2576,28 @@ void Pet::RecalculateOwnerScalingAuras()
     for (uint32 spellId : { SPELL_FOREVER_HUNTER_PET_SCALING, SPELL_FOREVER_WARLOCK_PET_SCALING })
         if (Aura* aura = GetAura(spellId))
             aura->RecalculateAmountOfEffects();
+}
+
+// The crit, own hit bonus and spell damage on the pet's character sheet, which the client only shows from UnitData. The recorded live fields of a
+// hunter's pet carry no spell damage
+void Pet::UpdateOwnerSheetFields()
+{
+    AuraEffect const* hit = nullptr;
+    AuraEffect const* spellDamage = nullptr;
+    if (Aura const* scaling = GetAura(SPELL_FOREVER_HUNTER_PET_SCALING))
+        hit = scaling->GetEffect(EFFECT_9);
+    else if (Aura const* demonScaling = GetAura(SPELL_FOREVER_WARLOCK_PET_SCALING))
+    {
+        hit = demonScaling->GetEffect(EFFECT_9);
+        spellDamage = demonScaling->GetEffect(EFFECT_2);
+    }
+
+    float const ownHit = GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE) - (hit ? float(hit->GetAmount()) : 0.0f);
+    auto unitData = m_values.ModifyValue(&Unit::m_unitData);
+    SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicPetSpellBonusDamage), spellDamage ? spellDamage->GetAmountAsInt() : 0);
+    SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicPetHitChanceModifier), ownHit);
+    SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicPetCritPercentage), GetUnitCriticalChanceDone(BASE_ATTACK));
+    SetUpdateFieldValue(unitData.ModifyValue(&UF::UnitData::ClassicPetSpellCritPercentage), m_baseSpellCritChance);
 }
 
 void Pet::CastPetAuras(bool current)
@@ -2563,8 +2662,14 @@ void Pet::SynchronizeLevelWithOwner()
     {
         // always same level
         case SUMMON_PET:
-        case HUNTER_PET:
             GivePetLevel(owner->GetLevel());
+            break;
+        // Classic 1.60 (vanilla): a tamed pet has its own level, it grows with its own experience and is never above its hunter. In three live
+        // captures 146 of 188 pets of hunters below level 60 were behind their hunter (most by 1 level, one by 14), none ahead.
+        // Bots are given their levels, so their pets still follow them.
+        case HUNTER_PET:
+            if (GetLevel() > owner->GetLevel() || owner->GetSession()->IsBot())
+                GivePetLevel(owner->GetLevel());
             break;
         default:
             break;

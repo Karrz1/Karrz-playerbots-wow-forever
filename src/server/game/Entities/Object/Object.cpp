@@ -1426,8 +1426,9 @@ ZoneScript* WorldObject::FindZoneScript() const
     {
         if (InstanceMap* instanceMap = map->ToInstanceMap())
             return reinterpret_cast<ZoneScript*>(instanceMap->GetInstanceScript());
+        // the Battleground is deleted before its map is, the script keeps a pointer to it: nothing may call the script then
         if (BattlegroundMap* bgMap = map->ToBattlegroundMap())
-            return reinterpret_cast<ZoneScript*>(bgMap->GetBattlegroundScript());
+            return bgMap->GetBG() ? reinterpret_cast<ZoneScript*>(bgMap->GetBattlegroundScript()) : nullptr;
         if (!map->IsBattlegroundOrArena())
         {
             if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(map, GetZoneId()))
@@ -1648,7 +1649,7 @@ Player* WorldObject::SelectNearestPlayer(float range) const
 ObjectGuid WorldObject::GetCharmerOrOwnerOrOwnGUID() const
 {
     ObjectGuid guid = GetCharmerOrOwnerGUID();
-    if (!guid.IsEmpty())
+    if (guid.IsEmpty())
         guid = GetGUID();
     return guid;
 }
@@ -1989,8 +1990,24 @@ SpellMissInfo WorldObject::MagicSpellHitResult(Unit* victim, SpellInfo const* sp
             modHitChance = float(96 - leveldif);
         else
             modHitChance = float(94 - (leveldif - 2) * lchance);
-        if (modHitChance < 22.0f)
-            modHitChance = 22.0f;
+        RoundToInterval(modHitChance, 22.0f, 100.0f);
+
+        // Classic 1.60 (vanilla, VMaNGOS MagicSpellHitChance): binary spells are fully resisted with the target's average resist
+        // chance for their school (no partial resists for them, Unit::CalcSpellResistedDamage). WoW Forever: each point of Spell Piercing
+        // beyond the target's resistance takes 1/6% off their miss instead, at every target level, and spell hit is added after the
+        // resist (wowsims/forever, MIT, docs/evidence EV-0301: 5.5 million binary casts of 44,187 mages, warlocks and priests on raid bosses;
+        // the piercing does nothing for a spell that is not binary). Only damage spells were counted, so a crowd control spell keeps vanilla.
+        bool const binaryDamage = spellInfo->HasAttribute(SPELL_ATTR0_CU_BINARY_SPELL)
+            && (spellInfo->HasEffect(SPELL_EFFECT_SCHOOL_DAMAGE) || spellInfo->HasAura(SPELL_AURA_PERIODIC_DAMAGE));
+        if (spellInfo->HasAttribute(SPELL_ATTR0_CU_BINARY_SPELL) && (schoolMask & SPELL_SCHOOL_MASK_MAGIC)
+            && !((schoolMask & SPELL_SCHOOL_MASK_HOLY) && victim->GetTypeId() != TYPEID_UNIT))
+        {
+            float const resistance = Unit::CalculateResistanceAfterPiercing(this, schoolMask, victim, spellInfo);
+            if (binaryDamage && resistance <= 0.0f)
+                modHitChance = std::min(modHitChance - resistance / 6.0f, 100.0f);
+            else
+                modHitChance *= 1.0f - Unit::CalculateAverageResistReduction(this, schoolMask, victim, spellInfo);
+        }
 
         // Spellmod from SpellModOp::HitChance
         if (Player* modOwner = GetSpellModOwner())
@@ -2008,14 +2025,10 @@ SpellMissInfo WorldObject::MagicSpellHitResult(Unit* victim, SpellInfo const* sp
         if (Unit const* unit = ToUnit())
             HitChance += unit->m_modSpellHitChance;
 
-        // Classic 1.60 (vanilla, VMaNGOS MagicSpellHitChance): binary spells are fully resisted with the target's average resist
-        // chance for their school (no partial resists for them, Unit::CalcSpellResistedDamage)
-        if (spellInfo->HasAttribute(SPELL_ATTR0_CU_BINARY_SPELL) && (schoolMask & SPELL_SCHOOL_MASK_MAGIC)
-            && !((schoolMask & SPELL_SCHOOL_MASK_HOLY) && victim->GetTypeId() != TYPEID_UNIT))
-            HitChance *= 1.0f - Unit::CalculateAverageResistReduction(this, schoolMask, victim, spellInfo);
-
-        // vanilla: always at least 1% hit and at least 1% miss
-        RoundToInterval(HitChance, 1.0f, 99.0f);
+        // vanilla: always at least 1% hit. WoW Forever has no 1% minimum miss: a player's binary damage spell never misses once hit and piercing
+        // cover it (EV-0301: 14 misses in 945,970 binary casts of mages), and on the live captures of December 2026 spells of players and
+        // pets missed creatures four or more levels below 5 times in 32,277 casts
+        RoundToInterval(HitChance, 1.0f, 100.0f);
 
         return 100.0f - HitChance;
     }();

@@ -802,8 +802,15 @@ void Battleground::EndBattleground(Team winner)
     // official realm; nothing in the client data pays them (no spell or quest reward), so the server gives them when a battle ends.
     static constexpr uint32 ClassicPvPRankFactionID = 2800;
     FactionEntry const* classicPvPRankFaction = isBattleground() ? sFactionStore.LookupEntry(ClassicPvPRankFactionID) : nullptr;
-    int32 const classicRankPointsWin = sConfigMgr->GetIntDefault("Classic.PvPRank.PointsBattlegroundWin", 250);
-    int32 const classicRankPointsLoss = sConfigMgr->GetIntDefault("Classic.PvPRank.PointsBattlegroundLoss", 100);
+    // Alterac Valley gives none, the battleground of the week (Call to Arms) gives more.
+    static constexpr uint32 AlteracValleyMapID = 30;
+    if (GetBgMap()->GetId() == AlteracValleyMapID)
+        classicPvPRankFaction = nullptr;
+    bool const callToArms = BattlegroundMgr::IsBGWeekend(GetTypeID());
+    int32 const classicRankPointsWin = callToArms ? sConfigMgr->GetIntDefault("Classic.PvPRank.PointsCallToArmsWin", 150)
+        : sConfigMgr->GetIntDefault("Classic.PvPRank.PointsBattlegroundWin", 100);
+    int32 const classicRankPointsLoss = callToArms ? sConfigMgr->GetIntDefault("Classic.PvPRank.PointsCallToArmsLoss", 35)
+        : sConfigMgr->GetIntDefault("Classic.PvPRank.PointsBattlegroundLoss", 25);
 
     WorldPackets::Battleground::PVPMatchComplete pvpMatchComplete;
     pvpMatchComplete.Winner = GetWinner();
@@ -862,12 +869,13 @@ void Battleground::EndBattleground(Team winner)
             CharacterDatabase.Execute(stmt);
         }
 
-        // Classic 1.60: winners get the win mark spell (3 marks), losers the lose spell (1 mark) after a 10 minute battle (1.8.4)
+        // Classic 1.60: winners get the win mark spell (3 marks), losers the lose spell (1 mark). The 10 minute rule of 1.8.4 is
+        // gone on the official realm: the losers of a battle of 6 min 50 s got their mark.
         if (classicMarks && isBattleground())
         {
             if (team == winner)
                 player->CastSpell(player, classicMarks->Win, true);
-            else if (GetInProgressDuration() >= 10min)
+            else
                 player->CastSpell(player, classicMarks->Lose, true);
         }
 
@@ -945,7 +953,8 @@ uint32 Battleground::GetBonusHonorFromKill(uint32 kills) const
 {
     //variable kills means how many honorable kills you scored (so we need kills * honor_for_one_kill)
     uint32 maxLevel = std::min<uint32>(GetMaxLevel(), 80U);
-    return Trinity::Honor::hk_honor_at_level(maxLevel, float(kills));
+    // one kill is rounded up first, then multiplied (official realm: 15 / 30 at level 60, not 15 / 29)
+    return kills * Trinity::Honor::hk_honor_at_level(maxLevel);
 }
 
 void Battleground::BlockMovement(Player* player)
@@ -1203,6 +1212,7 @@ void Battleground::AddPlayer(Player* player, BattlegroundQueueTypeId queueId)
     if (isArena())
     {
         player->RemoveArenaEnchantments(TEMP_ENCHANTMENT_SLOT);
+        player->RemoveArenaEnchantments(IMBUE_ENCHANTMENT_SLOT);
         player->DestroyConjuredItems(true);
         player->UnsummonPetTemporaryIfAny();
 

@@ -345,6 +345,7 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
         uint32 GetUniqueUseCount() const { return uint32(m_unique_users.size()); }
         bool IsUniqueUser(ObjectGuid const& guid) const { return m_unique_users.contains(guid); }
         GuidSet const& GetUniqueUsers() const { return m_unique_users; }
+        void SetRitualTargetGUID(ObjectGuid const& guid) { m_ritualTargetGUID = guid; }
 
         void SaveRespawnTime(uint32 forceDelay = 0);
 
@@ -500,6 +501,7 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
         GuidSet m_SkillupList;
 
         ObjectGuid m_ritualOwnerGUID;                       // used for GAMEOBJECT_TYPE_RITUAL where GO is not summoned (no owner)
+        ObjectGuid m_ritualTargetGUID;                      // player the caster had targeted when a GAMEOBJECT_TYPE_RITUAL was summoned
         GuidSet m_unique_users;
         uint32 m_usetimes;
 

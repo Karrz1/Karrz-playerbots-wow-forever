@@ -130,7 +130,7 @@ BotRead Read(Player* bot, RemoteCamp::Summary const& camp)
         uint32 const cur = *item->m_itemData->Durability;
         f.durability_pct = std::min<uint8>(f.durability_pct, uint8(100 * cur / max));
         f.broken = f.broken || cur == 0;
-        f.repair_cost += item->CalculateDurabilityRepairCost(1.0f);
+        f.repair_cost += item->CalculateDurabilityRepairCost(bot, 1.0f);
     }
     f.free_slots = bot->GetFreeInventorySlotCount(ItemSearchLocation::Inventory);
     f.copper = bot->GetMoney();

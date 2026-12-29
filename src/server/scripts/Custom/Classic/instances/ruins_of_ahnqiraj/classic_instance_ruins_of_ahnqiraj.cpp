@@ -921,13 +921,20 @@ public:
                 case AndorovStep::WalkToValley:
                     // Continued by OnAndorovPointReached; without Andorov the walk (and the event, as in VMaNGOS) stops here
                     if (!andorovAlive)
+                    {
+                        bool const onTheWayToBattle = m_andorovStep == AndorovStep::WalkToValley;
                         m_andorovStep = AndorovStep::None;
+                        if (onTheWayToBattle)
+                            SetData(CLASSIC_AQ20_TYPE_GENERAL_ANDOROV, FAIL);
+                    }
                     return;
                 case AndorovStep::Start:
                 case AndorovStep::Valley:
                     if (!andorovAlive)
                     {
                         m_andorovStep = AndorovStep::None;
+                        // nothing else ends the event before the first wave; left in progress it keeps the raid out of the instance
+                        SetData(CLASSIC_AQ20_TYPE_GENERAL_ANDOROV, FAIL);
                         return;
                     }
                     break;
@@ -1218,6 +1225,10 @@ public:
             m_squadGuids[slot] = member->GetGUID();
             m_squadRespawnTimer[slot] = 0;
             member->SetHomePosition(pos);
+            // A summon is deleted when its grid unloads (nobody near for a few minutes, e.g. while the raid is at Ossirian), and
+            // then the squad, its respawns and the wave event are gone for the rest of the instance. VMaNGOS spawns them from the
+            // database, which comes back with the grid; active objects keep their grid loaded instead.
+            member->setActive(true);
 
             if (slot == 0)
             {

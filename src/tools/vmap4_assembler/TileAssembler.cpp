@@ -24,9 +24,11 @@
 #include "StringConvert.h"
 #include "StringFormat.h"
 #include "ThreadPool.h"
+#include "ToolStatus.h"
 #include "VMapDefinitions.h"
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <cmath>
 #include <mutex>
 #include <set>
 
@@ -78,91 +80,65 @@ namespace VMAP
             // else already exists - this is fine, continue
         }
 
+        uint32 const threads = Trinity::ToolStatus::LimitThreadsByMemory(iThreads, 512 * 1024 * 1024);
+
         // export Map data
-        Trinity::ThreadPool threadPool(iThreads);
-        bool aborted = false;
-        std::once_flag abortedFlag;
-        auto abortThreads = [&threadPool, &aborted, &abortedFlag]
         {
-            std::call_once(abortedFlag, [&] { threadPool.Stop(); aborted = true; });
-        };
-
-        // Every worker thread gets its dedicated output container to avoid having to synchronize access
-        std::atomic<std::size_t> workerIndexGen;
-        std::vector<std::set<std::string>> spawnedModelFilesByThread(iThreads);
-
-        std::atomic<std::size_t> mapsToProcess;
-
-        for (boost::filesystem::directory_entry const& directoryEntry : dirBin)
-        {
-            if (!boost::filesystem::is_regular_file(directoryEntry))
-                continue;
-
-            ++mapsToProcess;
-            threadPool.PostWork([this, file = directoryEntry.path(), &abortThreads, &workerIndexGen, &spawnedModelFilesByThread, &mapsToProcess]
+            std::mutex spawnedModelFilesLock;
+            Trinity::ThreadPool threadPool(threads);
+            for (boost::filesystem::directory_entry const& directoryEntry : dirBin)
             {
-                thread_local std::size_t workerIndex = workerIndexGen++;
+                if (!boost::filesystem::is_regular_file(directoryEntry))
+                    continue;
 
-                auto dirf = OpenFile(file, "rb");
-                if (!dirf)
+                threadPool.PostWork(Trinity::ToolStatus::Guarded([this, file = directoryEntry.path(), &spawnedModelFilesLock]
                 {
-                    printf("Could not read dir_bin file!\n");
-                    return abortThreads();
-                }
+                    Trinity::ToolStatus::CurrentFile currentFile(file.string());
 
-                Optional<uint32> mapId = Trinity::StringTo<uint32>(file.filename().string());
-                if (!mapId)
-                {
-                    printf("Invalid Map ID %s\n", file.filename().string().c_str());
-                    return abortThreads();
-                }
+                    auto dirf = OpenFile(file, "rb");
+                    if (!dirf)
+                        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, "The list of objects on a map could not be opened");
 
-                printf("spawning Map %u\n", *mapId);
+                    Optional<uint32> mapId = Trinity::StringTo<uint32>(file.filename().string());
+                    if (!mapId)
+                        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, "The name of this file is not a map number");
 
-                MapSpawns data;
-                data.MapId = *mapId;
-                if (!readMapSpawns(dirf.get(), &data))
-                    return abortThreads();
+                    printf("spawning Map %u\n", *mapId);
 
-                if (!convertMap(data))
-                    return abortThreads();
+                    MapSpawns data;
+                    data.MapId = *mapId;
+                    if (!readMapSpawns(dirf.get(), &data))
+                        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, "The list of objects on a map is damaged. Start again to build it new");
 
-                spawnedModelFilesByThread[workerIndex].merge(data.SpawnedModelFiles);
-                --mapsToProcess;
-            });
+                    if (!convertMap(data))
+                        Trinity::ToolStatus::StopWithError(Trinity::ToolStatus::EXIT_UNEXPECTED, "The collision data of a map could not be built");
+
+                    std::scoped_lock lock(spawnedModelFilesLock);
+                    spawnedModelFiles.merge(data.SpawnedModelFiles);
+                }));
+            }
+
+            threadPool.Join();
         }
-
-        while (mapsToProcess && !aborted)
-            std::this_thread::sleep_for(1s);
-
-        if (aborted)
-            return false;
-
-        for (std::set<std::string>& modelsForThread : spawnedModelFilesByThread)
-            spawnedModelFiles.merge(modelsForThread);
 
         // add an object models, listed in temp_gameobject_models file
         exportGameobjectModels();
         // export objects
         printf("\nConverting Model Files\n");
+        Trinity::ThreadPool threadPool(threads);
         for (std::string const& spawnedModelFile : spawnedModelFiles)
         {
-            threadPool.PostWork([&]
+            threadPool.PostWork(Trinity::ToolStatus::Guarded([&]
             {
+                Trinity::ToolStatus::CurrentFile currentFile(spawnedModelFile);
                 printf("Converting %s\n", spawnedModelFile.c_str());
-                if (!convertRawFile(spawnedModelFile))
-                {
-                    printf("error converting %s\n", spawnedModelFile.c_str());
-                    abortThreads();
-                }
-            });
+                convertRawFile(spawnedModelFile);
+            }));
         }
 
         threadPool.Join();
 
-        if (aborted)
-            return false;
-
+        Trinity::ToolStatus::PrintSkippedFiles("These objects have no collision. Run Battle.net's Scan and Repair if something is missing in the world.");
         return true;
     }
 
@@ -180,6 +156,19 @@ namespace VMAP
             if (!(spawn.flags & MOD_HAS_BOUND))
                 if (!calculateTransformedBound(spawn))
                     continue;
+
+            // a damaged file can place an object anywhere, the loop below would go over every tile up to there
+            float constexpr maxCoordinate = 1000000.0f;
+            auto isValid = [](G3D::Vector3 const& corner)
+            {
+                // written so that a value that is not a number fails too
+                return std::fabs(corner.x) <= maxCoordinate && std::fabs(corner.y) <= maxCoordinate && std::fabs(corner.z) <= maxCoordinate;
+            };
+            if (!isValid(spawn.iBound.low()) || !isValid(spawn.iBound.high()))
+            {
+                Trinity::ToolStatus::SkipFile(Trinity::StringFormat("{} on map {}", spawn.name, data.MapId), "its position is not valid");
+                continue;
+            }
 
             mapSpawns.push_back(&spawn);
 
@@ -217,23 +206,15 @@ namespace VMAP
 
         // write map tree file
         boost::filesystem::path mapfilename = mapDestDir / Trinity::StringFormat("{:04}.vmtree", data.MapId);
-        auto mapfile = OpenFile(mapfilename, "wb");
-        if (!mapfile)
         {
-            printf("Cannot open %s\n", mapfilename.string().c_str());
-            return false;
+            Trinity::ToolStatus::OutputFile mapfile(mapfilename.string());
+
+            //general info
+            fwrite(VMAP_MAGIC, 1, 8, mapfile.get());
+            // Nodes
+            fwrite("NODE", 4, 1, mapfile.get());
+            pTree.writeToFile(mapfile.get());
         }
-
-        //general info
-        if (fwrite(VMAP_MAGIC, 1, 8, mapfile.get()) != 8)
-            return false;
-        // Nodes
-        if (fwrite("NODE", 4, 1, mapfile.get()) != 1)
-            return false;
-        if (!pTree.writeToFile(mapfile.get()))
-            return false;
-
-        mapfile = nullptr;
 
         // <====
 
@@ -242,9 +223,8 @@ namespace VMAP
         {
             uint32 x, y;
             StaticMapTree::unpackTileID(tileId, x, y);
-            auto tileFile = OpenFile(mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtile", data.MapId, x, y), "wb");
-            auto tileSpawnIndicesFile = OpenFile(mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtileidx", data.MapId, x, y), "wb");
-            if (tileFile && tileSpawnIndicesFile)
+            Trinity::ToolStatus::OutputFile tileFile((mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtile", data.MapId, x, y)).string());
+            Trinity::ToolStatus::OutputFile tileSpawnIndicesFile((mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtileidx", data.MapId, x, y)).string());
             {
                 std::set<uint32> const& parentTileEntries = data.ParentTileEntries[tileId];
 
@@ -288,8 +268,7 @@ namespace VMAP
 
             uint32 x, y;
             StaticMapTree::unpackTileID(tileId, x, y);
-            auto tileSpawnIndicesFile = OpenFile(mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtileidx", data.MapId, x, y), "wb");
-            if (tileSpawnIndicesFile)
+            Trinity::ToolStatus::OutputFile tileSpawnIndicesFile((mapDestDir / Trinity::StringFormat("{:04}_{:02}_{:02}.vmtileidx", data.MapId, x, y)).string());
             {
                 uint32 nSpawns = spawns.size();
 
@@ -346,6 +325,12 @@ namespace VMAP
             return false;
 
         uint32 groups = raw_model.groupsArray.size();
+        if (!groups)
+        {
+            Trinity::ToolStatus::SkipFile(spawn.name, "it has no geometry");
+            return false;
+        }
+
         if (groups != 1)
             printf("Warning: '%s' does not seem to be a M2 model!\n", modelFilename.string().c_str());
 
@@ -397,7 +382,10 @@ namespace VMAP
             model.setGroupModels(groupsArray);
         }
 
-        success = model.writeFile((iDestDir / (pModelFilename + ".vmo")).string());
+        std::string const modelFile = (iDestDir / (pModelFilename + ".vmo")).string();
+        success = model.writeFile(modelFile);
+        if (!success)
+            Trinity::ToolStatus::StopWriteFailed(modelFile);
 
         // Road-aware mmaps Phase 2: relocate the .road sidecar from the
         // extractor's raw output (Buildings/<file>.road) into the
@@ -413,6 +401,8 @@ namespace VMAP
                 boost::filesystem::path destSidecar = iDestDir / (pModelFilename + ".vmo.road");
                 boost::filesystem::copy_file(srcSidecar, destSidecar,
                     boost::filesystem::copy_options::overwrite_existing, sidecarEc);
+                if (sidecarEc)
+                    Trinity::ToolStatus::StopWriteFailed(destSidecar.string());
             }
         }
 
@@ -424,15 +414,19 @@ namespace VMAP
     {
         auto model_list = OpenFile(iSrcDir / "temp_gameobject_models", "rb");
         if (!model_list)
+        {
+            Trinity::ToolStatus::SkipFile("temp_gameobject_models", "it is missing, game objects have no collision");
             return;
+        }
 
         char ident[8];
         if (fread(ident, 1, 8, model_list.get()) != 8 || memcmp(ident, VMAP::RAW_VMAP_MAGIC, 8) != 0)
+        {
+            Trinity::ToolStatus::SkipFile("temp_gameobject_models", "it does not start like a model list, game objects have no collision");
             return;
+        }
 
-        auto model_list_copy = OpenFile(iDestDir / GAMEOBJECT_MODELS, "wb");
-        if (!model_list_copy)
-            return;
+        Trinity::ToolStatus::OutputFile model_list_copy((iDestDir / GAMEOBJECT_MODELS).string());
 
         fwrite(VMAP::VMAP_MAGIC, 1, 8, model_list_copy.get());
 
@@ -441,14 +435,13 @@ namespace VMAP
         while (true)
         {
             if (fread(&displayId, sizeof(uint32), 1, model_list.get()) != 1)
-                if (feof(model_list.get()))   // EOF flag is only set after failed reading attempt
-                    break;
+                break;
 
             if (fread(&name_length, sizeof(uint32), 1, model_list.get()) != 1
                 || name_length >= sizeof(buff)
                 || fread(&buff, sizeof(char), name_length, model_list.get()) != name_length)
             {
-                printf("\nFile 'temp_gameobject_models' seems to be corrupted\n");
+                Trinity::ToolStatus::SkipFile("temp_gameobject_models", "it ends in the middle of an entry");
                 break;
             }
 
@@ -490,7 +483,11 @@ namespace VMAP
 #define CMP_OR_RETURN(V, S)  if (strcmp((V), (S)) != 0)       do { \
                                 printf("%s cmpfail, %s!=%s\n", __FUNCTION__, V, S);return false; } while(false)
 
-    bool GroupModel_Raw::Read(FILE* rf)
+// a number of values that can't be in what is left of the file is damage, not something to allocate memory for
+#define COUNT_OR_RETURN(N, S) if (uint64(N) * (S) > fileSize - std::min<uint64>(ftell(rf), fileSize)) do { \
+                                printf("%s countfail, %s = %llu\n", __FUNCTION__, #N, static_cast<unsigned long long>(N)); return false; } while(false)
+
+    bool GroupModel_Raw::Read(FILE* rf, uint64 fileSize)
     {
         char blockId[5];
         blockId[4] = 0;
@@ -526,6 +523,13 @@ namespace VMAP
         READ_OR_RETURN(&blocksize, sizeof(int));
         uint32 nindexes;
         READ_OR_RETURN(&nindexes, sizeof(uint32));
+        COUNT_OR_RETURN(nindexes, sizeof(uint32));
+        if (nindexes % 3)
+        {
+            printf("%s: %u is not a number of triangle corners\n", __FUNCTION__, nindexes);
+            return false;
+        }
+
         if (nindexes > 0)
         {
             std::unique_ptr<uint32[]> indexarray = std::make_unique<uint32[]>(nindexes);
@@ -541,6 +545,16 @@ namespace VMAP
         READ_OR_RETURN(&blocksize, sizeof(int));
         uint32 nvectors;
         READ_OR_RETURN(&nvectors, sizeof(uint32));
+
+        COUNT_OR_RETURN(nvectors, sizeof(float) * 3);
+        for (MeshTriangle const& triangle : triangles)
+        {
+            if (triangle.idx0 >= nvectors || triangle.idx1 >= nvectors || triangle.idx2 >= nvectors)
+            {
+                printf("%s: a triangle uses a vertex that is not there\n", __FUNCTION__);
+                return false;
+            }
+        }
 
         if (nvectors > 0)
         {
@@ -562,6 +576,14 @@ namespace VMAP
             {
                 WMOLiquidHeader hlq;
                 READ_OR_RETURN(&hlq, sizeof(WMOLiquidHeader));
+                constexpr int32 maxTiles = 4096;
+                if (hlq.xtiles < 0 || hlq.ytiles < 0 || hlq.xtiles > maxTiles || hlq.ytiles > maxTiles
+                    || hlq.xverts < 0 || hlq.yverts < 0 || hlq.xverts > maxTiles + 1 || hlq.yverts > maxTiles + 1
+                    || hlq.xverts * hlq.yverts > (hlq.xtiles + 1) * (hlq.ytiles + 1))
+                {
+                    printf("%s: the size of the liquid is not valid\n", __FUNCTION__);
+                    return false;
+                }
                 liquid.reset(new WmoLiquid(hlq.xtiles, hlq.ytiles, G3D::Vector3(hlq.pos_x, hlq.pos_y, hlq.pos_z), liquidType));
                 uint32 size = hlq.xverts * hlq.yverts;
                 READ_OR_RETURN(liquid->GetHeightStorage(), size * sizeof(float));
@@ -583,12 +605,23 @@ namespace VMAP
         auto file = OpenFile(path, "rb");
         if (!file)
         {
-            printf("ERROR: Can't open raw model file: %s\n", path.string().c_str());
+            Trinity::ToolStatus::SkipFile(path.string(), "this converted model is missing");
             return false;
         }
 
-        FILE* rf = file.get();
+        boost::system::error_code error;
+        uint64 const fileSize = boost::filesystem::file_size(path, error);
+        if (error || !Read(file.get(), fileSize))
+        {
+            Trinity::ToolStatus::SkipFile(path.string(), "this converted model is not complete");
+            return false;
+        }
 
+        return true;
+    }
+
+    bool WorldModel_Raw::Read(FILE* rf, uint64 fileSize)
+    {
         char ident[9];
         ident[8] = '\0';
 
@@ -604,10 +637,11 @@ namespace VMAP
         READ_OR_RETURN(&RootWMOID, sizeof(uint32));
         READ_OR_RETURN(&Flags, sizeof(Flags));
 
+        COUNT_OR_RETURN(groups, 13 * sizeof(uint32));    // the smallest group is larger than this
         groupsArray.resize(groups);
         bool succeed = true;
         for (uint32 g = 0; g < groups && succeed; ++g)
-            succeed = groupsArray[g].Read(rf);
+            succeed = groupsArray[g].Read(rf, fileSize);
 
         return succeed;
     }
@@ -616,4 +650,5 @@ namespace VMAP
     #undef READ_OR_RETURN
     #undef READ_OR_RETURN_WITH_DELETE
     #undef CMP_OR_RETURN
+    #undef COUNT_OR_RETURN
 }

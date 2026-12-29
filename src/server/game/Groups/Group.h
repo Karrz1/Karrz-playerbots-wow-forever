@@ -264,6 +264,8 @@ class TC_GAME_API Group
         bool RemoveMember(ObjectGuid guid, RemoveMethod method = GROUP_REMOVEMETHOD_DEFAULT, ObjectGuid kicker = ObjectGuid::Empty, const char* reason = nullptr);
         void ChangeLeader(ObjectGuid guid);
         void SetLootMethod(LootMethod method);
+        // Classic 1.60 (shared boss loot): only the methods the Forever client offers, Free for All, Master Looter and Group Loot
+        static bool IsLootMethodAllowed(LootMethod method);
         void SetLooterGuid(ObjectGuid guid);
         void SetMasterLooterGuid(ObjectGuid guid);
         void UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed = false);

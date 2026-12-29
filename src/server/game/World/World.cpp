@@ -641,6 +641,7 @@ void World::LoadConfigSettings(bool reload)
     ///- Read the player limit and the Message of the day from the config file
     SetPlayerAmountLimit(sConfigMgr->GetIntDefault("PlayerLimit"sv, 100));
     SetMotd(sConfigMgr->GetStringDefault("Motd"sv, "Welcome to a TrinityCore Server."sv));
+    LoadPvPSeasonStart();
 
     uint32 databaseCacheVersion = m_int_configs[CONFIG_CLIENTCACHE_VERSION];
 
@@ -758,19 +759,23 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.ShapeshiftIndoorsRules"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES },
         { .Name = "Classic.SecuredBagSlotsForAll"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_SECURED_BAG_SLOTS_FOR_ALL },
         { .Name = "Classic.ForeverCreatureHealth"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH },
-        { .Name = "Classic.ForeverKillXp"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_FOREVER_KILL_XP },
+        { .Name = "Classic.ForeverKillXp"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_KILL_XP },
         { .Name = "Classic.DungeonCarryXpBlock"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_DUNGEON_CARRY_XP_BLOCK },
         { .Name = "Classic.AutoEquipNewBags"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_AUTO_EQUIP_NEW_BAGS },
         { .Name = "Classic.FirstTagOwnsMob"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_FIRST_TAG_OWNS_MOB },
         { .Name = "Classic.CreatureHealth.Raids"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAIDS },
         { .Name = "Forever.VanillaAoE"sv, .DefaultValue = false, .Index = CONFIG_FOREVER_VANILLA_AOE },
+        { .Name = "Forever.VanillaPermafrost"sv, .DefaultValue = false, .Index = CONFIG_FOREVER_VANILLA_PERMAFROST, .Reloadable = false },
+        { .Name = "Forever.VanillaConeOfCold"sv, .DefaultValue = false, .Index = CONFIG_FOREVER_VANILLA_CONE_OF_COLD },
         // read here once, not on every path or every death: a key missing from an older worldserver.conf warned on every read
         // and flooded the console ("Missing name Pathfinding.PetLiquidCost", 0.1.37.1)
         { .Name = "Pathfinding.PreferRoads"sv, .DefaultValue = false, .Index = CONFIG_PATHFINDING_PREFER_ROADS },
+        { .Name = "Pathfinding.LowWallCheck"sv, .DefaultValue = false, .Index = CONFIG_PATHFINDING_LOW_WALL_CHECK },
         { .Name = "Classic.Hardcore"sv, .DefaultValue = false, .Index = CONFIG_CLASSIC_HARDCORE, .Reloadable = false },
         { .Name = "Classic.PetGearScaling"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_PET_GEAR_SCALING },
         { .Name = "Transmog.IgnoreLevelRequirement"sv, .DefaultValue = false, .Index = CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT },
         { .Name = "Classic.ForeverRage"sv, .DefaultValue = true, .Index = CONFIG_CLASSIC_FOREVER_RAGE },
+        { .Name = "Creature.WoundedSlowdown"sv, .DefaultValue = true, .Index = CONFIG_CREATURE_WOUNDED_SLOWDOWN },
     } };
 
     static constexpr ConfigOptionLoadDefinitionArray<uint32, INT_CONFIG_VALUE_COUNT> ints =
@@ -844,8 +849,9 @@ void World::LoadConfigSettings(bool reload)
         // 40 is the most a group (raid) holds. See InstanceMap::GetPlayerCapacity.
         { .Name = "Instance.MaxPlayers.Dungeon"sv, .DefaultValue = 0, .Index = CONFIG_INSTANCE_MAX_PLAYERS_DUNGEON, .Min = 0, .Max = 40 },
         { .Name = "Instance.MaxPlayers.Raid"sv, .DefaultValue = 0, .Index = CONFIG_INSTANCE_MAX_PLAYERS_RAID, .Min = 0, .Max = 40 },
-        { .Name = "Quests.DailyResetTime"sv, .DefaultValue = 3, .Index = CONFIG_DAILY_QUEST_RESET_TIME_HOUR, .Min = 0, .Max = 23 },
-        { .Name = "Quests.WeeklyResetWDay"sv, .DefaultValue = 3, .Index = CONFIG_WEEKLY_QUEST_RESET_TIME_WDAY, .Min = 0, .Max = 6 },
+        // Classic 1.60: 24 / 7 (the defaults) = the same moment as ResetSchedule (raid locks), as on live, where one reset clears both
+        { .Name = "Quests.DailyResetTime"sv, .DefaultValue = 24, .Index = CONFIG_DAILY_QUEST_RESET_TIME_HOUR, .Min = 0, .Max = 24 },
+        { .Name = "Quests.WeeklyResetWDay"sv, .DefaultValue = 7, .Index = CONFIG_WEEKLY_QUEST_RESET_TIME_WDAY, .Min = 0, .Max = 7 },
         { .Name = "MaxPrimaryTradeSkill"sv, .DefaultValue = 2, .Index = CONFIG_MAX_PRIMARY_TRADE_SKILL },
         { .Name = "MinPetitionSigns"sv, .DefaultValue = 4, .Index = CONFIG_MIN_PETITION_SIGNS, .Max = 9 },
         { .Name = "GM.LoginState"sv, .DefaultValue = 2, .Index = CONFIG_GM_LOGIN_STATE },
@@ -952,7 +958,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Battleground.RewardWinnerConquestLast"sv, .DefaultValue = 5000, .Index = CONFIG_BG_REWARD_WINNER_CONQUEST_LAST },
         { .Name = "Battleground.RewardLoserHonorFirst"sv, .DefaultValue = 4500, .Index = CONFIG_BG_REWARD_LOSER_HONOR_FIRST },
         { .Name = "Battleground.RewardLoserHonorLast"sv, .DefaultValue = 3500, .Index = CONFIG_BG_REWARD_LOSER_HONOR_LAST },
-        { .Name = "AccountInstancesPerHour"sv, .DefaultValue = 10, .Index = CONFIG_MAX_INSTANCES_PER_HOUR },
+        { .Name = "AccountInstancesPerHour"sv, .DefaultValue = 5, .Index = CONFIG_MAX_INSTANCES_PER_HOUR },
         { .Name = "AutoBroadcast.Center"sv, .DefaultValue = 0, .Index = CONFIG_AUTOBROADCAST_CENTER },
         { .Name = "AutoBroadcast.Timer"sv, .DefaultValue = 60000, .Index = CONFIG_AUTOBROADCAST_INTERVAL },
         { .Name = "MaxPingTime"sv, .DefaultValue = 30, .Index = CONFIG_DB_PING_INTERVAL },
@@ -985,6 +991,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.CreatureHealth.RaiseFromLevel"sv, .DefaultValue = 20, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_FROM_LEVEL, .Min = 1, .Max = 59 },
         { .Name = "Classic.CreatureHealth.RaiseAt60Pct"sv, .DefaultValue = 0, .Index = CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT, .Max = 200 },
         { .Name = "Classic.EnemyDamage.OutdoorPct"sv, .DefaultValue = 20, .Index = CONFIG_CLASSIC_ENEMY_DAMAGE_OUTDOOR_PCT, .Max = 200 },
+        { .Name = "Classic.EnemyDamage.AlteracValleyPct"sv, .DefaultValue = 35, .Index = CONFIG_CLASSIC_ENEMY_DAMAGE_ALTERAC_VALLEY_PCT, .Max = 200 },
         { .Name = "Classic.EnemyDamage.HighDungeonPct"sv, .DefaultValue = 10, .Index = CONFIG_CLASSIC_ENEMY_DAMAGE_HIGH_DUNGEON_PCT, .Max = 200 },
         { .Name = "Forever.DayCycle.Speed"sv, .DefaultValue = 1, .Index = CONFIG_FOREVER_DAY_CYCLE_SPEED, .Min = DayCycle::MinSpeed, .Max = DayCycle::MaxSpeed, .Reloadable = false },
     } };
@@ -1044,11 +1051,12 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Classic.PetGearScaling.DamageDonePct"sv, .DefaultValue = 0.125f, .Index = CONFIG_CLASSIC_PET_SCALING_DAMAGE_DONE, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.HastePct"sv, .DefaultValue = 1.0f, .Index = CONFIG_CLASSIC_PET_SCALING_HASTE, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DodgePct"sv, .DefaultValue = 1.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DODGE, .Min = 0.0f, .Max = 1.0f },
-        // demon slots whose official coefficients were never published (WotLK-era guesses marked UNVERIFIED in conf.dist)
-        { .Name = "Classic.PetGearScaling.DemonSpellPowerToAP"sv, .DefaultValue = 0.57f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_AP, .Min = 0.0f, .Max = 2.0f },
-        { .Name = "Classic.PetGearScaling.DemonSpellPowerToDamage"sv, .DefaultValue = 0.15f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_DAMAGE, .Min = 0.0f, .Max = 2.0f },
+        // demon slots: attack power, spell damage and armor read on live demons (EV-0075, EV-0078, EV-0079), the others marked in conf.dist. The first
+        // two had other names and WotLK-era guesses until 25 December 2026, so a conf that still holds those does not bring them back
+        { .Name = "Classic.PetGearScaling.DemonAttackPowerPct"sv, .DefaultValue = 0.17f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_AP, .Min = 0.0f, .Max = 2.0f },
+        { .Name = "Classic.PetGearScaling.DemonSpellDamagePct"sv, .DefaultValue = 0.10f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_DAMAGE, .Min = 0.0f, .Max = 2.0f },
         { .Name = "Classic.PetGearScaling.DemonIntPct"sv, .DefaultValue = 0.3f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_INT, .Min = 0.0f, .Max = 1.0f },
-        { .Name = "Classic.PetGearScaling.DemonManaRegenPct"sv, .DefaultValue = 1.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_REGEN, .Min = 0.0f, .Max = 1.0f },
+        { .Name = "Classic.PetGearScaling.DemonArmorPct"sv, .DefaultValue = 0.35f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_ARMOR, .Min = 0.0f, .Max = 1.0f },
         { .Name = "Classic.PetGearScaling.DemonHealingDonePct"sv, .DefaultValue = 0.0f, .Index = CONFIG_CLASSIC_PET_SCALING_DEMON_HEALING, .Min = 0.0f, .Max = 1.0f },
         // Classic.ForeverRage: rage per normal hit for each second of weapon speed (measured on live)
         { .Name = "Classic.ForeverRage.OneHandPerSpeed"sv, .DefaultValue = 3.5f, .Index = CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND, .Min = 0.0f, .Max = 20.0f },
@@ -1076,59 +1084,60 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Rate.Fury.Loss"sv, .DefaultValue = 1.0f, .Index = RATE_POWER_FURY, .Min = 0.01f },
         { .Name = "Rate.Pain.Loss"sv, .DefaultValue = 1.0f, .Index = RATE_POWER_PAIN, .Min = 0.01f },
         { .Name = "Rate.Essence.Loss"sv, .DefaultValue = 1.0f, .Index = RATE_POWER_ESSENCE, .Min = 0.01f },
-        { .Name = "Rate.Skill.Discovery"sv, .DefaultValue = 1.0f, .Index = RATE_SKILL_DISCOVERY },
-        { .Name = "Rate.Drop.Item.Poor"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_POOR },
-        { .Name = "Rate.Drop.Item.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_NORMAL },
-        { .Name = "Rate.Drop.Item.Uncommon"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_UNCOMMON },
-        { .Name = "Rate.Drop.Item.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_RARE },
-        { .Name = "Rate.Drop.Item.Epic"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_EPIC },
-        { .Name = "Rate.Drop.Item.Legendary"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_LEGENDARY },
-        { .Name = "Rate.Drop.Item.Artifact"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_ARTIFACT },
-        { .Name = "Rate.Drop.Item.Referenced"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_REFERENCED },
-        { .Name = "Rate.Drop.Item.ReferencedAmount"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_REFERENCED_AMOUNT },
-        { .Name = "Rate.Drop.Money"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_MONEY },
-        { .Name = "Rate.XP.Kill"sv, .DefaultValue = 1.0f, .Index = RATE_XP_KILL },
-        { .Name = "Rate.XP.BattlegroundKill"sv, .DefaultValue = 1.0f, .Index = RATE_XP_BG_KILL },
-        { .Name = "Rate.XP.Quest"sv, .DefaultValue = 1.0f, .Index = RATE_XP_QUEST },
-        { .Name = "Rate.XP.Explore"sv, .DefaultValue = 1.0f, .Index = RATE_XP_EXPLORE },
+        { .Name = "Rate.Skill.Discovery"sv, .DefaultValue = 1.0f, .Index = RATE_SKILL_DISCOVERY, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Poor"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_POOR, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_NORMAL, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Uncommon"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_UNCOMMON, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_RARE, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Epic"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_EPIC, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Legendary"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_LEGENDARY, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Artifact"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_ARTIFACT, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.Referenced"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_REFERENCED, .Min = 0.0f },
+        { .Name = "Rate.Drop.Item.ReferencedAmount"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_ITEM_REFERENCED_AMOUNT, .Min = 0.0f },
+        { .Name = "Rate.Drop.Money"sv, .DefaultValue = 1.0f, .Index = RATE_DROP_MONEY, .Min = 0.0f },
+        { .Name = "Rate.XP.Kill"sv, .DefaultValue = 1.0f, .Index = RATE_XP_KILL, .Min = 0.0f },
+        { .Name = "Rate.XP.BattlegroundKill"sv, .DefaultValue = 1.0f, .Index = RATE_XP_BG_KILL, .Min = 0.0f },
+        { .Name = "Rate.XP.Quest"sv, .DefaultValue = 1.0f, .Index = RATE_XP_QUEST, .Min = 0.0f },
+        { .Name = "Rate.XP.Explore"sv, .DefaultValue = 1.0f, .Index = RATE_XP_EXPLORE, .Min = 0.0f },
         { .Name = "Rate.XP.DungeonKill"sv, .DefaultValue = 0.6f, .Index = RATE_XP_DUNGEON_KILL, .Min = 0.0f },
         { .Name = "XP.Boost.Rate"sv, .DefaultValue = 2.0f, .Index = RATE_XP_BOOST },
         { .Name = "Rate.RepairCost"sv, .DefaultValue = 1.0f, .Index = RATE_REPAIRCOST, .Min = 0.0f },
-        { .Name = "Rate.Reputation.Gain"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_GAIN },
-        { .Name = "Rate.Reputation.LowLevel.Kill"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_LOWLEVEL_KILL },
-        { .Name = "Rate.Reputation.LowLevel.Quest"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_LOWLEVEL_QUEST },
-        { .Name = "Rate.Reputation.RecruitAFriendBonus"sv, .DefaultValue = 0.1f, .Index = RATE_REPUTATION_RECRUIT_A_FRIEND_BONUS},
-        { .Name = "Rate.Creature.HP.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_NORMAL },
-        { .Name = "Rate.Creature.HP.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_ELITE },
-        { .Name = "Rate.Creature.HP.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_RAREELITE },
-        { .Name = "Rate.Creature.HP.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_OBSOLETE },
-        { .Name = "Rate.Creature.HP.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_RARE },
-        { .Name = "Rate.Creature.HP.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_TRIVIAL },
+        { .Name = "Rate.Reputation.Gain"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_GAIN, .Min = 0.0f },
+        { .Name = "Rate.Reputation.LowLevel.Kill"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_LOWLEVEL_KILL, .Min = 0.0f },
+        { .Name = "Rate.Reputation.LowLevel.Quest"sv, .DefaultValue = 1.0f, .Index = RATE_REPUTATION_LOWLEVEL_QUEST, .Min = 0.0f },
+        { .Name = "Rate.Reputation.RecruitAFriendBonus"sv, .DefaultValue = 0.1f, .Index = RATE_REPUTATION_RECRUIT_A_FRIEND_BONUS, .Min = 0.0f },
+        { .Name = "Rate.Creature.HP.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_NORMAL, .Min = 0.01f },
+        { .Name = "Rate.Creature.HP.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_ELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.HP.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_RAREELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.HP.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_OBSOLETE, .Min = 0.01f },
+        { .Name = "Rate.Creature.HP.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_RARE, .Min = 0.01f },
+        { .Name = "Rate.Creature.HP.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_TRIVIAL, .Min = 0.01f },
         { .Name = "Rate.Creature.HP.MinusMob"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_HP_MINUSMOB },
-        { .Name = "Rate.Creature.Damage.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_NORMAL },
-        { .Name = "Rate.Creature.Damage.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_ELITE },
-        { .Name = "Rate.Creature.Damage.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_RAREELITE },
-        { .Name = "Rate.Creature.Damage.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_OBSOLETE },
-        { .Name = "Rate.Creature.Damage.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_RARE },
-        { .Name = "Rate.Creature.Damage.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_TRIVIAL },
+        { .Name = "Rate.Creature.Damage.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_NORMAL, .Min = 0.01f },
+        { .Name = "Rate.Creature.Damage.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_ELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.Damage.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_RAREELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.Damage.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_OBSOLETE, .Min = 0.01f },
+        { .Name = "Rate.Creature.Damage.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_RARE, .Min = 0.01f },
+        { .Name = "Rate.Creature.Damage.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_TRIVIAL, .Min = 0.01f },
         { .Name = "Rate.Creature.Damage.MinusMob"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_DAMAGE_MINUSMOB },
-        { .Name = "Rate.Creature.SpellDamage.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_NORMAL },
-        { .Name = "Rate.Creature.SpellDamage.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_ELITE },
-        { .Name = "Rate.Creature.SpellDamage.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_RAREELITE },
-        { .Name = "Rate.Creature.SpellDamage.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_OBSOLETE },
-        { .Name = "Rate.Creature.SpellDamage.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_RARE },
-        { .Name = "Rate.Creature.SpellDamage.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_TRIVIAL },
+        { .Name = "Rate.Creature.SpellDamage.Normal"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_NORMAL, .Min = 0.01f },
+        { .Name = "Rate.Creature.SpellDamage.Elite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_ELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.SpellDamage.RareElite"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_RAREELITE, .Min = 0.01f },
+        { .Name = "Rate.Creature.SpellDamage.Obsolete"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_OBSOLETE, .Min = 0.01f },
+        { .Name = "Rate.Creature.SpellDamage.Rare"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_RARE, .Min = 0.01f },
+        { .Name = "Rate.Creature.SpellDamage.Trivial"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_TRIVIAL, .Min = 0.01f },
         { .Name = "Rate.Creature.SpellDamage.MinusMob"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_SPELLDAMAGE_MINUSMOB },
-        { .Name = "Rate.Creature.Aggro"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_AGGRO },
-        { .Name = "Rate.Rest.InGame"sv, .DefaultValue = 1.0f, .Index = RATE_REST_INGAME },
-        { .Name = "Rate.Rest.Offline.InTavernOrCity"sv, .DefaultValue = 1.0f, .Index = RATE_REST_OFFLINE_IN_TAVERN_OR_CITY },
-        { .Name = "Rate.Rest.Offline.InWilderness"sv, .DefaultValue = 1.0f, .Index = RATE_REST_OFFLINE_IN_WILDERNESS },
-        { .Name = "Rate.Damage.Fall"sv, .DefaultValue = 1.0f, .Index = RATE_DAMAGE_FALL },
+        { .Name = "Rate.Creature.Aggro"sv, .DefaultValue = 1.0f, .Index = RATE_CREATURE_AGGRO, .Min = 0.0f },
+        { .Name = "Rate.Creature.EvadeSpeed"sv, .DefaultValue = 1.25f, .Index = RATE_CREATURE_EVADE_SPEED, .Min = 1.0f, .Max = 4.0f },
+        { .Name = "Rate.Rest.InGame"sv, .DefaultValue = 1.0f, .Index = RATE_REST_INGAME, .Min = 0.0f },
+        { .Name = "Rate.Rest.Offline.InTavernOrCity"sv, .DefaultValue = 1.0f, .Index = RATE_REST_OFFLINE_IN_TAVERN_OR_CITY, .Min = 0.0f },
+        { .Name = "Rate.Rest.Offline.InWilderness"sv, .DefaultValue = 1.0f, .Index = RATE_REST_OFFLINE_IN_WILDERNESS, .Min = 0.0f },
+        { .Name = "Rate.Damage.Fall"sv, .DefaultValue = 1.0f, .Index = RATE_DAMAGE_FALL, .Min = 0.0f },
         { .Name = "Rate.Auction.Time"sv, .DefaultValue = 1.0f, .Index = RATE_AUCTION_TIME, .Min = 0.01f },
         { .Name = "Rate.Auction.Deposit"sv, .DefaultValue = 1.0f, .Index = RATE_AUCTION_DEPOSIT, .Min = 0.0f },
         { .Name = "Rate.Auction.Cut"sv, .DefaultValue = 1.0f, .Index = RATE_AUCTION_CUT, .Min = 0.0f },
         { .Name = "Rate.Mining.Amount"sv, .DefaultValue = 1.0f, .Index = RATE_MINING_AMOUNT, .Min = 0.0f },
-        { .Name = "Rate.Honor"sv, .DefaultValue = 1.0f, .Index = RATE_HONOR },
+        { .Name = "Rate.Honor"sv, .DefaultValue = 1.0f, .Index = RATE_HONOR, .Min = 0.0f },
         { .Name = "Rate.InstanceResetTime"sv, .DefaultValue = 1.0f, .Index = RATE_INSTANCE_RESET_TIME },
         { .Name = "Rate.MoveSpeed"sv, .DefaultValue = 1.0f, .Index = RATE_MOVESPEED, .Min = 0.01f },
         { .Name = "Rate.MoveSpeed.Creature"sv, .DefaultValue = 1.0f, .Index = RATE_MOVESPEED_CREATURE, .Min = 0.01f },
@@ -1425,6 +1434,9 @@ bool World::SetInitialWorldSettings()
     ///- Server startup begin
     uint32 startupBegin = getMSTime();
 
+    ///- Keep DBErrors.log small: each kind of startup DB error writes its first lines only, then one count line
+    sLog->StartRepeatCap("sql.sql", uint32(std::max(0, sConfigMgr->GetIntDefault("Logging.StartupRepeatCap", 20))));
+
     ///- Initialize the random number generator
     srand((unsigned int)GameTime::GetGameTime());
 
@@ -1503,6 +1515,7 @@ bool World::SetInitialWorldSettings()
     sDB2Manager.LoadHotfixData(m_availableDbcLocaleMask);
     TC_LOG_INFO("server.loading", "Loading hotfix optional data...");
     sDB2Manager.LoadHotfixOptionalData(m_availableDbcLocaleMask);
+    sSpellMgr->LoadForeverVanillaPermafrost();
     TC_LOG_INFO("server.loading", "Indexing loaded data stores...");
     sDB2Manager.IndexLoadedStores();
     ///- Load M2 fly by cameras
@@ -1568,6 +1581,7 @@ bool World::SetInitialWorldSettings()
     sSpellMgr->LoadClassicSpellCosts();
     sSpellMgr->LoadForeverSpellApShares();
     sSpellMgr->LoadForeverVanillaAoe();
+    sSpellMgr->LoadForeverVanillaConeOfCold();
 
     TC_LOG_INFO("server.loading", "Loading SkillLineAbilityMultiMap Data...");
     sSpellMgr->LoadSkillLineAbilityMap();
@@ -1662,6 +1676,9 @@ bool World::SetInitialWorldSettings()
 
     TC_LOG_INFO("server.loading", "Loading SpellInfo SpellSpecific and AuraState...");
     sSpellMgr->LoadSpellInfoSpellSpecificAndAuraState();         // must be after LoadSpellRanks
+
+    TC_LOG_INFO("server.loading", "Loading lower ranks of class buffs...");
+    sSpellMgr->LoadClassicBuffRanks();                           // must be after LoadSpellRanks
 
     TC_LOG_INFO("server.loading", "Loading Spell Learn Spells...");
     sSpellMgr->LoadSpellLearnSpells();
@@ -2308,6 +2325,8 @@ bool World::SetInitialWorldSettings()
 
     TC_LOG_INFO("server.loading", "Loading transmog data...");
     TransmogMgr::Load();
+
+    sLog->StopRepeatCap();
 
     uint32 startupDuration = GetMSTimeDiffToNow(startupBegin);
 
@@ -3372,7 +3391,10 @@ void World::InitQuestResetTimes()
 
 static time_t GetNextDailyResetTime(time_t t)
 {
-    return GetLocalHourTimestamp(t, sWorld->getIntConfig(CONFIG_DAILY_QUEST_RESET_TIME_HOUR), true);
+    uint32 hour = sWorld->getIntConfig(CONFIG_DAILY_QUEST_RESET_TIME_HOUR);
+    if (hour > 23)
+        hour = sWorld->getIntConfig(CONFIG_RESET_SCHEDULE_HOUR);
+    return GetLocalHourTimestamp(t, hour, true);
 }
 
 void World::DailyReset()
@@ -3410,10 +3432,56 @@ static time_t GetNextWeeklyResetTime(time_t t)
     tm time = TimeBreakdown(t);
     int wday = time.tm_wday;
     int target = sWorld->getIntConfig(CONFIG_WEEKLY_QUEST_RESET_TIME_WDAY);
+    if (target > 6)
+        target = sWorld->getIntConfig(CONFIG_RESET_SCHEDULE_WEEK_DAY);
     if (target < wday)
         wday -= 7;
-    t += (DAY * (target - wday));
-    return t;
+    return AddLocalDays(t, target - wday);
+}
+
+void World::LoadPvPSeasonStart()
+{
+    std::string const value = sConfigMgr->GetStringDefault("Classic.PvPRank.SeasonStart"sv, "2026-11-04"sv);
+    if (value.empty() || value == "0")
+    {
+        _pvpSeasonStart = 0;
+        return;
+    }
+
+    std::vector<std::string_view> const tokens = Trinity::Tokenize(value, '-', true);
+    Optional<int32> const year = tokens.size() == 3 ? Trinity::StringTo<int32>(tokens[0]) : std::nullopt;
+    Optional<int32> const month = tokens.size() == 3 ? Trinity::StringTo<int32>(tokens[1]) : std::nullopt;
+    Optional<int32> const day = tokens.size() == 3 ? Trinity::StringTo<int32>(tokens[2]) : std::nullopt;
+    if (!year || *year < 2000 || *year > 2100 || !month || *month < 1 || *month > 12 || !day || *day < 1 || *day > 31)
+    {
+        TC_LOG_ERROR("server.loading", "Classic.PvPRank.SeasonStart \"{}\" is not a date like 2026-11-04 (or 0 for off): PvP ranks have no weekly cap.", value);
+        _pvpSeasonStart = 0;
+        return;
+    }
+
+    tm start = { };
+    start.tm_year = *year - 1900;
+    start.tm_mon = *month - 1;
+    start.tm_mday = *day;
+    start.tm_isdst = -1;
+    _pvpSeasonStart = mktime(&start);
+}
+
+Optional<uint32> World::GetPvPSeasonWeek() const
+{
+    time_t const start = _pvpSeasonStart;
+    if (!start)
+        return {};
+
+    time_t const now = GameTime::GetGameTime();
+    if (now < start)
+        return 0;
+
+    // both are weekly resets, whole weeks apart but for an hour of summer time
+    // (from the day after the start, so a season that starts on a reset day still has a whole first week)
+    time_t const firstReset = GetNextWeeklyResetTime(AddLocalDays(start, 1));
+    time_t const nextReset = GetNextWeeklyResetTime(now);
+    return uint32((nextReset - firstReset + WEEK / 2) / WEEK) + 1;
 }
 
 void World::ResetWeeklyQuests()
@@ -3452,6 +3520,7 @@ static time_t GetNextMonthlyResetTime(time_t t)
 
     time.tm_mday = 1;
     time.tm_mon += 1;
+    time.tm_isdst = -1;
     return mktime(&time);
 }
 
@@ -3601,7 +3670,7 @@ void World::ResetCurrencyWeekCap()
         if (itr->second->GetPlayer())
             itr->second->GetPlayer()->ResetCurrencyWeekCap();
 
-    m_NextCurrencyReset = time_t(m_NextCurrencyReset + DAY * getIntConfig(CONFIG_CURRENCY_RESET_INTERVAL));
+    m_NextCurrencyReset = AddLocalDays(m_NextCurrencyReset, getIntConfig(CONFIG_CURRENCY_RESET_INTERVAL));
     SetPersistentWorldVariable(NextCurrencyResetTimeVarId, uint32(m_NextCurrencyReset));
 }
 
@@ -3630,7 +3699,7 @@ void World::ResetRandomBG()
         if (itr->second->GetPlayer())
             itr->second->GetPlayer()->SetRandomWinner(false);
 
-    m_NextRandomBGReset = time_t(m_NextRandomBGReset + DAY);
+    m_NextRandomBGReset = AddLocalDays(m_NextRandomBGReset, 1);
     SetPersistentWorldVariable(NextBGRandomDailyResetTimeVarId, uint32(m_NextRandomBGReset));
 }
 
@@ -3638,14 +3707,14 @@ void World::CalendarDeleteOldEvents()
 {
     TC_LOG_INFO("misc", "Calendar deletion of old events.");
 
-    m_NextCalendarOldEventsDeletionTime = time_t(m_NextCalendarOldEventsDeletionTime + DAY);
+    m_NextCalendarOldEventsDeletionTime = AddLocalDays(m_NextCalendarOldEventsDeletionTime, 1);
     SetPersistentWorldVariable(NextOldCalendarEventDeletionTimeVarId, uint64(m_NextCalendarOldEventsDeletionTime));
     sCalendarMgr->DeleteOldEvents();
 }
 
 void World::ResetGuildCap()
 {
-    m_NextGuildReset = time_t(m_NextGuildReset + DAY);
+    m_NextGuildReset = AddLocalDays(m_NextGuildReset, 1);
     SetPersistentWorldVariable(NextGuildDailyResetTimeVarId, uint32(m_NextGuildReset));
     uint32 week = GetPersistentWorldVariable(NextGuildWeeklyResetTimeVarId);
     week = week < 7 ? week + 1 : 1;

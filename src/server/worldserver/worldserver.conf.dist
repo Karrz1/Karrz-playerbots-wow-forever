@@ -467,6 +467,19 @@ mmap.enablePathFinding = 1
 Pathfinding.PreferRoads = 0
 
 #
+#    Pathfinding.LowWallCheck
+#        Description: Creatures outside instances route round fences and low walls (1.6 to 2.67 yd high) that the
+#                     navmesh lets them walk through. The navmesh tiles are built with a walkable climb of 2.67 yd, so
+#                     their corridors step over such walls; with this on, each leg of a creature's route is checked
+#                     against the collision models (vmaps) and the route is searched again round a wall it crosses.
+#                     When no route round it is found, the target counts as out of reach (as behind a closed door).
+#                     Needs vmaps. Players, bots, flying creatures and instances are not affected.
+#        Default:     0 - (Disabled, creatures follow the navmesh as built)
+#                     1 - (Enabled)
+
+Pathfinding.LowWallCheck = 0
+
+#
 #    Pathfinding.RoadCost
 #        Description: Per-polygon traversal cost for road-tagged
 #                     polygons when Pathfinding.PreferRoads is enabled.
@@ -1477,20 +1490,20 @@ Quests.IgnoreAutoComplete = 0
 #
 #    Quests.DailyResetTime
 #        Description: Hour of the day when daily quest reset occurs.
-#        Range:       0-23
-#        Default:     3 - (3:00 AM, Blizzlike)
+#        Range:       0-23, or 24
+#        Default:     24 - (the same hour as ResetSchedule.Hour, as on live: one reset for quests and raids)
 #
 
-Quests.DailyResetTime = 3
+Quests.DailyResetTime = 24
 
 #
 #    Quests.WeeklyResetWDay
 #        Description: Day of the week when weekly quest reset occurs.
-#        Range:       0 (Sunday) to 6 (Saturday)
-#        Default:     3 - (Wednesday)
+#        Range:       0 (Sunday) to 6 (Saturday), or 7
+#        Default:     7 - (the same day as ResetSchedule.WeekDay, as on live)
 #
 
-Quests.WeeklyResetWDay = 3
+Quests.WeeklyResetWDay = 7
 
 #
 #    Calendar.DeleteOldEventsHour
@@ -1601,8 +1614,10 @@ MinCreatureScaledXPRatio = 0
 #        Example:     50 (No less than 50% experience granted from discovering a new section of map)
 #                     100 (Map exploration always grant full experience upon discovery)
 #        Default:     0 - (No experience granted when discovered area is too low level)
+#                     10 - (WoW Forever: the official server gives at least 10% of the area's experience, e.g. 8 for a
+#                          level 10 area and 4 for a level 5 area to a level 35 character)
 
-MinDiscoveredScaledXPRatio = 0
+MinDiscoveredScaledXPRatio = 10
 
 #
 #    MailDeliveryDelay
@@ -1721,9 +1736,10 @@ DBC.EnforceItemAttributes = 1
 #
 #   AccountInstancesPerHour
 #        Description: Controls the maximum number of individual instances player can enter per hour.
-#        Default:     10
+#        Default:     5  - (WoW Forever since Blizzard's hotfix of 20 November 2026: "each dungeon can now be reset and
+#                          entered 5 times per hour", was 10)
 
-AccountInstancesPerHour = 10
+AccountInstancesPerHour = 5
 
 #
 #   Account.PasswordChangeSecurity
@@ -2031,6 +2047,15 @@ ThreatRadius = 60
 Rate.Creature.Aggro = 1
 
 #
+#    Rate.Creature.EvadeSpeed
+#        Description: How fast an evading creature runs back home, as a share of its run speed. Live creatures run home at
+#                     1.25 times their run speed (measured on 136 evades in the December Forever captures).
+#        Default:     1.25 - (live)
+#                     1    - (run home at the plain run speed)
+
+Rate.Creature.EvadeSpeed = 1.25
+
+#
 #    CreatureFamilyFleeAssistanceRadius
 #        Description: Distance for fleeing creatures seeking assistance from other creatures.
 #        Default:     30 - (Enabled)
@@ -2319,6 +2344,9 @@ Respawn.RestartQuietTime = 3
 #                     This will only affect creatures that have dynamic spawn rate scaling enabled in
 #                     the spawn group table (by default, gathering nodes and quest targets with respawn time <30min,
 #                     and on Forever the open-world combat creatures of spawn groups 901035 and 901036)
+#                     Only real players count towards a zone's number; bots never do.
+#                     The Windows repack and the launcher ship 0 (off) in zz-1-wow-forever-realm.conf; the launcher's Fast
+#                     respawns switch turns it on in zz-9-local.conf.
 #        Default:     1 - Use number of players in zone
 #                     0 - No dynamic respawn function
 
@@ -4891,7 +4919,7 @@ BlackMarket.UpdatePeriod = 24
 Appender.Console=1,3,0
 Appender.Server=2,2,0,Server.log,w,104857600,3
 Appender.GM=2,2,1,GM.log
-Appender.DBErrors=2,2,0,DBErrors.log,w
+Appender.DBErrors=2,2,0,DBErrors.log,w,104857600,3
 Appender.CrashRing=4,3,7,300
 
 #  Logger config values: Given a logger "name"
@@ -4994,6 +5022,15 @@ Logger.entities.player.talents=4,Console Server
 #                     1 - (Enabled)
 
 Log.Async.Enable = 0
+
+#
+#    Logging.StartupRepeatCap
+#        Description: While the world loads, each kind of DB error (sql.sql, DBErrors.log) is written this
+#                     many times, then only counted. One count line per kind is written when loading ends.
+#        Default:     20 - (First 20 lines of each kind)
+#                     0  - (Write every line)
+
+Logging.StartupRepeatCap = 20
 
 #
 #    Allow.IP.Based.Action.Logging
@@ -5218,24 +5255,22 @@ Classic.Hardcore = 0
 #        Classic.PetGearScaling.AttackPowerPct = 0.10  share of max(owner melee, ranged) AP (verified)
 #        Classic.PetGearScaling.CritPct        = 1.0   share of higher melee/ranged crit (verified)
 #        Classic.PetGearScaling.HitPct         = 1.0   share of owner hit chance (verified)
-#        Classic.PetGearScaling.ExpertisePct   = 1.0   share of owner expertise (unverified)
+#        Classic.PetGearScaling.ExpertisePct   = 1.0   share of owner expertise (verified)
 #        Classic.PetGearScaling.ResistancePct  = 0.40  share of owner resistances (40% is the
 #                                                    consistent cross-era figure — Petopia, warlock
 #                                                    minion tables, Cataclysm guides)
 #        Classic.PetGearScaling.DamageDonePct  = 0.125 hunter: share of max(melee, ranged) AP as pet spell
 #                                                    damage (TBC/WotLK lineage; owner spellpower itself
 #                                                    confirmed not to transfer)
-#        Classic.PetGearScaling.HastePct       = 1.0   share of owner melee/spell haste (unverified)
+#        Classic.PetGearScaling.HastePct       = 1.0   share of owner melee/spell haste (verified)
 #        Classic.PetGearScaling.DodgePct       = 1.0   share of owner dodge (unverified)
 #
 #        Demon-only slots (warlock pet scaling aura):
-#        Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57  share of strongest spell school -> demon AP (unverified)
-#        Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15  share of strongest spell school -> demon damage (unverified)
+#        Classic.PetGearScaling.DemonAttackPowerPct     = 0.17  share of strongest spell school -> demon AP (verified)
+#        Classic.PetGearScaling.DemonSpellDamagePct     = 0.10  share of strongest spell school -> demon damage (verified)
+#        Classic.PetGearScaling.DemonArmorPct           = 0.35  share of owner armor (verified)
 #        Classic.PetGearScaling.DemonIntPct             = 0.30  share of owner intellect -> demon mana
 #                                                              (warlock minion table / Cataclysm guides)
-#        Classic.PetGearScaling.DemonManaRegenPct       = 1.0   share of owner mana regen — mirrors the
-#                                                              owner's LIVE rate (dips during the
-#                                                              five-second rule); pass-through guess
 #        Classic.PetGearScaling.DemonHealingDonePct     = 0.0   share of owner healing power (no evidence
 #                                                              this slot is used in any era)
 #
@@ -5253,18 +5288,19 @@ Classic.PetGearScaling.ResistancePct          = 0.40
 Classic.PetGearScaling.DamageDonePct          = 0.125
 Classic.PetGearScaling.HastePct               = 1.0
 Classic.PetGearScaling.DodgePct               = 1.0
-Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57
-Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15
+Classic.PetGearScaling.DemonAttackPowerPct     = 0.17
+Classic.PetGearScaling.DemonSpellDamagePct     = 0.10
+Classic.PetGearScaling.DemonArmorPct           = 0.35
 Classic.PetGearScaling.DemonIntPct             = 0.30
-Classic.PetGearScaling.DemonManaRegenPct       = 1.0
 Classic.PetGearScaling.DemonHealingDonePct     = 0.0
 
 #
 #    Classic.ForeverRage
-#        Description: Warrior rage from dealing melee damage as WoW Forever has it (measured on live), instead of the 1.12
+#        Description: Rage from dealing and taking damage as WoW Forever has it (measured on live), instead of the 1.12
 #                     damage formula: a swing that lands gives rage from its weapon's speed (OneHandPerSpeed / TwoHandPerSpeed
 #                     rage per second of speed), the same at every level and for any damage; a crit gives twice that, an
-#                     off-hand swing half, a miss, dodge or parry nothing. Rage from damage taken keeps the 1.12 formula.
+#                     off-hand swing half, a miss, dodge or parry nothing. Rage from damage taken counts a melee swing before
+#                     armor and block, at the attacker's level, and twice as much for spells, ticks and special attacks.
 #        Default:     1 - (weapon-speed rage, as live)
 #                     0 - (1.12 rage formula)
 #
@@ -5272,6 +5308,16 @@ Classic.PetGearScaling.DemonHealingDonePct     = 0.0
 #        Classic.ForeverRage.TwoHandPerSpeed = 4.5   rage per second of weapon speed, two-handed (live)
 
 Classic.ForeverRage = 1
+
+#
+#    Creature.WoundedSlowdown
+#        Description: Wounded creatures run slower, as in vanilla: 70 % of their run speed under 16 % health, 60 % under
+#                     11 % and 50 % under 6 %, so a fleeing creature can be caught. Pets and other minions, bosses and
+#                     creatures flagged "no wounded slowdown" keep their speed; an evading creature is never slowed.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+Creature.WoundedSlowdown = 1
 Classic.ForeverRage.OneHandPerSpeed = 3.5
 Classic.ForeverRage.TwoHandPerSpeed = 4.5
 
@@ -5481,12 +5527,14 @@ Classic.ForeverCreatureHealth = 1
 
 #    Classic.ForeverKillXp
 #        Description: Mobs below the player's level give kill XP from the mob's own base (5 * mob level + 45) instead of the
-#                     player's base, as reported from official Forever sniffs by the Azeroth project (not verified by us).
-#                     Lower mobs then give less (player 10, mob 8: 61 instead of 68). Equal and higher mobs are unchanged.
-#        Default:     0 - (Disabled, vanilla VMaNGOS formula)
-#                     1 - (Enabled, Forever sniff formula)
+#                     player's base, as on live Forever. Lower mobs then give less (player 10, mob 8: 61 instead of 68).
+#                     Equal and higher mobs are unchanged. Checked 25 December 2026 against 13,700 live open-world kills
+#                     (EG Link, builds 70205-71619): this formula gives the live value exactly (or that value with an XP
+#                     bonus of 3, 5 or 8 percent) at every level difference; the vanilla one gives too much for lower mobs.
+#        Default:     1 - (Enabled, live Forever formula)
+#                     0 - (Disabled, vanilla VMaNGOS formula)
 
-Classic.ForeverKillXp = 0
+Classic.ForeverKillXp = 1
 
 #    Classic.DungeonCarryXpBlock
 #        Description: No kill experience for anyone in a party in a 5 player dungeon while its highest level member in reward
@@ -5539,14 +5587,17 @@ Classic.CreatureHealth.Raids = 0
 
 #    Classic.EnemyDamage.OutdoorPct
 #    Classic.EnemyDamage.HighDungeonPct
+#    Classic.EnemyDamage.AlteracValleyPct
 #        Description: Blizzard's hotfix of 1 December 2026, which goes along with 15 health per point of stamina: enemies in the
 #                     open world do OutdoorPct percent more damage to players and their pets, and enemies in the level 50+
 #                     dungeons (Blackrock Spire, Blackrock Depths, Scholomance, Stratholme, Dire Maul, Blackmaw Hold, Shaper's
-#                     Terrace) HighDungeonPct percent more. Raids and lower dungeons are unchanged. 0 = off.
-#        Default:     20 / 10
+#                     Terrace) HighDungeonPct percent more. Raids and lower dungeons are unchanged. AlteracValleyPct is the same
+#                     for the creatures of Alterac Valley (Blizzard's changes of 25 November 2026). 0 = off.
+#        Default:     20 / 10 / 35
 
 Classic.EnemyDamage.OutdoorPct = 20
 Classic.EnemyDamage.HighDungeonPct = 10
+Classic.EnemyDamage.AlteracValleyPct = 35
 
 #    Forever.VanillaAoE
 #        Description: Puts the two AoE spells WoW Forever reworked back to vanilla 1.12.
@@ -5558,6 +5609,29 @@ Classic.EnemyDamage.HighDungeonPct = 10
 #                     1 - (Enabled, vanilla)
 
 Forever.VanillaAoE = 0
+
+#    Forever.VanillaPermafrost
+#        Description: Restores Vanilla Permafrost chill duration bonuses.
+#                     Additional movement speed reduction remains unchanged.
+#        Default:     0 - Forever duration modifiers (11% / 22% / 33%)
+#                     1 - Vanilla duration bonuses (+1 / +2 / +3 seconds)
+
+
+Forever.VanillaPermafrost = 0
+
+#
+#    Forever.VanillaConeOfCold
+#        Description: Restores the vanilla Cone of Cold movement slow of 50%
+#                     and base duration of 8 seconds for all affected targets.
+#                     Removes the additional four-target slow bonus.
+#                     Permafrost bonuses continue to apply normally.
+#                     Damage, mana cost and cooldown remain unchanged.
+#                     Updates supported client tooltips. Needs a restart.
+#        Default:     0 - (Disabled, WoW Forever mechanics)
+#                     1 - (Enabled, vanilla mechanics)
+#
+
+Forever.VanillaConeOfCold = 0
 
 #    Classic.AutoEquipNewBags
 #        Description: A new bag goes straight onto an empty bag slot. WoW Forever stopped this: new bags go into the
@@ -5634,14 +5708,32 @@ Classic.Shop.VasTest = 0
 
 #    Classic.PvPRank.PointsBattlegroundWin
 #    Classic.PvPRank.PointsBattlegroundLoss
+#    Classic.PvPRank.PointsCallToArmsWin
+#    Classic.PvPRank.PointsCallToArmsLoss
 #        Description: PvP rank points (reputation of the "PvP Rank Points" track, faction 2800) given to every player of the
 #                     winning / losing side when a battleground ends. Rank 1 needs 750 points, rank 14 needs 24750 in all.
+#                     CallToArms is for the battleground whose holiday is running. Alterac Valley never gives rank points.
 #                     Rate.Reputation.Gain also applies. 0 gives none.
-#        Default:     250 - (Win)
-#                     100 - (Loss)
+#        Default:     100 - (Win)
+#                     25  - (Loss)
+#                     150 - (Win, Call to Arms)
+#                     35  - (Loss, Call to Arms)
 
-Classic.PvPRank.PointsBattlegroundWin = 250
-Classic.PvPRank.PointsBattlegroundLoss = 100
+Classic.PvPRank.PointsBattlegroundWin = 100
+Classic.PvPRank.PointsBattlegroundLoss = 25
+Classic.PvPRank.PointsCallToArmsWin = 150
+Classic.PvPRank.PointsCallToArmsLoss = 35
+
+#    Classic.PvPRank.SeasonStart
+#        Description: First day of the PvP season (year-month-day). The highest PvP rank a character can reach goes up at every weekly
+#                     reset (ResetSchedule.WeekDay): rank 3 in week 1, then 5, 6, 7, 8, 9, 11, 12, 13, and rank 14 from week 10 on.
+#                     Below level 40 rank 3 is the highest, below 50 rank 5 and below 60 rank 7.
+#                     Nobody loses a rank they already have. Set the day your server opened to start the season then.
+#                     No rank can be gained before a day in the future. ".reload config" reads it again.
+#        Default:     "2026-11-04" - (the first season of the live realms)
+#                     "0"          - (Off, every rank can be reached at any time)
+
+Classic.PvPRank.SeasonStart = "2026-11-04"
 
 #
 #    Discord.Channel.Enable

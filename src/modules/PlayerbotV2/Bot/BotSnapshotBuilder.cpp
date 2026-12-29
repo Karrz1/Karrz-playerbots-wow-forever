@@ -4020,6 +4020,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // The live count: the item's duration field only moves when the bot saves, so it read as the full 30 minutes until the
             // imbue or poison ran out and the "under a minute left" refresh never came.
             w.temp_remaining = Ms{ w.temp_enchant ? p->GetEnchantmentTimeLeft(item, TEMP_ENCHANTMENT_SLOT) : 0u };
+            w.imbue_enchant   = item->GetEnchantmentId(IMBUE_ENCHANTMENT_SLOT);
+            w.imbue_remaining = Ms{ w.imbue_enchant ? p->GetEnchantmentTimeLeft(item, IMBUE_ENCHANTMENT_SLOT) : 0u };
         };
         fill_weapon(EQUIPMENT_SLOT_MAINHAND, cu.main_hand);
         fill_weapon(EQUIPMENT_SLOT_OFFHAND, cu.off_hand);
@@ -4066,7 +4068,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             // only happens once per snapshot build.
             if (max_dura > 0 && cur_dura < max_dura)
             {
-                total_repair += item->CalculateDurabilityRepairCost(/*discount*/ 1.0f);
+                total_repair += item->CalculateDurabilityRepairCost(p, /*discount*/ 1.0f);
                 if (dst.durability_pct < lowest_dura_pct)
                     lowest_dura_pct = dst.durability_pct;
             }

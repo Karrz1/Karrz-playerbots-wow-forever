@@ -1103,6 +1103,8 @@ class TC_GAME_API ObjectMgr
         ClassicCreatureStats const* GetCreatureClassicStats(uint32 entry) const;
         ClassicCreatureClassLevelStats const* GetCreatureClassicClassLevelStats(uint8 level, uint8 unitClass) const;
         int8 const* GetSpellClassicSummonLevelOffset(uint32 spellId) const;
+        // Classic 1.60: range in which an engaged creature drawn away from home keeps calling its friends (VMaNGOS call_for_help_range), 0 = none
+        float GetCreatureClassicCallForHelpRange(uint32 entry) const;
         void LoadItemClassicBlock();
         uint32 GetItemClassicBlock(uint32 entry) const;
         void LoadShop();
@@ -1905,6 +1907,7 @@ class TC_GAME_API ObjectMgr
         std::unordered_map<uint32, ClassicCreatureStats> _creatureClassicStatsStore;
         std::unordered_map<uint16, ClassicCreatureClassLevelStats> _creatureClassicClassLevelStatsStore;
         std::unordered_map<uint32, int8> _spellClassicSummonLevelOffsetStore;
+        std::unordered_map<uint32, float> _creatureClassicCallForHelpStore;
         std::unordered_map<uint32, CreatureClassicMelee> _creatureClassicMeleeStore;
         std::unordered_map<uint32, uint32> _itemClassicBlockStore;
         std::map<uint32, ShopGroup> _shopGroupStore;

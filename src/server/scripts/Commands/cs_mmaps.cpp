@@ -293,6 +293,9 @@ public:
             handler->PSendSysMessage("No swim down: %s", path.DiveRefusal().c_str());
         if (!path.SwimNote().empty())
             handler->PSendSysMessage("Swim: %s", path.SwimNote().c_str());
+        // Pathfinding.LowWallCheck: say when a fence or low wall shaped this path
+        if (path.AvoidedLowWall())
+            handler->PSendSysMessage("Low wall: %s", (path.GetPathType() & PATHFIND_NOPATH) ? "only across a low wall (no way round)" : "routed round a low wall");
         for (uint32 i = 0; i < pointPath.size(); ++i)
             handler->PSendSysMessage("  point %u (%.2f, %.2f, %.2f)", i, pointPath[i].x, pointPath[i].y, pointPath[i].z);
 

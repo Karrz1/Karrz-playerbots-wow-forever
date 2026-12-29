@@ -33,6 +33,8 @@
 #include "ScriptMgr.h"
 #include "SocialMgr.h"
 #include "World.h"
+#include "GameTime.h"
+#include <unordered_map>
 
 class Aura;
 
@@ -46,6 +48,85 @@ class Aura;
     -quest sharing has to be corrected
     -FIX sending PartyMemberStats
 */
+
+namespace
+{
+    // Classic (live 1.60): the leader says yes or no before someone joins on another member's word. A player outside a group who
+    // invites one of its members asks to join it (the client's "Request Invite"); a member who is not the leader suggests an invite.
+    // Either way the leader gets SMSG_CONFIRM_PARTY_INVITE and answers with CMSG_QUICK_JOIN_REQUEST_INVITE; a yes invites the
+    // player from the leader, the usual way. Questions still open, by leader and then player to add.
+    struct PendingPartyConfirm
+    {
+        ObjectGuid Referrer;
+        ObjectGuid Party;
+        time_t Asked = 0;
+    };
+    constexpr time_t PartyConfirmTimeout = 5 * MINUTE;
+    std::unordered_map<ObjectGuid, std::unordered_map<ObjectGuid, PendingPartyConfirm>> PendingPartyConfirms;
+
+    // When a player who already has a group was last told that this player invited them, by inviter: the same line again within
+    // 10 s is not sent twice.
+    std::unordered_map<ObjectGuid, std::unordered_map<ObjectGuid, time_t>> InviteNotices;
+
+    bool CanSendInviteNotice(ObjectGuid inviter, ObjectGuid invited)
+    {
+        time_t const now = GameTime::GetGameTime();
+        std::erase_if(InviteNotices, [now](auto& byInviter)
+        {
+            std::erase_if(byInviter.second, [now](auto const& notice) { return notice.second + 10 <= now; });
+            return byInviter.second.empty();
+        });
+        return InviteNotices[inviter].try_emplace(invited, now).second;
+    }
+
+    std::string FullCharacterName(Player const* player)
+    {
+        std::string name = player->GetName();
+        std::string const surname = sCharacterCache->GetCharacterSurnameByGuid(player->GetGUID());
+        if (!surname.empty())
+            name += " " + surname;
+        return name;
+    }
+
+    // asks the leader of the group; false when the leader cannot be asked (offline, a bot, a battleground or dungeon finder group)
+    bool AskLeaderToConfirm(Group const* group, Player const* target, Player const* referrer)
+    {
+        if (!group || !group->IsCreated() || group->IsFull() || group->isBGGroup() || group->isBFGroup() || group->isLFGGroup())
+            return false;
+        Player* leader = ObjectAccessor::FindConnectedPlayer(group->GetLeaderGUID());
+        if (!leader || leader == target || !leader->GetSession() || leader->GetSession()->IsBot())
+            return false;
+        if (!sWorld->getBoolConfig(CONFIG_ALLOW_TWO_SIDE_INTERACTION_GROUP) && leader->GetTeam() != target->GetTeam())
+            return false;
+        if (leader->GetSocial()->HasIgnore(target->GetGUID(), target->GetSession()->GetAccountGUID()))
+            return false;
+
+        time_t const now = GameTime::GetGameTime();
+        auto& pending = PendingPartyConfirms[leader->GetGUID()];
+        std::erase_if(pending, [now](auto const& entry) { return entry.second.Asked + PartyConfirmTimeout < now; });
+        // the same question again within 10 s (a double click, or someone pressing Invite over and over) is not asked twice
+        if (auto asked = pending.find(target->GetGUID()); asked != pending.end() && asked->second.Asked + 10 > now)
+            return true;
+        pending[target->GetGUID()] = { referrer->GetGUID(), group->GetGUID(), now };
+
+        WorldPackets::Party::ConfirmPartyInvite confirm;
+        confirm.PartyGUID = group->GetGUID();
+        confirm.TargetGUID = target->GetGUID();
+        confirm.ReferrerGUID = referrer->GetGUID();
+        confirm.ReferrerVirtualRealmAddress = GetVirtualRealmAddress();
+        confirm.ReferrerName = FullCharacterName(referrer);
+        confirm.TargetName = FullCharacterName(target);
+        confirm.Time = now;
+        confirm.TargetLevel = uint8(target->GetLevel());
+        confirm.TargetSpecID = uint32(target->GetPrimarySpecialization());
+        confirm.TargetItemLevel = uint32(target->GetAverageItemLevel());
+        confirm.TargetRoles = GroupFinderListings::RolesOf(target);
+        leader->SendDirectMessage(confirm.Write());
+        TC_LOG_INFO("network.opcode", "Party: {} asked to say yes or no to {} joining on the word of {}", leader->GetName(), target->GetName(),
+            referrer->GetName());
+        return true;
+    }
+}
 
 void WorldSession::SendPartyResult(PartyOperation operation, const std::string& member, PartyResult res, uint32 val /* = 0 */)
 {
@@ -137,12 +218,17 @@ void WorldSession::HandlePartyInviteOpcode(WorldPackets::Party::PartyInviteClien
     if (group2 && !invitingPlayer->GetGroup(packet.PartyIndex) && sScriptMgr->OnPlayerGroupFinderJoinRequest(invitedPlayer, invitingPlayer))
         return;
 
+    // Classic (live): a player outside any group who invites a member of one asks to join it; its leader says yes or no
+    if (group2 && !invitingPlayer->GetGroup(packet.PartyIndex) && !invitingPlayer->GetGroupInvite()
+        && AskLeaderToConfirm(group2, invitingPlayer, invitedPlayer))
+        return;
+
     // player already in another group or invited
     if (group2 || invitedPlayer->GetGroupInvite())
     {
         SendPartyResult(PARTY_OP_INVITE, invitedPlayer->GetName(), ERR_ALREADY_IN_GROUP_S);
 
-        if (group2)
+        if (group2 && CanSendInviteNotice(invitingPlayer->GetGUID(), invitedPlayer->GetGUID()))
         {
             // tell the player that they were invited but it failed as they were already in a group
             WorldPackets::Party::PartyInvite partyInvite;
@@ -158,6 +244,9 @@ void WorldSession::HandlePartyInviteOpcode(WorldPackets::Party::PartyInviteClien
         // not have permissions for invite
         if (!group->IsLeader(invitingPlayer->GetGUID()) && !group->IsAssistant(invitingPlayer->GetGUID()))
         {
+            // Classic (live): a member who is not the leader suggests the invite and the leader says yes or no
+            if (AskLeaderToConfirm(group, invitedPlayer, invitingPlayer))
+                return;
             if (group->IsCreated())
                 SendPartyResult(PARTY_OP_INVITE, "", ERR_NOT_LEADER);
             return;
@@ -205,6 +294,56 @@ void WorldSession::HandlePartyInviteOpcode(WorldPackets::Party::PartyInviteClien
     SendPartyResult(PARTY_OP_INVITE, invitedPlayer->GetName(), ERR_PARTY_RESULT_OK);
 }
 
+void WorldSession::HandleQuickJoinRequestInvite(WorldPackets::Party::QuickJoinRequestInvite& packet)
+{
+    Player* leader = GetPlayer();
+    auto byLeader = PendingPartyConfirms.find(leader->GetGUID());
+    if (byLeader == PendingPartyConfirms.end())
+        return;
+    auto itr = byLeader->second.find(packet.TargetGUID);
+    if (itr == byLeader->second.end())
+        return;
+    PendingPartyConfirm const pending = itr->second;
+    byLeader->second.erase(itr);
+    if (byLeader->second.empty())
+        PendingPartyConfirms.erase(byLeader);
+
+    Player* target = ObjectAccessor::FindConnectedPlayer(packet.TargetGUID);
+    TC_LOG_INFO("network.opcode", "Party: {} says {} to {} joining", leader->GetName(), packet.Accept ? "yes" : "no",
+        target ? target->GetName() : packet.TargetGUID.ToString());
+    if (!packet.Accept || pending.Asked + PartyConfirmTimeout < GameTime::GetGameTime())
+        return;
+
+    Group* group = leader->GetGroup();
+    if (!group || group->GetGUID() != pending.Party || (!group->IsLeader(leader->GetGUID()) && !group->IsAssistant(leader->GetGUID())))
+    {
+        SendPartyResult(PARTY_OP_INVITE, "", ERR_NOT_LEADER);
+        return;
+    }
+    if (!target)
+    {
+        SendPartyResult(PARTY_OP_INVITE, "", ERR_BAD_PLAYER_NAME_S);
+        return;
+    }
+    if (target->GetGroup() || target->GetGroupInvite())
+    {
+        SendPartyResult(PARTY_OP_INVITE, target->GetName(), ERR_ALREADY_IN_GROUP_S);
+        return;
+    }
+    if (group->IsFull())
+    {
+        SendPartyResult(PARTY_OP_INVITE, "", ERR_GROUP_FULL);
+        return;
+    }
+    if (!group->AddInvite(target))
+        return;
+
+    WorldPackets::Party::PartyInvite partyInvite;
+    partyInvite.Initialize(leader, 0, true);
+    target->SendDirectMessage(partyInvite.Write());
+    SendPartyResult(PARTY_OP_INVITE, target->GetName(), ERR_PARTY_RESULT_OK);
+}
+
 void WorldSession::HandlePartyInviteResponseOpcode(WorldPackets::Party::PartyInviteResponse& packet)
 {
     Group* group = GetPlayer()->GetGroupInvite();
@@ -247,10 +386,40 @@ void WorldSession::HandlePartyInviteResponseOpcode(WorldPackets::Party::PartyInv
 
             // If we're about to create a group there really should be a leader present
             ASSERT(leader);
-            group->RemoveInvite(leader);
-            group->Create(leader);
-            sGroupMgr->AddGroup(group);
-            sScriptMgr->OnGroupCreate(group, group->GetLeaderGUID());
+
+            // The inviter can be in a real group by now (a hired companion or the Group Finder adds members without an invite).
+            // Creating this one too would leave the inviter in two groups at once, and group_member only holds one of them.
+            Group* leaderGroup = leader->GetGroup();
+            if (leaderGroup && (leaderGroup->isBGGroup() || leaderGroup->isBFGroup()))
+                leaderGroup = leader->GetOriginalGroup();
+
+            if (leaderGroup)
+            {
+                if (!group->GetInviteeCount())
+                    delete group;                           // never created and nobody else is invited to it
+
+                // the invite then counts for the group the inviter is in now
+                if (!leaderGroup->IsLeader(leader->GetGUID()) && !leaderGroup->IsAssistant(leader->GetGUID()))
+                {
+                    SendPartyResult(PARTY_OP_INVITE, leader->GetName(), ERR_ALREADY_IN_GROUP_S);
+                    return;
+                }
+
+                if (leaderGroup->IsFull())
+                {
+                    SendPartyResult(PARTY_OP_INVITE, "", ERR_GROUP_FULL);
+                    return;
+                }
+
+                group = leaderGroup;
+            }
+            else
+            {
+                group->RemoveInvite(leader);
+                group->Create(leader);
+                sGroupMgr->AddGroup(group);
+                sScriptMgr->OnGroupCreate(group, group->GetLeaderGUID());
+            }
         }
 
         // Everything is fine, do it, PLAYER'S GROUP IS SET IN ADDMEMBER!!!
@@ -407,17 +576,11 @@ void WorldSession::HandleSetLootMethodOpcode(WorldPackets::Party::SetLootMethod&
     if (group->isLFGGroup())
         return;
 
-    switch (packet.LootMethod)
+    if (!Group::IsLootMethodAllowed(static_cast<LootMethod>(packet.LootMethod)))
     {
-        case FREE_FOR_ALL:
-        case ROUND_ROBIN:
-        case MASTER_LOOT:
-        case GROUP_LOOT:
-        case NEED_BEFORE_GREED:
-        case PERSONAL_LOOT:
-            break;
-        default:
-            return;
+        // a client that sent a method we do not take gets the group's real settings back, so its loot menu stays right
+        group->SendUpdate();
+        return;
     }
 
     if (packet.LootThreshold < ITEM_QUALITY_UNCOMMON || packet.LootThreshold > ITEM_QUALITY_ARTIFACT)
@@ -746,6 +909,34 @@ void WorldSession::HandleSetRestrictPingsToAssistants(WorldPackets::Party::SetRe
         return;
 
     group->SetRestrictPingsTo(setRestrictPingsToAssistants.RestrictTo);
+}
+
+void WorldSession::HandleDoCountdown(WorldPackets::Party::DoCountdown const& doCountdown)
+{
+    // the countdown command is for group and raid leaders and assistants (Shadowlands notes; live 1.60.1 2026-12-01: leader of a
+    // two-player party, every /countdown 10 answered with START_TIMER 10/10, type 2, sender guid)
+    Group* group = GetPlayer()->GetGroup(doCountdown.PartyIndex);
+    if (!group)
+        return;
+
+    if (!group->IsLeader(GetPlayer()->GetGUID()) && !group->IsAssistant(GetPlayer()->GetGUID()))
+        return;
+
+    if (doCountdown.TotalTime < 0)
+        return;
+
+    Seconds const duration(doCountdown.TotalTime);
+    group->StartCountdown(CountdownTimerType::PlayerCountdown, duration);
+
+    WorldPackets::Misc::StartTimer startTimer;
+    startTimer.Type = CountdownTimerType::PlayerCountdown;
+    startTimer.TotalTime = duration;
+    startTimer.TimeLeft = duration;
+    startTimer.PlayerGuid = GetPlayer()->GetGUID();
+    startTimer.Write();
+
+    for (GroupReference const& itr : group->GetMembers())
+        itr.GetSource()->SendDirectMessage(startTimer.GetRawPacket());
 }
 
 void WorldSession::HandleSendPingUnit(WorldPackets::Party::SendPingUnit const& pingUnit)

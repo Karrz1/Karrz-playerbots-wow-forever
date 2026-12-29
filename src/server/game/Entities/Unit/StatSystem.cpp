@@ -20,6 +20,7 @@
 #include "Item.h"
 #include "Player.h"
 #include "ClassicManaRegen.h"
+#include "ClassicStatRates.h"
 #include "ClassicSpellValue.h"
 #include "Pet.h"
 #include "GameTables.h"
@@ -286,6 +287,38 @@ void Player::UpdateResistances(uint32 school)
 static constexpr uint32 CLASSIC_SPELL_DRUID_ENRAGE = 5229;
 static constexpr uint32 CLASSIC_SPELL_DRUID_THICK_HIDE_ARMOR = 9970701;    // serverside: Thick Hide's armor (classic_talents_warlock_druid.cpp)
 
+// Classic 1.60 (WoW Forever): the same for attack power. Every flat attack power reduction on a target counts once, the strongest, and so do a
+// wolf's Furious Howl and Battle Shout (wowsims/forever, MIT, tools/database/buffmanifest). Only auras of the sign asked for are read, because
+// gains and losses sit in fields of their own.
+static float GetSameEffectAttackPowerCorrection(Unit const* unit, bool ranged, bool negative)
+{
+    AuraType const auraType = ranged ? SPELL_AURA_MOD_RANGED_ATTACK_POWER : SPELL_AURA_MOD_ATTACK_POWER;
+    float sum = 0.0f;
+    float const total = float(unit->GetTotalAuraModifier(auraType, [&sum, negative](AuraEffect const* aurEff)
+    {
+        if ((aurEff->GetAmount() < 0) != negative)
+            return false;
+
+        sum += float(aurEff->GetAmount());
+        return true;
+    }));
+
+    return total - sum;
+}
+
+// Classic 1.60 (WoW Forever): Faerie Fire, Curse of Recklessness and a pet's Dust Cloud stay on a target together, but only the strongest
+// lowers its armor: 505 with Faerie Fire and Curse of Recklessness both at rank 4, as under one of them (wowsims/forever, MIT, docs/evidence
+// EV-0256). Every aura adds to the armor when it lands; this gives back what the weaker ones of a "same effect" spell group took.
+static float GetSameEffectArmorCorrection(Unit const* unit)
+{
+    float sum = 0.0f;
+    for (AuraEffect const* aurEff : unit->GetAuraEffectsByType(SPELL_AURA_MOD_RESISTANCE))
+        if (aurEff->GetMiscValue() & SPELL_SCHOOL_MASK_NORMAL)
+            sum += float(aurEff->GetAmount());
+
+    return float(unit->GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_RESISTANCE, SPELL_SCHOOL_MASK_NORMAL)) - sum;
+}
+
 void Player::UpdateArmor()
 {
     UnitMods unitMod = UNIT_MOD_ARMOR;
@@ -314,6 +347,7 @@ void Player::UpdateArmor()
         thickHideArmor = std::max(float(thickHide->GetAmount()), 0.0f);
     float const formArmorMultiplier = GetTotalAuraMultiplier(SPELL_AURA_MOD_BONUS_ARMOR_PCT);
     value += GetFlatModifierValue(unitMod, TOTAL_VALUE);        // bonus armor from auras and items
+    value += GetSameEffectArmorCorrection(this);
     value += (itemArmor + thickHideArmor) * (formArmorMultiplier - 1.0f);
 
     // Classic 1.60 (WoW Forever): Enrage 5229 "reduces base armor by 27% in Bear Form and 16% in Dire Bear Form" (effect 3, a dummy). The
@@ -441,23 +475,28 @@ float Player::GetClassicDefenseSkillBonus() const
     return (int32(GetSkillValue(SKILL_DEFENSE)) - int32(GetMaxSkillValueForLevel())) * 0.04f;
 }
 
-// Classic 1.60 (vanilla, VMaNGOS / TrinityCoreClassic): mana per second from spirit (the values are per 2 second tick)
+// Classic 1.60: mana per second from spirit, the same for every mana class: Spirit/4 up to 50 Spirit, 6.25 + Spirit/8 above (both
+// 12.5 at 50). Measured on the official servers (Blizzard profile API mana_regen of twelve characters, late Nov 2026, collected by
+// the wowsims/forever project, evidence EV-0253). The vanilla per-class formulas (Spirit/10 + 7.5 for druid, hunter, paladin and
+// warlock, Spirit/10 + 8.5 for shaman, mage and priest Spirit/8 + 6.25 at any Spirit) are not what this game uses.
 float Player::OCTRegenMPPerSpirit() const
 {
-    float spirit = GetStat(STAT_SPIRIT);
-    float perTick;
     switch (GetClass())
     {
         case CLASS_MAGE:
-        case CLASS_PRIEST:  perTick = spirit / 4.0f + 12.5f; break;
-        case CLASS_SHAMAN:  perTick = spirit / 5.0f + 17.0f; break;
+        case CLASS_PRIEST:
+        case CLASS_SHAMAN:
         case CLASS_DRUID:
         case CLASS_HUNTER:
         case CLASS_PALADIN:
-        case CLASS_WARLOCK: perTick = spirit / 5.0f + 15.0f; break;
-        default:            return 0.0f;
+        case CLASS_WARLOCK:
+            break;
+        default:
+            return 0.0f;
     }
-    return perTick / 2.0f;
+
+    float spirit = GetStat(STAT_SPIRIT);
+    return spirit <= 50.0f ? spirit / 4.0f : 6.25f + spirit / 8.0f;
 }
 
 // Classic 1.60 (vanilla, VMaNGOS / TrinityCoreClassic): health per 2 second tick from spirit, out of combat
@@ -482,16 +521,16 @@ float ClassicOCTRegenHPFromSpirit(uint8 playerClass, float spirit)
 
 float Player::OCTRegenHPPerSpirit() const
 {
-    float regen = ClassicOCTRegenHPFromSpirit(GetClass(), GetStat(STAT_SPIRIT));
-    // The class formulas fit the vanilla races, and the Dwarf (-1 Spirit) is the lowest of them. High Order Skyborne (race 95,
-    // -3 Spirit) falls under every fit: a low level warrior got 0 to 0.08 health a tick. Floor: never less than a Dwarf of the
-    // same class and level gets from base Spirit. A class no Dwarf can play has no floor (stats stay 0).
-    // Idea from Everlake core 015b97a (GPL-3.0).
-    PlayerLevelInfo dwarfInfo;
-    sObjectMgr->GetPlayerLevelInfo(RACE_DWARF, GetClass(), GetLevel(), &dwarfInfo);
-    if (dwarfInfo.stats[STAT_SPIRIT] > 0)
-        regen = std::max(regen, ClassicOCTRegenHPFromSpirit(GetClass(), float(dwarfInfo.stats[STAT_SPIRIT])));
-    return regen;
+    // Health a 2 second tick gives from Spirit out of combat, as on the main realm: one rate per point for the first 50 Spirit
+    // and one above, by class and level, times the realm's factor (ClassicStatRates.h). The vanilla class formulas gave a low
+    // level character two to three times the realm's health (a level 4 human mage, 25 Spirit: 8.9 a tick, the realm 3.3).
+    float const first50 = ClassicStatRates::Get(ClassicStatRates::HealthRegenFirst50Spirit, GetClass(), GetLevel());
+    if (first50 <= 0.0f)
+        return ClassicOCTRegenHPFromSpirit(GetClass(), GetStat(STAT_SPIRIT));
+
+    float const above = ClassicStatRates::Get(ClassicStatRates::HealthRegenAboveSpirit, GetClass(), GetLevel());
+    float const spirit = std::max(0.0f, GetStat(STAT_SPIRIT));
+    return (std::min(spirit, 50.0f) * first50 + std::max(spirit - 50.0f, 0.0f) * above) * ClassicStatRates::HealthRegenTickFactor;
 }
 
 void Player::UpdateAttackPowerAndDamage(bool ranged)
@@ -540,15 +579,17 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
                 case CLASS_HUNTER:
                     val2 = level * 2.0f + agility * 2.0f - 20.0f;
                     break;
+                // Live Forever (EG Link character_stats, 340 rogue panes of levels 1 to 29): 1 per level plus 2 per Agility minus 20
                 case CLASS_ROGUE:
-                case CLASS_WARRIOR:
+                    val2 = level + agility * 2.0f - 20.0f;
+                    break;
+                case CLASS_WARRIOR:     // not read on the realm: vanilla
                     val2 = level + agility - 10.0f;
                     break;
-                case CLASS_DRUID:
-                    val2 = IsInFeralForm() ? 0.0f : agility - 10.0f;
-                    break;
+                // Live Forever: every pane of a mage, priest, warlock, paladin, shaman and druid (about 7,500) shows no ranged attack
+                // power, neither from Agility nor a base
                 default:
-                    val2 = agility - 10.0f;
+                    val2 = 0.0f;
                     break;
             }
         }
@@ -577,8 +618,8 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
     }
 
     float baseAttackPower       = val2;
-    float attackPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive);
-    float attackPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative);
+    float attackPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive) + GetSameEffectAttackPowerCorrection(this, ranged, false);
+    float attackPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative) + GetSameEffectAttackPowerCorrection(this, ranged, true);
     float attackPowerMultiplier = GetAttackPowerModifierValue(unitMod, AttackPowerModType::Pct) - 1.0f;
 
     if (ranged)
@@ -604,6 +645,11 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         UpdateDamagePhysical(RANGED_ATTACK);
         if (pet && pet->IsHunterPet()) // At ranged attack change for hunter pet
             pet->UpdateAttackPowerAndDamage();
+
+        // WoW Forever: a hawk's attack power follows its hunter's while it is out (wowsims/forever, MIT, docs/evidence EV-0073)
+        for (Unit* controlled : m_Controlled)
+            if (controlled->GetEntry() == PET_HUNTER_HAWK && controlled->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
+                controlled->UpdateAttackPowerAndDamage();
     }
     else
     {
@@ -1345,7 +1391,7 @@ bool Creature::UpdateAllStats()
 void Creature::UpdateArmor()
 {
     float baseValue = GetFlatModifierValue(UNIT_MOD_ARMOR, BASE_VALUE);
-    float value = GetTotalAuraModValue(UNIT_MOD_ARMOR);
+    float value = GetTotalAuraModValue(UNIT_MOD_ARMOR) + GetSameEffectArmorCorrection(this) * GetPctModifierValue(UNIT_MOD_ARMOR, TOTAL_PCT);
     // The total, as Player::UpdateArmor does: GetArmor() (damage reduction) reads this field, and with only the base in it a creature's Sunder Armor,
     // Expose Armor and other armor auras never lowered the armor its damage taken is reduced by (damage_parity: Expose Armor on the dummy, armor unchanged).
     SetArmor(int32(value), int32(value - baseValue));
@@ -1420,8 +1466,8 @@ void Creature::UpdateAttackPowerAndDamage(bool ranged)
     AttackPowerModIndex unitMod = ranged ? AttackPowerModIndex::Ranged : AttackPowerModIndex::Melee;
 
     float baseAttackPower       = ranged ? m_baseRangedAttackPower : m_baseAttackPower;
-    float attackPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive);
-    float attackPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative);
+    float attackPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive) + GetSameEffectAttackPowerCorrection(this, ranged, false);
+    float attackPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative) + GetSameEffectAttackPowerCorrection(this, ranged, true);
     float attackPowerMultiplier = GetAttackPowerModifierValue(unitMod, AttackPowerModType::Pct) - 1.0f;
 
     if (ranged)
@@ -1645,6 +1691,7 @@ void Guardian::UpdateArmor()
     float baseValue = value;
 
     value += GetFlatModifierValue(unitMod, TOTAL_VALUE);
+    value += GetSameEffectArmorCorrection(this);
     value *= GetPctModifierValue(unitMod, TOTAL_PCT);
 
     // Classic 1.60 (vanilla): pets do not inherit their owner's armor. WoW Forever's Summon Hawk takes 30% of its hunter's (wowsims/forever,
@@ -1726,7 +1773,7 @@ void Guardian::UpdateAttackPowerAndDamage(bool ranged)
             float weaponPart = 7.0f;
             if (Item const* mainHand = owner->GetWeaponForAttack(BASE_ATTACK, true))
                 weaponPart = 14.0f * mainHand->GetTemplate()->GetDPS(mainHand->GetItemLevel(owner));
-            bonusAP = (owner->GetTotalAttackPowerValue(RANGED_ATTACK) + weaponPart) * 0.8f;
+            bonusAP = (owner->GetTotalAttackPowerValue(RANGED_ATTACK) + weaponPart) * HUNTER_HAWK_ATTACK_POWER_SHARE;
         }
         else if (IsPetGhoul()) //ghouls benefit from deathknight's attack power (may be summon pet or not)
         {
@@ -1754,8 +1801,8 @@ void Guardian::UpdateAttackPowerAndDamage(bool ranged)
     }
 
     float base_attPower      = val + bonusAP;
-    float attPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive);
-    float attPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative);
+    float attPowerModPos     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatPositive) + GetSameEffectAttackPowerCorrection(this, false, false);
+    float attPowerModNeg     = GetAttackPowerModifierValue(unitMod, AttackPowerModType::FlatNegative) + GetSameEffectAttackPowerCorrection(this, false, true);
     float attPowerMultiplier = GetAttackPowerModifierValue(unitMod, AttackPowerModType::Pct) - 1.0f;
 
     SetAttackPower(int32(base_attPower));
@@ -1804,9 +1851,9 @@ void Guardian::UpdateDamagePhysical(WeaponAttackType attType)
     // Classic 1.60: vanilla 14 attack power per 1 damage per second. WoW Forever's Summon Hawk takes 112 attack power a point of damage per
     // second over a fixed 2.5 sec, whatever its haste: 60 until Blizzard's hotfix of 4 December 2026 cut it on the server (wowsims/forever,
     // MIT, docs/evidence EV-0073, 1,421 hits after the hotfix), read with Unleashed Fury 5/5 and Focused Fire 2/2 in the hit (taken out here).
-    float const apPerDps = IsHunterHawk() ? 112.0f * HUNTER_HAWK_LOG_TALENT_MULTIPLIER : 14.0f;
+    float const apPerDps = IsHunterHawk() ? HUNTER_HAWK_ATTACK_POWER_PER_DPS : 14.0f;
     if (IsHunterHawk())
-        att_speed = 2.5f;
+        att_speed = HUNTER_HAWK_SWING_SECONDS;
     float base_value  = GetFlatModifierValue(unitMod, BASE_VALUE) + GetTotalAttackPowerValue(attType, false) / apPerDps * att_speed + bonusDamage;
     float base_pct    = GetPctModifierValue(unitMod, BASE_PCT);
     float total_value = GetFlatModifierValue(unitMod, TOTAL_VALUE);
@@ -1820,6 +1867,24 @@ void Guardian::UpdateDamagePhysical(WeaponAttackType attType)
 
     SetUpdateFieldStatValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::MinDamage), mindamage);
     SetUpdateFieldStatValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::MaxDamage), maxdamage);
+}
+
+// WoW Forever's Summon Hawk: 2.5 sec, sped up by the hunter's ranged haste for as long as it lasts: the quiver, Quick Shots and Rapid Fire.
+// The haste of Berserking (the racial) and of the world buffs, which counts for every attack of the hunter, does not reach the hawk
+// (wowsims/forever, MIT, docs/evidence EV-0302: 34 and 38 windows at a ratio of 1.000)
+void Guardian::UpdateHunterHawkAttackTime()
+{
+    float haste = 1.0f;
+    if (Player const* hunter = m_owner->ToPlayer())
+    {
+        haste *= hunter->GetTotalAuraMultiplier(SPELL_AURA_MOD_RANGED_HASTE, [](AuraEffect const* aurEff)
+        {
+            return aurEff->GetId() != 20554;                // Berserking
+        });
+        haste *= hunter->GetTotalAuraMultiplier(SPELL_AURA_557); // quivers and ammo pouches
+    }
+
+    SetBaseAttackTime(BASE_ATTACK, std::max<uint32>(100, uint32(HUNTER_HAWK_SWING_SECONDS * float(IN_MILLISECONDS) / std::max(haste, 0.1f))));
 }
 
 void Guardian::SetBonusDamage(int32 damage)

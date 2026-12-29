@@ -29,6 +29,7 @@
 #include "Util.h"
 #include <array>
 #include <forward_list>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stack>
@@ -439,6 +440,9 @@ struct CleanDamage
 
     WeaponAttackType attackType;
     MeleeHitOutcome hitOutCome;
+
+    float swingDamageBeforeArmor = 0.0f; // white swings: before the victim's armor, block and absorbs (rage from damage taken)
+    uint32 resistedDamage = 0;
 };
 
 struct CalcDamageInfo;
@@ -759,8 +763,11 @@ class TC_GAME_API Unit : public WorldObject
             return m_attacking;
         }
 
+        void SetFeignDeathResisters(GuidUnorderedSet resisters) { m_feignDeathResisters = std::move(resisters); }
+        bool IsFeignDeathResistedBy(Unit const* attacker) const { return m_feignDeathResisters.contains(attacker->GetGUID()); }
+
         void ValidateAttackersAndOwnTarget();
-        void CombatStop(bool includingCast = false, bool mutualPvP = true, bool (*unitFilter)(Unit const* otherUnit) = nullptr);
+        void CombatStop(bool includingCast = false, bool mutualPvP = true, std::function<bool(Unit const* otherUnit)> const& unitFilter = nullptr);
         void CombatStopWithPets(bool includingCast = false);
         void StopAttackFaction(uint32 faction_id);
         Unit* SelectNearbyTarget(Unit* exclude = nullptr, float dist = NOMINAL_MELEE_RANGE) const;
@@ -812,6 +819,8 @@ class TC_GAME_API Unit : public WorldObject
         void SetResistance(SpellSchools school, int32 val) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::Resistances, school), val); }
         void SetBonusResistanceMod(SpellSchools school, int32 val) { SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::BonusResistanceMods, school), val); }
         static float CalculateAverageResistReduction(WorldObject const* caster, SpellSchoolMask schoolMask, Unit const* victim, SpellInfo const* spellInfo = nullptr);
+        // Classic 1.60: the target's resistance to the school(s) less the caster's Spell Piercing; negative where the piercing goes beyond it
+        static float CalculateResistanceAfterPiercing(WorldObject const* caster, SpellSchoolMask schoolMask, Unit const* victim, SpellInfo const* spellInfo = nullptr);
         // Classic 1.60: the average resist before it is floored at 0; Spell Piercing past the target's resistance makes it negative
         static float CalculateSignedAverageResist(WorldObject const* caster, SpellSchoolMask schoolMask, Unit const* victim, SpellInfo const* spellInfo = nullptr);
 
@@ -1015,6 +1024,8 @@ class TC_GAME_API Unit : public WorldObject
         float GetUnitCriticalChanceDone(WeaponAttackType attackType) const;
         float GetUnitCriticalChanceTaken(Unit const* attacker, WeaponAttackType attackType, float critDone) const;
         float GetUnitCriticalChanceAgainst(WeaponAttackType attackType, Unit const* victim) const;
+        // the crit a melee or ranged attack gains or loses to the victim's level; critDone is the attacker's crit before it
+        float GetClassicCritSkillModifier(WeaponAttackType attackType, Unit const* victim, float critDone) const;
         float GetMechanicResistChance(SpellInfo const* spellInfo) const;
         bool CanUseAttackType(uint8 attacktype) const;
 
@@ -1572,6 +1583,7 @@ class TC_GAME_API Unit : public WorldObject
         float m_modRangedHitChance;
         float m_modSpellHitChance;
         float m_baseSpellCritChance;
+        void UpdateBaseSpellCritChance();
 
         std::array<uint32, MAX_ATTACK> m_baseAttackSpeed;
         std::array<float, MAX_ATTACK> m_modAttackSpeedPct;
@@ -1900,7 +1912,7 @@ class TC_GAME_API Unit : public WorldObject
 
         SpellEffectValue GetHighestExclusiveSameEffectSpellGroupValue(AuraEffect const* aurEff, AuraType auraType, bool checkMiscValue = false, int32 miscValue = 0) const;
         bool IsHighestExclusiveAura(Aura const* aura, bool removeOtherAuraApplications = false);
-        bool IsHighestExclusiveAuraEffect(SpellInfo const* spellInfo, AuraType auraType, SpellEffectValue effectAmount, uint32 auraEffectMask, bool removeOtherAuraApplications = false);
+        bool IsHighestExclusiveAuraEffect(SpellInfo const* spellInfo, AuraType auraType, int32 miscValue, SpellEffectValue effectAmount, uint32 auraEffectMask, bool removeOtherAuraApplications = false);
 
         virtual void Talk(std::string_view text, ChatMsg msgType, Language language, float textRange, WorldObject const* target);
         virtual void Say(std::string_view text, Language language, WorldObject const* target = nullptr);
@@ -1965,6 +1977,7 @@ class TC_GAME_API Unit : public WorldObject
         std::array<float, MAX_STATS> m_floatStatNegBuff;
 
         AttackerSet m_attackers;
+        GuidUnorderedSet m_feignDeathResisters;             // creatures that resisted the Feign Death this unit lies in
         Unit* m_attacking;
 
         DeathState m_deathState;

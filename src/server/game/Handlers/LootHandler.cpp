@@ -204,7 +204,10 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
 
         // Delete the money loot record from the DB
         if (loot->loot_type == LOOT_ITEM)
+        {
             sLootItemStorage->RemoveStoredMoneyForContainer(guid.GetCounter());
+            player->SaveSoon();
+        }
 
         // Delete container if empty
         if (loot->isLooted() && guid.IsItem())
@@ -227,7 +230,16 @@ void WorldSession::HandleLootOpcode(WorldPackets::Loot::LootUnit& packet)
 
     AELootCreatureCheck check(_player, packet.Unit);
     if (!check.IsValidLootTarget(lootTarget))
+    {
+        // The client already bends down for the corpse and waits for an answer (nothing left for this player, or too far away)
+        if (lootTarget->isDead())
+        {
+            bool const inRange = _player->IsWithinDist(lootTarget, AELootCreatureCheck::LootDistance);
+            Loot const* loot = lootTarget->GetLootForPlayer(_player);
+            _player->SendLootError(loot ? loot->GetGUID() : ObjectGuid::Empty, lootTarget->GetGUID(), inRange ? LOOT_ERROR_NO_LOOT : LOOT_ERROR_TOO_FAR);
+        }
         return;
+    }
 
     // interrupt cast
     if (GetPlayer()->IsNonMeleeSpellCast(false))
@@ -373,7 +385,10 @@ void WorldSession::DoLootRelease(Loot* loot)
         {
             // Only delete item if no loot or money (unlooted loot is saved to db) or if it isn't an openable item
             if (loot->isLooted() || !proto->HasFlag(ITEM_FLAG_HAS_LOOT))
+            {
                 player->DestroyItem(pItem->GetBagSlot(), pItem->GetSlot(), true);
+                player->SaveSoon();     // its stored loot is deleted already: an emptied container that came back would be filled again
+            }
         }
         return;                                             // item can be looted only single player
     }
@@ -509,6 +524,8 @@ void WorldSession::HandleLootMasterGiveOpcode(WorldPackets::Loot::MasterLootItem
         }
         else
             target->ApplyItemLootedSpell(sObjectMgr->GetItemTemplate(item.itemid));
+
+        target->SaveSoon();
 
         // mark as looted
         item.count = 0;

@@ -1210,6 +1210,13 @@ bool Loot::AutoStore(Player* player, uint8 bag, uint8 slot, bool broadcast, bool
                     msg = player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, lootItem->itemid, lootItem->count);
                 if (msg != EQUIP_ERR_OK)
                 {
+                    if (player->TakeQuestBoundLootItem(lootItem->itemid, lootItem->count))
+                    {
+                        LogGiven(player->GetMap(), player->GetName().c_str(), *lootItem, "auto store, counted for a quest");
+                        player->ApplyItemLootedSpell(sObjectMgr->GetItemTemplate(lootItem->itemid));
+                        break;
+                    }
+
                     player->SendEquipError(msg, nullptr, nullptr, lootItem->itemid);
                     allLooted = false;
                     continue;

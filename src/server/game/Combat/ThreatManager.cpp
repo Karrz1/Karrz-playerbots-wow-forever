@@ -413,7 +413,7 @@ void ThreatManager::AddThreat(Unit* target, float amount, SpellInfo const* spell
         amount = CalculateModifiedThreat(amount, target, spell);
 
     // the source's generated-threat multiplier (playerbot tanks). Applies to threat the target generates by acting,
-    // including flat spell bonus threat that skips the modifiers above (Sunder, Revenge, Heroic Strike); not to
+    // including flat spell bonus threat (Sunder Armor, Heroic Strike), which AddFlatSpellThreat has modified already; not to
     // ignoreRedirects adds (taunt matching, scripted sets, the redirect re-dispatch below) nor to reductions.
     if (!ignoreRedirects && amount > 0.0f)
         amount *= target->GetThreatManager().GetGeneratedThreatMultiplier();
@@ -658,6 +658,11 @@ ThreatReference const* ThreatManager::ReselectVictim()
     return nullptr;
 }
 
+void ThreatManager::AddFlatSpellThreat(Unit* target, float amount, SpellInfo const* spell)
+{
+    AddThreat(target, CalculateModifiedThreat(amount, target, spell, false), spell, true);
+}
+
 void ThreatManager::ProcessAIUpdates()
 {
     CreatureAI* ai = ASSERT_NOTNULL(_owner->ToCreature())->AI();
@@ -684,14 +689,15 @@ void ThreatManager::RegisterForAIUpdate(ObjectGuid const& guid)
     return (a->GetThreat()*aWeight < b->GetThreat());
 }
 
-/*static*/ float ThreatManager::CalculateModifiedThreat(float threat, Unit const* victim, SpellInfo const* spell)
+/*static*/ float ThreatManager::CalculateModifiedThreat(float threat, Unit const* victim, SpellInfo const* spell, bool isDamageThreat /*= true*/)
 {
     // modifiers by spell
     if (spell)
     {
-        if (SpellThreatEntry const* threatEntry = sSpellMgr->GetSpellThreatEntry(spell->Id))
-            if (threatEntry->pctMod != 1.0f) // flat/AP modifiers handled in Spell::HandleThreatSpells
-                threat *= threatEntry->pctMod;
+        if (isDamageThreat)
+            if (SpellThreatEntry const* threatEntry = sSpellMgr->GetSpellThreatEntry(spell->Id))
+                if (threatEntry->pctMod != 1.0f) // flat/AP modifiers handled in Spell::HandleThreatSpells
+                    threat *= threatEntry->pctMod;
 
         if (Player* modOwner = victim->GetSpellModOwner())
             modOwner->ApplySpellMod(spell, SpellModOp::Hate, threat);
@@ -768,7 +774,7 @@ void ThreatManager::ForwardThreatForAssistingMe(Unit* assistant, float baseAmoun
         threatened->GetThreatManager().AddThreat(assistant, 0.0f, spell, true);
 }
 
-void ThreatManager::RemoveMeFromThreatLists(bool (*unitFilter)(Unit const* otherUnit))
+void ThreatManager::RemoveMeFromThreatLists(std::function<bool(Unit const* otherUnit)> const& unitFilter)
 {
     std::vector<ThreatReference*> threatReferencesToRemove;
     threatReferencesToRemove.reserve(_threatenedByMe.size());

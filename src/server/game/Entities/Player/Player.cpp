@@ -20,6 +20,7 @@
 #include "CombatEnchantProc.h"
 #include "DeathRecap.h"
 #include "AreaTrigger.h"
+#include "AreaTriggerDataStore.h"
 #include "Account.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
@@ -50,6 +51,7 @@
 #include "ClassicManaRegen.h"
 #include "ClassicOpcodes.h"
 #include "ClassicSpellRank.h"
+#include "ClassicStatRates.h"
 #include "CinematicMgr.h"
 #include "ClubUtils.h"
 #include "CombatLogPackets.h"
@@ -1924,24 +1926,31 @@ void Player::RegenerateHealth()
         // Classic 1.60 (vanilla): health per tick from spirit (retail: 1.5% of max health)
         addValue = OCTRegenHPPerSpirit() * HealthIncreaseRate;
 
+        // sitting: the realm's Spirit ticks read 1.33 times the standing one (wowsims/forever, MIT, EV-0158), not 1.5
+        if (!IsStandState())
+            addValue *= 4.0f / 3.0f;
+
         if (!IsInCombat())
         {
             addValue *= GetTotalAuraMultiplier(SPELL_AURA_MOD_HEALTH_REGEN_PERCENT);
 
-            addValue += GetTotalAuraModifier(SPELL_AURA_MOD_REGEN) * 0.4f;
+            // food: not measured on the realm yet, so it keeps the 1.5 sitting bonus it always had (eating sits you down)
+            float food = GetTotalAuraModifier(SPELL_AURA_MOD_REGEN) * 0.4f;
+            if (!IsStandState())
+                food *= 1.5f;
+            addValue += food;
         }
         else
             // a share of the spirit regen goes on in combat (Troll Regeneration 20555: "20% of total Health regeneration will continue
             // during combat"; VMaNGOS Player::RegenerateHealth). The retail rule took the share of Rate.Health alone, a fraction of
             // one health per tick.
             ApplyPct(addValue, GetTotalAuraModifier(SPELL_AURA_MOD_REGEN_DURING_COMBAT));
-
-        if (!IsStandState())
-            addValue *= 1.5f;
     }
 
     // always regeneration bonus (including combat)
-    addValue += GetTotalAuraModifier(SPELL_AURA_MOD_HEALTH_REGEN_IN_COMBAT);
+    // The aura's amount is health per 5 sec (Demon Armor, Troll's Blood elixirs, "Restores N health per 5 sec." gear) and this runs every 2 sec:
+    // 2, 6 and 15 per 5 sec read 0.82, 2.42 and 6.06 a tick on live (wowsims/forever, MIT, docs/evidence EV-0158). A tick gave the whole amount.
+    addValue += GetTotalAuraModifier(SPELL_AURA_MOD_HEALTH_REGEN_IN_COMBAT) / 2.5f;
     addValue += m_baseHealthRegen / 2.5f;
 
     if (addValue < 0.0f)
@@ -2501,6 +2510,8 @@ void Player::GiveLevel(uint8 level)
 
     UpdateClassicLegacyUnlock();
 
+    SaveSoon();
+
     sScriptMgr->OnPlayerLevelChanged(this, oldLevel);
 
     BattlenetPresence::OnCharacterChanged(this);
@@ -2637,7 +2648,7 @@ int32 Player::GetClassicLegacyPerkAmount(uint32 spellId, SpellEffIndex effIndex)
     return perk ? perk->GetAmount() : 0;
 }
 
-// Aura 620 (not named in this core): percent change of a gold price, misc value = price type. Bartering 1225459: 0 = vendor items,
+// Aura 620 (not named in this core): percent change of a gold price, misc value = price type. Bartering 1225459: 1 = vendor items,
 // Frequent Flier 1225490: 4 = flight paths.
 uint64 Player::ApplyClassicLegacyPriceMod(uint64 price, int32 priceType) const
 {
@@ -2989,6 +3000,10 @@ void Player::UpdateNextMailTimeAndUnreads()
     unReadMails = 0;
     for (PlayerMails::iterator itr = m_mail.begin(); itr != m_mail.end(); ++itr)
     {
+        // deleted letters stay in the list until the next save
+        if ((*itr)->state == MAIL_STATE_DELETED)
+            continue;
+
         if ((*itr)->deliver_time > cTime)
         {
             if (!m_nextMailDelivereTime || m_nextMailDelivereTime > (*itr)->deliver_time)
@@ -3953,35 +3968,22 @@ uint32 Player::GetNextResetTalentsCost() const
     if (sWorld->getBoolConfig(CONFIG_NO_RESET_TALENT_COST))
         return 0;
 
-    // The first time reset costs 1 gold
-    if (GetTalentResetCost() < 1*GOLD)
-        return 1*GOLD;
-    // then 5 gold
-    else if (GetTalentResetCost() < 5*GOLD)
-        return 5*GOLD;
-    // After that it increases in increments of 5 gold
-    else if (GetTalentResetCost() < 10*GOLD)
-        return 10*GOLD;
-    else
+    // Classic 1.60: 1, 5, 10 gold, then 5 gold more each time up to 50 gold. Every full week without a reset takes the price one step back,
+    // down to 1 gold again (players on the official realm, US forums Nov and Dec 2026: 10 gold -> 5 gold after one week, 1 gold after two).
+    // Vanilla's 5 gold per month with a 10 gold floor is not used there.
+    static constexpr std::array<uint32, 11> Prices =
     {
-        uint64 months = (GameTime::GetGameTime() - GetTalentResetTime())/MONTH;
-        if (months > 0)
-        {
-            // This cost will be reduced by a rate of 5 gold per month
-            int32 new_cost = int32(GetTalentResetCost() - 5*GOLD*months);
-            // to a minimum of 10 gold.
-            return (new_cost < 10*GOLD ? 10*GOLD : new_cost);
-        }
-        else
-        {
-            // After that it increases in increments of 5 gold
-            int32 new_cost = GetTalentResetCost() + 5*GOLD;
-            // until it hits a cap of 50 gold.
-            if (new_cost > 50*GOLD)
-                new_cost = 50*GOLD;
-            return new_cost;
-        }
-    }
+        1 * GOLD, 5 * GOLD, 10 * GOLD, 15 * GOLD, 20 * GOLD, 25 * GOLD, 30 * GOLD, 35 * GOLD, 40 * GOLD, 45 * GOLD, 50 * GOLD
+    };
+
+    // first price above the one paid last; stays at the last step
+    std::size_t step = std::distance(Prices.begin(), std::ranges::upper_bound(Prices, GetTalentResetCost()));
+    step = std::min(step, Prices.size() - 1);
+
+    time_t const elapsed = std::max<time_t>(GameTime::GetGameTime() - GetTalentResetTime(), 0);
+    step -= std::min<std::size_t>(step, elapsed / WEEK);
+
+    return Prices[step];
 }
 
 void Player::IncreaseResetTalentsCostAndCounters(uint32 lastResetTalentsCost)
@@ -4757,6 +4759,12 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
             stmt->setUInt64(0, guid);
             trans->Append(stmt);
 
+            // The guid of the newest character is used again after a restart: whatever stays here would belong to the next one
+            trans->PAppend("DELETE FROM character_stable_slots WHERE guid = {}", guid);
+            trans->PAppend("DELETE FROM character_discord_optout WHERE guid = {}", guid);
+            trans->PAppend("DELETE FROM character_recent_allies WHERE guid = {0} OR ally = {0}", guid);
+            trans->PAppend("DELETE FROM guild_finder_application WHERE player = {}", guid);
+
             sCharacterCache->DeleteCharacterCacheEntry(playerguid, name);
             break;
         }
@@ -4836,6 +4844,10 @@ void Player::BuildPlayerRepop()
     packet.PlayerGUID = GetGUID();
     SendDirectMessage(packet.Write());
 
+    // live: releasing the spirit drops a resurrection offer made to the corpse, and the client closes its dialog
+    ClearResurrectRequestData();
+    SendDirectMessage(WorldPackets::Misc::ClearResurrect().Write());
+
     // If the player has the Wisp racial then cast the Wisp aura on them
     if (HasSpell(20585))
         CastSpell(this, 20584, true);
@@ -4910,6 +4922,9 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
     WorldPackets::Misc::DeathReleaseLoc packet;
     packet.MapID = -1;
     SendDirectMessage(packet.Write());
+
+    // live: coming back to life closes any other pending resurrection dialog
+    SendDirectMessage(WorldPackets::Misc::ClearResurrect().Write());
 
     // speed change, land walk
 
@@ -5219,7 +5234,7 @@ void Player::DurabilityRepairAll(bool takeCost, float discountMod, bool guildBan
     uint8 inventoryEnd = INVENTORY_SLOT_ITEM_START + GetInventorySlotCount();
     for (uint8 i = EQUIPMENT_SLOT_START; i < inventoryEnd; i++)
         if (Item* item = GetItemByPos(((INVENTORY_SLOT_BAG_0 << 8) | i)))
-            if (uint64 cost = item->CalculateDurabilityRepairCost(discountMod))
+            if (uint64 cost = item->CalculateDurabilityRepairCost(this, discountMod))
                 itemRepairCostStore.push_back(std::make_pair(item, cost));
 
     // bank, buyback and keys not repaired
@@ -5228,7 +5243,7 @@ void Player::DurabilityRepairAll(bool takeCost, float discountMod, bool guildBan
     for (uint8 j = INVENTORY_SLOT_BAG_START; j < INVENTORY_SLOT_BAG_END; j++)
         for (uint8 i = 0; i < MAX_BAG_SIZE; i++)
             if (Item* item = GetItemByPos(((j << 8) | i)))
-                if (uint64 cost = item->CalculateDurabilityRepairCost(discountMod))
+                if (uint64 cost = item->CalculateDurabilityRepairCost(this, discountMod))
                     itemRepairCostStore.push_back(std::make_pair(item, cost));
 
     // Handling a free repair case - just repair every item without taking cost.
@@ -5306,7 +5321,7 @@ void Player::DurabilityRepair(uint16 pos, bool takeCost, float discountMod)
 
     if (takeCost)
     {
-        uint64 cost = item->CalculateDurabilityRepairCost(discountMod);
+        uint64 cost = item->CalculateDurabilityRepairCost(this, discountMod);
 
         if (!HasEnoughMoney(cost))
         {
@@ -5376,8 +5391,15 @@ void Player::RepopAtGraveyard()
     AreaTableEntry const* zone = sAreaTableStore.LookupEntry(GetAreaId());
 
     bool shouldResurrect = false;
-    // Such zones are considered unreachable as a ghost and the player must be automatically revived
-    if ((!IsAlive() && zone && zone->GetFlags().HasFlag(AreaFlags::NoGhostOnRelease)) || GetMap()->IsNonRaidDungeon() || GetMap()->IsRaid() || GetTransport() || GetPositionZ() < GetMap()->GetMinHeight(GetPhaseShift(), GetPositionX(), GetPositionY()))
+    // Classic dungeons and raids release ghosts to the outdoor graveyard for the run back to the entrance, where the ghost
+    // comes back to life on entering the instance that holds its corpse (HandleMoveWorldportAck). Raids used to revive the
+    // player at once: the classic raid scripts set no entrance inside, so a release in Molten Core put the player alive at
+    // Thorium Point. Areas that are unreachable as a ghost still require automatic resurrection.
+    // Bots still revive at the graveyard as before: the navigation data has no ghost route from the graveyard to the portal
+    // of several dungeons (Deadmines, Wailing Caverns, Gnomeregan...), so their ghosts would stay outside after a wipe.
+    bool const botInInstance = GetMap()->IsDungeon() && GetSession()->IsBot();
+    if ((!IsAlive() && zone && zone->GetFlags().HasFlag(AreaFlags::NoGhostOnRelease)) || botInInstance || GetTransport() ||
+        GetPositionZ() < GetMap()->GetMinHeight(GetPhaseShift(), GetPositionX(), GetPositionY()))
     {
         shouldResurrect = true;
         SpawnCorpseBones();
@@ -5720,14 +5742,24 @@ static float ClassicAgilityRate(Player const* player, bool dodge)
     return level1 * (60.0f - level) / 59.0f + level60 * (level - 1.0f) / 59.0f;
 }
 
+// WoW Forever: the main realm's rate per level (ClassicStatRates.h) where it was read; dodge per Agility is the crit rate, rogues
+// and hunters twice that (every pane reading). A class without readings (warrior) keeps the vanilla rates above.
 float Player::GetMeleeCritFromAgility() const
 {
+    if (float rate = ClassicStatRates::Get(ClassicStatRates::CritPerAgility, GetClass(), GetLevel()))
+        return std::max(0.0f, GetStat(STAT_AGILITY)) * rate;
     return std::max(0.0f, GetStat(STAT_AGILITY)) / ClassicAgilityRate(this, false);
 }
 
 void Player::GetDodgeFromAgility(float& diminishing, float& nondiminishing) const
 {
     diminishing = 0.0f;
+    if (float rate = ClassicStatRates::Get(ClassicStatRates::CritPerAgility, GetClass(), GetLevel()))
+    {
+        float const dodgeRate = (GetClass() == CLASS_ROGUE || GetClass() == CLASS_HUNTER) ? rate * 2.0f : rate;
+        nondiminishing = std::max(0.0f, GetStat(STAT_AGILITY)) * dodgeRate;
+        return;
+    }
     nondiminishing = std::max(0.0f, GetStat(STAT_AGILITY)) / ClassicAgilityRate(this, true);
 }
 
@@ -5749,6 +5781,9 @@ float Player::GetSpellCritFromIntellect() const
         case CLASS_HUNTER:  base = 3.6f; rate60 = 1.0f / 0.0165f; break;
         default:            return 0.0f;                    // warrior, rogue
     }
+    // WoW Forever: the main realm's rate per level (ClassicStatRates.h); the line from 20% of the level 60 rate is the fallback
+    if (float perPoint = ClassicStatRates::Get(ClassicStatRates::SpellCritPerIntellect, GetClass(), GetLevel()))
+        return base + std::max(0.0f, GetStat(STAT_INTELLECT)) * perPoint;
     float level = float(std::min<uint8>(GetLevel(), 60));
     float rate = rate60 * (0.2f + 0.8f * (level - 1.0f) / 59.0f);
     return base + std::max(0.0f, GetStat(STAT_INTELLECT)) / rate;
@@ -7142,6 +7177,12 @@ void Player::CheckAreaExplore()
     if (areaEntry->AreaBit < 0)
         return;
 
+    // Classic 1.60: the client's "not explorable" areas ("don't assign area bit": 258 Forever areas, all with AreaBit 0, such as
+    // Darkwhisper Gorge Instance in Winterspring or Searing Basin) are never discovered; the first one entered gave a "Discovered"
+    // message and exploration experience, and set bit 0 for all of them
+    if (areaEntry->GetFlags2().HasFlag(AreaFlags2::NotExplorable))
+        return;
+
     uint32 offset = uint32(areaEntry->AreaBit) / PLAYER_EXPLORED_ZONES_BITS;
     uint64 val = UI64LIT(1) << (uint32(areaEntry->AreaBit) % PLAYER_EXPLORED_ZONES_BITS);
 
@@ -7387,7 +7428,10 @@ int32 Player::CalculateReputationGain(ReputationSource source, uint32 creatureOr
         if (source == REPUTATION_SOURCE_KILL)
             repMod += GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_FACTION_REPUTATION_GAIN, faction);
 
-        percent += rep > 0 ? repMod : -repMod;
+        // Classic: reputation gain auras (Diplomacy and the like) raise gains only and leave reputation losses whole
+        // (VMaNGOS 506c301, tested on classic; GPL-2, credit VMaNGOS).
+        if (rep > 0)
+            percent += repMod;
     }
 
     float rate;
@@ -7675,7 +7719,8 @@ bool Player::RewardHonor(Unit* victim, uint32 groupsize, int32 honor, HonorGainS
             if (v_level <= k_grey)
                 return false;
 
-            victim_rank = plrVictim->m_activePlayerData->LifetimeMaxRank;
+            // the official realm sends rank 1 (5) for a victim without a rank, never 0
+            victim_rank = std::max<int32>(plrVictim->m_activePlayerData->LifetimeMaxRank, 5);
 
             honor_f = std::ceil(Trinity::Honor::hk_honor_at_level_f(k_level) * (v_level - k_grey) / (k_level - k_grey));
 
@@ -7702,8 +7747,9 @@ bool Player::RewardHonor(Unit* victim, uint32 groupsize, int32 honor, HonorGainS
 
     if (victim != nullptr)
     {
+        // Classic 1.60: everybody in a big battleground group still gets 1 honor for the kill
         if (groupsize > 1)
-            honor_f /= groupsize;
+            honor_f = std::max(std::floor(honor_f / groupsize), 1.0f);
 
         // apply honor multiplier from aura (not stacking-get highest)
         AddPct(honor_f, GetMaxPositiveAuraModifierByMiscMask(SPELL_AURA_MOD_HONOR_GAIN_PCT_FROM_SOURCE, 1 << AsUnderlyingType(source)));
@@ -8073,7 +8119,7 @@ void Player::ModifyCurrency(uint32 id, int32 amount, CurrencyGainSource gainSour
         // Max cap
         uint32 maxCap = GetCurrencyMaxQuantity(currency, false, gainSource == CurrencyGainSource::UpdatingVersion);
         if (maxCap && amount > 0 && (itr->second.Quantity + amount) > maxCap)
-            amount = maxCap - itr->second.Quantity;
+            amount = itr->second.Quantity < maxCap ? maxCap - itr->second.Quantity : 0; // already above it: nothing gained, nothing lost
     }
 
     // Underflow protection
@@ -8279,6 +8325,23 @@ uint32 Player::GetCurrencyMaxQuantity(CurrencyTypesEntry const* currency, bool o
     if (currency->MaxQtyWorldStateID)
         maxQuantity = WorldStateMgr::GetValue(currency->MaxQtyWorldStateID, GetMap());
 
+    // Classic 1.60: the PvP rank (3473) rises by the week of the season, the client's curve 102601: rank 3 in week 1, 5 in week 2 ... 14 in
+    // week 10. Classic.PvPRank.SeasonStart says when week 1 was.
+    if (currency->MaxQtyCurveID && currency->GetFlagsB().HasFlag(CurrencyTypesFlagsB::ScaleMaxQuantityBySeasonWeeks))
+        if (Optional<uint32> seasonWeek = sWorld->GetPvPSeasonWeek())
+            if (int32 weekMaximum = int32(std::lround(sDB2Manager.GetCurveValueAt(currency->MaxQtyCurveID, float(*seasonWeek)))); weekMaximum > 0 || !*seasonWeek)
+                maxQuantity = std::min(maxQuantity, uint32(weekMaximum));
+
+    // The rank also has a maximum by character level on the live realms: rank 3 below level 40, 5 below 50, 7 below 60 (reports of players there,
+    // November and December 2026). Off together with the weeks.
+    static constexpr uint32 PvPRankRenownCurrencyID = 3473;
+    if (currency->ID == PvPRankRenownCurrencyID && sWorld->GetPvPSeasonWeek())
+    {
+        uint8 const level = GetLevel();
+        if (level < 60)
+            maxQuantity = std::min<uint32>(maxQuantity, level < 40 ? 3 : level < 50 ? 5 : 7);
+    }
+
     uint32 increasedCap = 0;
     if (currency->GetFlags().HasFlag(CurrencyTypesFlags::DynamicMaximum))
         increasedCap = GetCurrencyIncreasedCapQuantity(currency->ID);
@@ -8432,7 +8495,10 @@ void Player::UpdateArea(uint32 newArea)
         RemovePvpFlag(UNIT_BYTE2_FLAG_SANCTUARY);
 
     AreaFlags const areaRestFlag = (GetTeam() == ALLIANCE) ? AreaFlags::AllianceResting : AreaFlags::HordeResting;
-    if (area && area->GetFlags().HasFlag(areaRestFlag))
+    // Classic 1.60: the client's "allow resting" outside capitals (capitals rest through LinkedChat in UpdateZone): the officers' halls
+    // Champions' Hall 2918 and Hall of Legends 2917, which had no rest at all
+    if (area && (area->GetFlags().HasFlag(areaRestFlag)
+        || (area->GetFlags().HasFlag(AreaFlags::AllowResting) && !area->GetFlags().HasFlag(AreaFlags::LinkedChat))))
         _restMgr->SetRestFlag(REST_FLAG_IN_FACTION_AREA);
     else
         _restMgr->RemoveRestFlag(REST_FLAG_IN_FACTION_AREA);
@@ -8460,7 +8526,10 @@ void Player::UpdateZone(uint32 newZone, uint32 newArea)
     uint32 const oldZone = m_zoneUpdateId;
     m_zoneUpdateId = newZone;
 
-    GetMap()->UpdatePlayerZoneStats(oldZone, newZone);
+    // The per-zone count drives dynamic respawn (Respawn.DynamicMode): only real players count, bots never. A session is a
+    // bot session for its whole life, so the count goes up and down for the same players.
+    if (!GetSession()->IsBot())
+        GetMap()->UpdatePlayerZoneStats(oldZone, newZone);
 
     // call leave script hooks immedately (before updating flags)
     if (oldZone != newZone)
@@ -9872,7 +9941,7 @@ void Player::CastItemCombatSpell(DamageInfo const& damageInfo, Item* item, ItemT
         // Windfury Weapon (vMaNGOS, Player::CastItemCombatSpell): 20% on a melee hit to gain the rank's Windfury Attack, which adds the extra
         // attack and the attack power for it; never on the extra attack itself. Done here on the imbue's enchantment, not through the
         // enchantment's own spell, which Forever points at a dummy aura (Windfury Weapon 439431) with no script.
-        if (e_slot == TEMP_ENCHANTMENT_SLOT)
+        if (IsWeaponBuffEnchantmentSlot(e_slot))
         {
             if (uint32 windfuryAttack = ClassicWeaponImbue::WindfuryAttackForEnchant(enchant_id))
             {
@@ -9940,7 +10009,7 @@ void Player::CastItemCombatSpell(DamageInfo const& damageInfo, Item* item, ItemT
             ApplySpellMod(spellInfo, SpellModOp::ProcChance, chance);
 
             // Shiv has 100% chance to apply the poison
-            if (FindCurrentSpellBySpellId(5938) && e_slot == TEMP_ENCHANTMENT_SLOT)
+            if (FindCurrentSpellBySpellId(5938) && IsWeaponBuffEnchantmentSlot(e_slot))
                 chance = 100.0f;
 
             // Classic 1.60 (WoW Forever): Shadow Oil (enchant 25, Shadow Bolt 350026) procs at its 15% at most once every 10 s, a cooldown
@@ -9973,9 +10042,9 @@ void Player::CastItemCombatSpell(DamageInfo const& damageInfo, Item* item, ItemT
 
                 // Classic 1.60 poisons (vMaNGOS Player::CastItemCombatSpell): each application uses a charge, the last one removes the poison.
                 // 14113 Improved Poisons: "gives Poison applications a $m2% chance to not consume a charge" (effect 1, dummy).
-                if (e_slot == TEMP_ENCHANTMENT_SLOT)
+                if (IsWeaponBuffEnchantmentSlot(e_slot))
                 {
-                    uint32 const charges = item->GetEnchantmentCharges(TEMP_ENCHANTMENT_SLOT);
+                    uint32 const charges = item->GetEnchantmentCharges(EnchantmentSlot(e_slot));
                     if (!charges)
                         return;
 
@@ -9984,11 +10053,11 @@ void Player::CastItemCombatSpell(DamageInfo const& damageInfo, Item* item, ItemT
                             return;
 
                     if (charges > 1)
-                        item->SetEnchantmentCharges(TEMP_ENCHANTMENT_SLOT, charges - 1);
+                        item->SetEnchantmentCharges(EnchantmentSlot(e_slot), charges - 1);
                     else
                     {
-                        ApplyEnchantment(item, TEMP_ENCHANTMENT_SLOT, false);
-                        item->ClearEnchantment(TEMP_ENCHANTMENT_SLOT);
+                        ApplyEnchantment(item, EnchantmentSlot(e_slot), false);
+                        item->ClearEnchantment(EnchantmentSlot(e_slot));
                     }
                 }
             });
@@ -14224,6 +14293,10 @@ void Player::SwapItem(uint16 src, uint16 dst)
         }
     }
 
+    // Item objectives count bags and bank together (AdjustQuestObjectiveProgress, ItemRemovedQuestCheck), so a move between the two
+    // changes no quest counter. Adding the items again when they left the bank completed the objective with too few of them, and then
+    // no more dropped until the next login.
+
     // NOW this is or item move (swap with empty), or swap with another item (including bags in bag possitions)
     // or swap empty bag with another empty or not empty bag (with items exchange)
 
@@ -14242,8 +14315,6 @@ void Player::SwapItem(uint16 src, uint16 dst)
 
             RemoveItem(srcbag, srcslot, true);
             StoreItem(dest, pSrcItem, true);
-            if (IsBankPos(src))
-                ItemAddedQuestCheck(pSrcItem->GetEntry(), pSrcItem->GetCount());
         }
         else if (IsBankPos(dst))
         {
@@ -14257,7 +14328,6 @@ void Player::SwapItem(uint16 src, uint16 dst)
 
             RemoveItem(srcbag, srcslot, true);
             BankItem(dest, pSrcItem, true);
-            ItemRemovedQuestCheck(pSrcItem->GetEntry(), pSrcItem->GetCount());
         }
         else if (IsEquipmentPos(dst))
         {
@@ -15522,9 +15592,69 @@ void Player::SendNewItem(Item* item, uint32 quantity, bool pushed, bool created,
 /*********************************************************/
 
 // Classic 1.60: gossip option ids of the trainer / vendor options added to menus that lack them (never used by DB options)
+// Classic 1.60 dual spec is sold from level 40 (warcraft.wiki.gg "World of Warcraft: Forever": "Dual spec is available at level 40
+// from class trainers for 50 gold"; live captures: Activate Primary/Secondary Spec 63645/63644 are learned on the level 40 level-up,
+// and no character below 40 knows them). It was sold from level 10.
+static constexpr uint8 ClassicDualSpecMinLevel = 40;
+
 static constexpr int32 CLASSIC_GOSSIP_OPTION_AUTO_TRAINER = 2146000001;
 static constexpr int32 CLASSIC_GOSSIP_OPTION_AUTO_VENDOR  = 2146000002;
 static constexpr int32 CLASSIC_GOSSIP_OPTION_AUTO_BANK    = 2146000003;
+static constexpr int32 CLASSIC_GOSSIP_OPTION_LOVE_TOKEN   = 2146000004;
+
+// Love is in the Air (game event 8, vanilla; VMaNGOS world data): an Amorous NPC (26869) shows a love text and, for a player who
+// wears the matching scent and carries a Love Token, the option to give it. Nothing of this is in the world DB, so the NPC's own
+// menu is untouched outside the event.
+namespace ClassicLoveIsInTheAirGossip
+{
+    static constexpr uint32 SPELL_AMOROUS            = 26869;
+    static constexpr uint32 SPELL_COLOGNE            = 26681;
+    static constexpr uint32 SPELL_PERFUME            = 26682;
+    static constexpr uint32 SPELL_ADORED             = 26680;
+    static constexpr uint32 SPELL_HEARTBROKEN        = 26898;
+    static constexpr uint32 SPELL_VALENTINE_GUARDS   = 26923;
+    static constexpr uint32 SPELL_VALENTINE_CITIZENS = 26663;
+    static constexpr uint32 ITEM_LOVE_TOKEN          = 21815;
+    static constexpr uint32 BROADCAST_GIVE_TOKEN     = 11723;   // "Here, I'd like to give you this token of my love."
+
+    static Creature const* AmorousNpc(Player const* player, WorldObject const* source, uint32 menuId)
+    {
+        Creature const* creature = source ? source->ToCreature() : nullptr;
+        if (!creature || menuId != creature->GetGossipMenuId() || !creature->HasAura(SPELL_AMOROUS)
+            || !sGameEventMgr->IsActiveEvent(8) || creature->IsHostileTo(player))
+            return nullptr;
+        return creature;
+    }
+
+    static bool WearsMatchingScent(Player const* player, Creature const* npc)
+    {
+        return npc->GetGender() == GENDER_FEMALE ? player->HasAura(SPELL_COLOGNE) : player->HasAura(SPELL_PERFUME);
+    }
+
+    static bool CanGiveToken(Player const* player, Creature const* npc)
+    {
+        return WearsMatchingScent(player, npc) && player->HasItemCount(ITEM_LOVE_TOKEN) && !player->HasAura(SPELL_HEARTBROKEN);
+    }
+
+    static uint32 TextId(Player const* player, Creature const* npc)
+    {
+        if (!WearsMatchingScent(player, npc))
+            return npc->GetGender() == GENDER_FEMALE ? 8285 : 8298;
+        if (!player->HasItemCount(ITEM_LOVE_TOKEN))
+            return 8291;
+        if (player->HasAura(SPELL_HEARTBROKEN))
+            return 8283;
+        if (player->HasAura(SPELL_ADORED))
+            return 8296;
+        switch (npc->GetZoneId())
+        {
+            case 1537: return 8254;                         // Ironforge
+            case 1637: return 8263;                         // Orgrimmar
+            case 1497: return 8255;                         // Undercity
+            default:   return 8244;
+        }
+    }
+}
 
 // Legacy perk Personal Banking 1225493: an innkeeper (that is not a banker itself) gives the perk's owner access to the bank
 // (WorldSession::CanUseBank accepts such an innkeeper for the bank actions)
@@ -15656,11 +15786,11 @@ void Player::PrepareGossipMenu(WorldObject* source, uint32 menuId, bool showQues
                 canTalk = false;
         }
 
-        // Classic 1.60 dual spec purchase: class trainers of the player's class, from level 10, until bought
+        // Classic 1.60 dual spec purchase: class trainers of the player's class, from level 40, until bought
         if (IsClassicDualSpecGossipOption(gossipMenuItem.GossipOptionID))
         {
             Creature* creature = source->ToCreature();
-            if (!creature || !creature->CanResetTalents(this) || GetClassicSpecGroupConfig(true))
+            if (!creature || !creature->CanResetTalents(this) || GetLevel() < ClassicDualSpecMinLevel || GetClassicSpecGroupConfig(true))
                 canTalk = false;
         }
 
@@ -15729,6 +15859,20 @@ void Player::PrepareGossipMenu(WorldObject* source, uint32 menuId, bool showQues
         if (IsClassicPersonalBankingInnkeeper(this, creature) && !HasAura(1261854) && !hasOption(GossipOptionNpc::Banker))
             menu.AddMenuItem(CLASSIC_GOSSIP_OPTION_AUTO_BANK, menu.GetMenuItemCount(), GossipOptionNpc::Banker, "I would like to check my deposit box.", 0,
                 GossipOptionFlags::None, {}, 0, 0, false, 0, "", {}, {}, menuId, menu.GetMenuItemCount());
+
+        if (Creature const* npc = ClassicLoveIsInTheAirGossip::AmorousNpc(this, creature, menuId))
+        {
+            if (ClassicLoveIsInTheAirGossip::CanGiveToken(this, npc))
+            {
+                std::string text = "Here, I'd like to give you this token of my love.";
+                if (BroadcastTextEntry const* bct = sBroadcastTextStore.LookupEntry(ClassicLoveIsInTheAirGossip::BROADCAST_GIVE_TOKEN))
+                    text = DB2Manager::GetBroadcastTextValue(bct, GetSession()->GetSessionDbLocaleIndex(), GetGender());
+                menu.AddMenuItem(CLASSIC_GOSSIP_OPTION_LOVE_TOKEN, menu.GetMenuItemCount(), GossipOptionNpc::None, std::move(text), 0,
+                    GossipOptionFlags::None, {}, 0, 0, false, 0, "",
+                    int32(npc->IsGuard() ? ClassicLoveIsInTheAirGossip::SPELL_VALENTINE_GUARDS : ClassicLoveIsInTheAirGossip::SPELL_VALENTINE_CITIZENS),
+                    {}, menuId, menu.GetMenuItemCount());
+            }
+        }
     }
 }
 
@@ -15754,6 +15898,9 @@ void Player::SendPreparedGossip(WorldObject* source)
 
     if (uint32 menuId = PlayerTalkClass->GetGossipMenu().GetMenuId())
         textId = GetGossipTextId(menuId, source);
+
+    if (Creature const* npc = ClassicLoveIsInTheAirGossip::AmorousNpc(this, source, PlayerTalkClass->GetGossipMenu().GetMenuId()))
+        textId = ClassicLoveIsInTheAirGossip::TextId(this, npc);
 
     PlayerTalkClass->SendGossipMenu(textId, source->GetGUID());
 }
@@ -15819,6 +15966,13 @@ void Player::OnGossipSelect(WorldObject* source, int32 gossipOptionId, uint32 me
                 if (!UntrainClassicPet(cost))
                     return;                                 // not charged
                 cost = 0;                                   // UntrainClassicPet took the box money
+            }
+            else if (gossipOptionId == CLASSIC_GOSSIP_OPTION_LOVE_TOKEN && optionSpellId && source->ToCreature())
+            {
+                // Love is in the Air love token option: the NPC casts Valentine (Guards / Citizens) at the player.
+                PlayerTalkClass->SendCloseGossip();
+                if (ClassicLoveIsInTheAirGossip::AmorousNpc(this, source, menuId) && ClassicLoveIsInTheAirGossip::CanGiveToken(this, source->ToCreature()))
+                    source->ToCreature()->CastSpell(this, *optionSpellId, true);
             }
             else if (optionSpellId)
             {
@@ -16311,7 +16465,7 @@ bool Player::CanSeeStartQuest(Quest const* quest) const
 {
     if (!DisableMgr::IsDisabledFor(DISABLE_TYPE_QUEST, quest->GetQuestId(), this) && SatisfyQuestClass(quest, false) && SatisfyQuestRace(quest, false) &&
         SatisfyQuestSkill(quest, false) && SatisfyQuestExclusiveGroup(quest, false) && SatisfyQuestReputation(quest, false) &&
-        SatisfyQuestDependentQuests(quest, false) &&
+        SatisfyQuestDependentQuests(quest, false) && SatisfyQuestTimed(quest, false) &&
         SatisfyQuestDay(quest, false) && SatisfyQuestWeek(quest, false) &&
         SatisfyQuestMonth(quest, false) && SatisfyQuestSeasonal(quest, false) && SatisfyQuestExpansion(quest, false) &&
         SatisfyQuestLibraryBooks(quest))
@@ -17230,10 +17384,16 @@ void Player::FailQuest(uint32 questId)
             RemoveTimedQuest(questId);
             q_status.Timer = 0;
 
-            SendQuestTimerFailed(questId);
+            // Quest givers hide other timed quests while one runs (CanSeeStartQuest): show them again
+            UpdateVisibleObjectInteractions(true, false, true, false);
         }
-        else
-            SendQuestFailed(questId);
+
+        // Live tells the client "<quest> failed" with SMSG_QUEST_UPDATE_FAILED (the quest id) for timed and untimed quests alike: both
+        // failures in the December 2026 captures (escort Helping Hands 94861, timed Scalding Mornbrew Delivery 3364) came that way,
+        // never as QUEST_UPDATE_FAILED_TIMER or QUEST_GIVER_QUEST_FAILED (live sends that one only for a reward that does not fit)
+        WorldPacket questFailed(SMSG_QUEST_UPDATE_FAILED, 4);
+        questFailed << uint32(questId);
+        SendDirectMessage(&questFailed);
 
         // Destroy quest items on quest failure.
         for (QuestObjective const& obj : quest->GetObjectives())
@@ -17457,8 +17617,20 @@ bool Player::SatisfyQuestBreadcrumbQuest(Quest const* qInfo, bool msg) const
     if (!breadcrumbTargetQuestId)
         return true;
 
-    // If the target quest is not available
-    if (!CanTakeQuest(sObjectMgr->GetQuestTemplate(breadcrumbTargetQuestId), false))
+    // If the target quest is not available. Classic 1.60 (WoW Forever): live offers a breadcrumb from its own minimum level even when
+    // the quest it leads to opens later (Trouble In Darkshore? 730 at 14 leads to The Absent Minded Prospector 729 at 15, The Shamed
+    // Lieutenant 98219 at 20 to 536 at 25: live minimum levels, EG Link), so the target's minimum level does not hide the breadcrumb.
+    // Every other rule of CanTakeQuest still applies to the target.
+    Quest const* breadcrumbTarget = sObjectMgr->GetQuestTemplate(breadcrumbTargetQuestId);
+    if (!breadcrumbTarget || DisableMgr::IsDisabledFor(DISABLE_TYPE_QUEST, breadcrumbTarget->GetQuestId(), this)
+        || !SatisfyQuestStatus(breadcrumbTarget, false) || !SatisfyQuestExclusiveGroup(breadcrumbTarget, false)
+        || !SatisfyQuestClass(breadcrumbTarget, false) || !SatisfyQuestRace(breadcrumbTarget, false)
+        || !SatisfyQuestMaxLevel(breadcrumbTarget, false) || !SatisfyQuestSkill(breadcrumbTarget, false)
+        || !SatisfyQuestReputation(breadcrumbTarget, false) || !SatisfyQuestDependentQuests(breadcrumbTarget, false)
+        || !SatisfyQuestTimed(breadcrumbTarget, false) || !SatisfyQuestDay(breadcrumbTarget, false)
+        || !SatisfyQuestWeek(breadcrumbTarget, false) || !SatisfyQuestMonth(breadcrumbTarget, false)
+        || !SatisfyQuestSeasonal(breadcrumbTarget, false) || !SatisfyQuestConditions(breadcrumbTarget, false)
+        || !SatisfyQuestExpansion(breadcrumbTarget, false) || !SatisfyQuestLibraryBooks(breadcrumbTarget))
     {
         if (msg)
         {
@@ -18547,6 +18719,42 @@ void Player::ItemAddedQuestCheck(uint32 entry, uint32 count, Optional<bool> boun
     }
 }
 
+// A quest-bound objective item only raises its counter (StoreNewItem creates nothing for it), so full bags must not keep it
+// from being looted. False, with nothing changed, for every item that does go into the bags.
+bool Player::TakeQuestBoundLootItem(uint32 itemId, uint32 count)
+{
+    ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(itemId);
+    if (!itemTemplate || std::ranges::any_of(itemTemplate->Effects, [](int8 triggerType)
+        {
+            return triggerType != ITEM_SPELLTRIGGER_ON_LOOTED && triggerType != ITEM_SPELLTRIGGER_ON_LOOTED_FORCED;
+        }, &ItemEffectEntry::TriggerType))
+        return false;
+
+    auto waitsFor = [this, itemId](uint32 objectId)
+    {
+        for (QuestObjectiveStatusMap::value_type const& objectiveItr : Trinity::Containers::MapEqualRange(m_questObjectiveStatus, { QUEST_OBJECTIVE_ITEM, int32(objectId) }))
+        {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(objectiveItr.second.QuestStatusItr->first);
+            if (!quest || quest->GetSrcItemId() == itemId || (GetGroup() && GetGroup()->IsRaidForQuests() && !quest->IsAllowedInRaid(GetMap()->GetDifficultyID())))
+                continue;
+
+            uint16 logSlot = objectiveItr.second.QuestStatusItr->second.Slot;
+            QuestObjective const* objective = sObjectMgr->GetQuestObjective(objectiveItr.second.ObjectiveId);
+            if (objective && (objective->Flags2 & QUEST_OBJECTIVE_FLAG_2_QUEST_BOUND_ITEM) && IsQuestObjectiveCompletable(logSlot, quest, *objective)
+                && !IsQuestObjectiveComplete(logSlot, quest, *objective))
+                return true;
+        }
+        return false;
+    };
+
+    if (!waitsFor(itemId) && !(itemTemplate->QuestLogItemId && waitsFor(itemTemplate->QuestLogItemId)))
+        return false;
+
+    bool counted = false;
+    ItemAddedQuestCheck(itemId, count, true, &counted);
+    return counted;
+}
+
 void Player::ItemRemovedQuestCheck(uint32 entry, uint32 /*count*/)
 {
     for (QuestObjectiveStatusMap::value_type const& objectiveItr : Trinity::Containers::MapEqualRange(m_questObjectiveStatus, { QUEST_OBJECTIVE_ITEM, entry }))
@@ -18565,12 +18773,18 @@ void Player::ItemRemovedQuestCheck(uint32 entry, uint32 /*count*/)
         if (objective->Flags2 & QUEST_OBJECTIVE_FLAG_2_QUEST_BOUND_ITEM)
             continue;
 
-        int32 newItemCount = GetItemCount(entry, false);  // we may have more than what the status shows, so we have to iterate inventory
+        // count the bank too, as the counter set at quest accept and login does (and the client's quest log): counting the bags only made
+        // a quest with more of the item in the bank go back to incomplete, and withdrawing them did not complete it again until another
+        // one was looted (found by the cMaNGOS project, mangos-classic 7567d3b)
+        int32 newItemCount = GetItemCount(entry, true);
 
         if (newItemCount < objective->Amount)
         {
             SetQuestObjectiveData(*objective, newItemCount);
-            IncompleteQuest(questId);
+            // Only a complete quest goes back to incomplete (as cMaNGOS f80e578): a failed quest stays failed. Before, losing an
+            // item of a failed quest put it back in progress on the server while the client still showed it failed.
+            if (GetQuestStatus(questId) == QUEST_STATUS_COMPLETE)
+                IncompleteQuest(questId);
         }
     }
     UpdateVisibleObjectInteractions(true, false, false, true);
@@ -19259,12 +19473,13 @@ void Player::SendQuestReward(Quest const* quest, Creature const* questGiver, uin
         if (questGiver->IsGossip())
             packet.LaunchGossip = quest->HasFlag(QUEST_FLAGS_LAUNCH_GOSSIP_COMPLETE);
 
-        if (questGiver->IsQuestGiver() && !quest->HasFlagEx(QUEST_FLAGS_EX_SUPPRESS_GOSSIP_COMPLETE))
-            packet.LaunchQuest = (GetQuestDialogStatus(questGiver) & ~QuestGiverStatusFutureMask) != QuestGiverStatus::None;
-
         if (!quest->HasFlag(QUEST_FLAGS_AUTO_COMPLETE))
             if (Quest const* rewardQuest = GetNextQuest(questGiver, quest))
                 packet.UseQuestReward = CanTakeQuest(rewardQuest, false);
+
+        // the next quest of the chain is already offered through UseQuestReward; also launching the quest menu made the client pick an entry twice
+        if (questGiver->IsQuestGiver() && !quest->HasFlagEx(QUEST_FLAGS_EX_SUPPRESS_GOSSIP_COMPLETE))
+            packet.LaunchQuest = !packet.UseQuestReward && (GetQuestDialogStatus(questGiver) & ~QuestGiverStatusFutureMask) != QuestGiverStatus::None;
     }
 
     packet.HideChatMessage = hideChatMessage;
@@ -20490,11 +20705,20 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
         }
         else if (instanceId && isNewMap) // ... and instance is reseted then look for entrance.
         {
-            if (InstanceScript const* instanceScript = map->ToInstanceMap()->GetInstanceScript())
+            InstanceScript const* instanceScript = map->ToInstanceMap()->GetInstanceScript();
+            if (instanceScript)
                 areaTrigger = sObjectMgr->GetWorldSafeLoc(instanceScript->GetEntranceLocation());
+
+            if (!areaTrigger && instanceScript)
+                areaTrigger = sObjectMgr->GetWorldSafeLoc(instanceScript->GetLoginEntranceLocation());
 
             if (!areaTrigger)
                 areaTrigger = sObjectMgr->GetMapEntranceTrigger(mapId);
+
+            // maps entered through a server-side area trigger have no areatrigger_teleport row: without this the player would
+            // start where they logged out, deep in a fresh copy with every pack back
+            if (!areaTrigger)
+                areaTrigger = sAreaTriggerDataStore->GetInstanceEntranceFromSpawns(mapId);
 
             check = true;
         }
@@ -21623,7 +21847,7 @@ void Player::_LoadQuestStatus(PreparedQueryResult result)
             questStatusData.Explored = (fields[2].GetUInt8() > 0);
 
             questStatusData.AcceptTime = time_t(fields[3].GetInt64());
-            if (quest->HasFlagEx(QUEST_FLAGS_EX_REMOVE_ON_PERIODIC_RESET))
+            if (quest->IsRemovedOnPeriodicReset())
             {
                 if ((quest->IsDaily() && questStatusData.AcceptTime < lastDailyReset)
                     || (quest->IsWeekly() && questStatusData.AcceptTime < lastWeeklyReset))
@@ -21636,14 +21860,20 @@ void Player::_LoadQuestStatus(PreparedQueryResult result)
 
             time_t endTime = time_t(fields[4].GetInt64());
 
+            // A failed timed quest keeps its end time but its timer does not run again (as cMaNGOS bafd05b): in the timed set it
+            // failed again at every login, never left the set (FailQuest skips a failed quest) and so blocked every other timed
+            // quest with QUEST_ERR_ONLY_ONE_TIMED until it was abandoned.
             if (quest->GetLimitTime() && !GetQuestRewardStatus(quest_id))
             {
-                AddTimedQuest(quest_id);
+                if (questStatusData.Status != QUEST_STATUS_FAILED)
+                {
+                    AddTimedQuest(quest_id);
 
-                if (endTime <= GameTime::GetGameTime())
-                    questStatusData.Timer = 1;
-                else
-                    questStatusData.Timer = uint32((endTime - GameTime::GetGameTime()) * IN_MILLISECONDS);
+                    if (endTime <= GameTime::GetGameTime())
+                        questStatusData.Timer = 1;
+                    else
+                        questStatusData.Timer = uint32((endTime - GameTime::GetGameTime()) * IN_MILLISECONDS);
+                }
             }
             else
                 endTime = 0;
@@ -22884,6 +23114,11 @@ void Player::SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans)
 {
     _SaveInventory(trans);
     _SaveCurrency(trans);
+
+    // What was bought or made with that gold and those items goes with them: a trade, mail or auction right after a trainer or a
+    // crafted item saved the price without the spell or the skill point, and a crash before the next full save lost them.
+    _SaveSpells(trans);
+    _SaveSkills(trans);
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_MONEY);
     stmt->setUInt64(0, GetMoney());
@@ -25574,7 +25809,7 @@ void Player::InitDisplayIds()
     SetDisplayId(model->DisplayID, true);
 }
 
-inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int64 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore)
+inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint32 count, uint8 bag, uint8 slot, int64 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore)
 {
     uint32 stacks = count / pProto->GetBuyCount();
     ItemPosCountVec vDest;
@@ -25932,7 +26167,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
 
         for (uint8 i = 0; i < MAX_ITEM_EXT_COST_ITEMS; ++i)
         {
-            if (iece->ItemID[i] && !HasItemCount(iece->ItemID[i], iece->ItemCount[i] * stacks))
+            if (iece->ItemID[i] && (uint64(iece->ItemCount[i]) * stacks > std::numeric_limits<uint32>::max() || !HasItemCount(iece->ItemID[i], iece->ItemCount[i] * stacks)))
             {
                 SendEquipError(EQUIP_ERR_VENDOR_MISSING_TURNINS, nullptr, nullptr);
                 return false;
@@ -25956,7 +26191,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
                 SendEquipError(EQUIP_ERR_VENDOR_MISSING_TURNINS, nullptr, nullptr); // Find correct error
                 return false;
             }
-            else if (!HasCurrency(iece->CurrencyID[i], iece->CurrencyCount[i] * stacks))
+            else if (uint64(iece->CurrencyCount[i]) * stacks > std::numeric_limits<uint32>::max() || !HasCurrency(iece->CurrencyID[i], iece->CurrencyCount[i] * stacks))
             {
                 SendEquipError(EQUIP_ERR_VENDOR_MISSING_TURNINS, nullptr, nullptr);
                 return false;
@@ -26006,16 +26241,19 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         // whole numbers: part of a stack (arrows) rounds up instead of down to free, and full stacks cost exactly the stack price
         price = (basePrice * count + pProto->GetBuyCount() - 1) / pProto->GetBuyCount();
 
-        // reputation discount
-        price = uint64(floor(price * GetReputationPriceDiscount(creature)));
+        // reputation discount, rounded up like the price the vendor window shows (live vendors round up)
+        if (float discount = GetReputationPriceDiscount(creature); discount < 1.0f)
+            price = uint64(std::ceil(double(price) * discount));
         if (basePrice > 0)
             price = std::max(uint64(1), price);
 
         if (float priceMod = GetTotalAuraModifier(SPELL_AURA_MOD_VENDOR_ITEMS_PRICES))
             price -= CalculatePct(price, priceMod);
 
-        price = ApplyClassicLegacyPriceMod(price, 0);   // Legacy perk Bartering
+        price = ApplyClassicLegacyPriceMod(price, 1);   // Legacy perk Bartering
         price = std::max(uint64(1), price);              // discounts never make a priced item free
+        if (!crItem->ExtendedCost)                       // nor cheaper than what a vendor pays for it
+            price = std::max(uint64(Item::GetSellPrice(pProto, pProto->GetQuality(), pProto->GetBaseItemLevel())) * count, price);
 
         if (!HasEnoughMoney(price))
         {
@@ -27005,6 +27243,32 @@ void Player::SendInitialVisiblePackets(WorldObject* target) const
         {
             if (targetUnit->HasUnitState(UNIT_STATE_MELEE_ATTACKING) && targetUnit->GetVictim())
                 targetUnit->SendMeleeAttackStart(targetUnit->GetVictim());
+
+            // live: a unit that comes into view mid-cast gets its cast bar back (RESUME_CAST + RESUME_CAST_BAR after its auras);
+            // without them the client shows no bar until the next cast. Channels come with the unit's channel fields.
+            if (target != this)
+            {
+                Spell const* spell = targetUnit->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+                if (spell && spell->getState() == SPELL_STATE_PREPARING && spell->GetCastTime() > 0 && spell->GetTimer() > 0)
+                {
+                    WorldPackets::Spells::ResumeCast resumeCast;
+                    resumeCast.CasterGUID = targetUnit->GetGUID();
+                    resumeCast.Visual = spell->m_SpellVisual;
+                    resumeCast.CastID = spell->m_castId;
+                    resumeCast.Target = spell->m_targets.GetUnitTargetGUID();
+                    resumeCast.SpellID = spell->GetSpellInfo()->Id;
+                    SendDirectMessage(resumeCast.Write());
+
+                    WorldPackets::Spells::ResumeCastBar resumeCastBar;
+                    resumeCastBar.Guid = targetUnit->GetGUID();
+                    resumeCastBar.Target = resumeCast.Target;
+                    resumeCastBar.SpellID = resumeCast.SpellID;
+                    resumeCastBar.Visual = resumeCast.Visual;
+                    resumeCastBar.TimeRemaining = uint32(spell->GetTimer());
+                    resumeCastBar.TotalTime = uint32(spell->GetCastTime());
+                    SendDirectMessage(resumeCastBar.Write());
+                }
+            }
         }
 
         if (Vignettes::VignetteData const* vignette = targetUnit->GetVignette())
@@ -27226,7 +27490,9 @@ void Player::SendInitialPacketsBeforeAddToMap()
     GetSession()->SendTimeSync();
 
     /// Pass 'this' as argument because we're not stored in ObjectAccessor yet
-    GetSocial()->SendSocialList(this, SOCIAL_FLAG_ALL);
+    // The main realm's login contact list carries flags 0x0F (66 of 66 in the captures; ours sent 0x07): the 0x08 bit goes with
+    // it, as SOCIAL_FLAG_UNK, until we know what the client does with it
+    GetSocial()->SendSocialList(this, SOCIAL_FLAG_ALL | SOCIAL_FLAG_UNK);
 
     /// SMSG_BINDPOINTUPDATE
     SendBindPointUpdate();
@@ -27959,7 +28225,7 @@ void Player::DailyReset()
             continue;
 
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
-        if (!quest || !quest->IsDaily() || !quest->HasFlagEx(QUEST_FLAGS_EX_REMOVE_ON_PERIODIC_RESET))
+        if (!quest || !quest->IsDaily() || !quest->IsRemovedOnPeriodicReset())
             continue;
 
         RemoveActiveQuest(questId);
@@ -27997,7 +28263,7 @@ void Player::ResetWeeklyQuestStatus()
             continue;
 
         Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
-        if (!quest || !quest->IsWeekly() || !quest->HasFlagEx(QUEST_FLAGS_EX_REMOVE_ON_PERIODIC_RESET))
+        if (!quest || !quest->IsWeekly() || !quest->IsRemovedOnPeriodicReset())
             continue;
 
         RemoveActiveQuest(questId);
@@ -28969,6 +29235,30 @@ void Player::UpdateAreaDependentAuras(uint32 newArea)
             ++iter;
     }
 
+    // Classic 1.60: a learned passive limited by place (Legacy perks "Ineffective in dungeons, raids, and battlegrounds", client
+    // attributes not in raid instances / not in battlegrounds / not in instances) was removed above on entering such a place and
+    // came back only at the next login; it comes back on leaving it. Trait ranks stay (SpellEffectInfo::CalcBaseValue reads them).
+    // The ids are gathered first: a cast may change m_spells.
+    std::vector<uint32> placePassives;
+    for (auto const& [spellId, playerSpell] : m_spells)
+    {
+        if (playerSpell.state == PLAYERSPELL_REMOVED || !playerSpell.active || playerSpell.disabled || HasAura(spellId))
+            continue;
+
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE);
+        if (!spellInfo || !spellInfo->IsPassive())
+            continue;
+
+        if (!spellInfo->HasAttribute(SPELL_ATTR6_NOT_IN_RAID_INSTANCES) && !spellInfo->HasAttribute(SPELL_ATTR8_NOT_IN_BATTLEGROUND)
+            && !spellInfo->HasAttribute(SPELL_ATTR11_NOT_USABLE_IN_INSTANCES))
+            continue;
+
+        if (spellInfo->CheckLocation(GetMapId(), m_zoneUpdateId, newArea, this) == SPELL_CAST_OK && HandlePassiveSpellLearn(spellInfo))
+            placePassives.push_back(spellId);
+    }
+    for (uint32 spellId : placePassives)
+        CastSpell(this, spellId, true);
+
     // Classic 1.60: equip spells limited to some zones (Forsaken Weapons 1309369 of the Ruins of Lordaeron rewards: +2% speed in
     // Silverpine Forest and Hillsbrad Foothills) are removed above when leaving them; put them back when entering them
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
@@ -29769,7 +30059,8 @@ void Player::StoreLootItem(ObjectGuid lootWorldObjectGuid, uint8 lootSlot, Loot*
 
             ItemPosCountVec dest;
             InventoryResult msg = CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item->itemid, item->count);
-            if (msg != EQUIP_ERR_OK)
+            bool const countedOnly = msg != EQUIP_ERR_OK && TakeQuestBoundLootItem(item->itemid, item->count);
+            if (msg != EQUIP_ERR_OK && !countedOnly)
             {
                 SendEquipError(msg, nullptr, nullptr, item->itemid);
                 return;
@@ -29777,7 +30068,7 @@ void Player::StoreLootItem(ObjectGuid lootWorldObjectGuid, uint8 lootSlot, Loot*
 
             loot->LogGiven(GetMap(), GetName().c_str(), *item,
                 !item->rollWinnerGUID.IsEmpty() ? "roll winner takes it" : loot->GetLootMethod() == MASTER_LOOT ? "master loot, taken" : "looted");
-            Item* newitem = StoreNewItem(dest, item->itemid, true, item->randomBonusListId, item->GetAllowedLooters(), item->context);
+            Item* newitem = countedOnly ? nullptr : StoreNewItem(dest, item->itemid, true, item->randomBonusListId, item->GetAllowedLooters(), item->context);
             if (newitem)
                 sScriptMgr->OnPlayerLootItem(this, newitem);
 
@@ -29832,6 +30123,14 @@ void Player::StoreLootItem(ObjectGuid lootWorldObjectGuid, uint8 lootSlot, Loot*
     // LootItem is being removed (looted) from the container, delete it from the DB.
     if (loot->loot_type == LOOT_ITEM)
         sLootItemStorage->RemoveStoredLootItemForContainer(lootWorldObjectGuid.GetCounter(), item->type, item->itemid, item->count, item->LootListId);
+
+    // The source is already gone for good (a boss kill is saved at once, a container's row was just deleted), so the item must not wait
+    // for the next automatic save
+    if (loot->loot_type == LOOT_ITEM || loot->GetDungeonEncounterId())
+        SaveSoon();
+    else if (ItemTemplate const* itemTemplate = item->type == LootItemType::Item ? sObjectMgr->GetItemTemplate(item->itemid) : nullptr;
+        itemTemplate && itemTemplate->GetQuality() >= ITEM_QUALITY_RARE)
+        SaveSoon();
 }
 
 void Player::_LoadSkills(PreparedQueryResult result)
@@ -30075,16 +30374,21 @@ void Player::HandleFall()
     float z_diff = m_lastFallZ - m_movementInfo.pos.GetPositionZ();
     //TC_LOG_DEBUG("misc", "zDiff = {}", z_diff);
 
+    // The main realm's fall damage, from 140 falls of our own characters in its captures (the highest z the client sent while
+    // falling, less the z it landed at, against the damage at full health): 1.765% of maximum health a yard from 12.98 yards,
+    // within 0.3% from 13 to 64 yards. The old 0.018 x height - 0.2426 began at 14.57 yards and gave about 0.8% less up to 20.
+    static constexpr float FallDamagePerYard = 0.01765f;
+    static constexpr float FallDamageStart = 12.98f;
+
     //Players with low fall distance, Feather Fall or physical immunity (charges used) are ignored
-    // 14.57 can be calculated by resolving damageperc formula below to 0
-    if (z_diff >= 14.57f && !isDead() && !IsGameMaster() &&
+    if (z_diff >= FallDamageStart && !isDead() && !IsGameMaster() &&
         !HasAuraType(SPELL_AURA_HOVER) && !HasAuraType(SPELL_AURA_FEATHER_FALL) &&
         !HasAuraType(SPELL_AURA_FLY) && !IsImmunedToDamage(SPELL_SCHOOL_MASK_NORMAL))
     {
         //Safe fall, fall height reduction
         float safe_fall = GetTotalAuraModifier(SPELL_AURA_SAFE_FALL);
 
-        float damageperc = 0.018f*(z_diff-safe_fall)-0.2426f;
+        float damageperc = FallDamagePerYard * (z_diff - safe_fall - FallDamageStart);
 
         if (damageperc > 0)
         {
@@ -30957,6 +31261,7 @@ bool Player::ResetClassicLegacyTrees(uint32 cost)
     stmt->setUInt32(1, m_classicLegacyResetCost);
     stmt->setInt64(2, int64(m_classicLegacyResetTime));
     CharacterDatabase.Execute(stmt);
+    SaveSoon();
     return true;
 }
 
@@ -30973,13 +31278,14 @@ bool Player::UntrainClassicPet(int64 cost)
 
     ModifyMoney(-cost);
     pet->SavePetToDB(PET_SAVE_AS_CURRENT);
+    SaveSoon();
     pet->CastSpell(pet, 14867 /*SPELL_UNTALENT_VISUAL_EFFECT*/, true);
     return true;
 }
 
 bool Player::PurchaseClassicDualSpec()
 {
-    if (GetClassicSpecGroupConfig(true))
+    if (GetLevel() < ClassicDualSpecMinLevel || GetClassicSpecGroupConfig(true))
         return false;
 
     UF::TraitConfig const* primary = GetClassicSpecGroupConfig(false);
@@ -32667,6 +32973,35 @@ void Player::UpdateStablePetLoyalty(uint32 petNumber, uint8 loyaltyLevel, int32 
     SetUpdateFieldValue(petSetter.ModifyValue(&UF::StablePetInfo::LoyaltyPoints), uint32(std::max(loyaltyPoints, 0)));
 }
 
+void Player::UpdateStablePetExperience(uint32 petNumber, uint8 level, uint32 experience)
+{
+    if (m_petStable)
+    {
+        if (PetStable::PetInfo* currentPet = m_petStable->GetCurrentPet())
+        {
+            if (currentPet->PetNumber == petNumber)
+            {
+                currentPet->Level = level;
+                currentPet->Experience = experience;
+            }
+        }
+    }
+
+    if (!m_activePlayerData->PetStable.has_value())
+        return;
+
+    int32 ufIndex = m_activePlayerData->PetStable->Pets.FindIndexIf([petNumber](UF::StablePetInfo const& p) { return p.PetNumber == petNumber; });
+    if (ufIndex < 0)
+        return;
+
+    auto petSetter = m_values.ModifyValue(&Player::m_activePlayerData)
+        .ModifyValue(&UF::ActivePlayerData::PetStable, 0)
+        .ModifyValue(&UF::StableInfo::Pets, ufIndex);
+    SetUpdateFieldValue(petSetter.ModifyValue(&UF::StablePetInfo::ExperienceLevel), uint32(level));
+    SetUpdateFieldValue(petSetter.ModifyValue(&UF::StablePetInfo::Experience), experience);
+    SetUpdateFieldValue(petSetter.ModifyValue(&UF::StablePetInfo::NextLevelExperience), Pet::GetHunterPetNextLevelExperience(level));
+}
+
 void Player::SetNumStableSlots(uint8 slots)
 {
     SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::NumStableSlots), slots);
@@ -32693,6 +33028,7 @@ void Player::BuyStableSlot()
     ModifyMoney(-int64(StableSlotPrices[slots]));
     SetNumStableSlots(slots + 1);
     CharacterDatabase.PExecute("REPLACE INTO character_stable_slots (guid, slots) VALUES ({}, {})", GetGUID().GetCounter(), slots + 1);
+    SaveSoon();
     GetSession()->SendPetStableResult(StableResult::BuySlotSuccess);
 }
 
@@ -34836,7 +35172,7 @@ void Player::ExecutePendingSpellCastRequest()
 bool Player::ProcessItemCast(SpellCastRequest& castRequest, SpellCastTargets const& targets)
 {
     Item* item = GetUseableItemByPos(castRequest.ItemData->PackSlot, castRequest.ItemData->Slot);
-    if (!item)
+    if (!item || (IsBankPos(item->GetPos()) && !GetSession()->CanUseBank()))
     {
         SendEquipError(EQUIP_ERR_ITEM_NOT_FOUND, nullptr, nullptr);
         return false;

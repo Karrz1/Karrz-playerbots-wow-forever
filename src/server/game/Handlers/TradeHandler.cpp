@@ -44,7 +44,7 @@ void WorldSession::SendTradeStatus(WorldPackets::Trade::TradeStatus& info)
 
 void WorldSession::HandleIgnoreTradeOpcode(WorldPackets::Trade::IgnoreTrade& /*ignoreTrade*/)
 {
-    _player->TradeCancel(true, TRADE_STATUS_PLAYER_BUSY);
+    _player->TradeCancel(true, TRADE_STATUS_PLAYER_IGNORED);
 }
 
 void WorldSession::HandleBusyTradeOpcode(WorldPackets::Trade::BusyTrade& /*busyTrade*/)
@@ -57,7 +57,7 @@ void WorldSession::HandleBusyTradeOpcode(WorldPackets::Trade::BusyTrade& /*busyT
         return;
     }
 
-    _player->TradeCancel(true, TRADE_STATUS_PLAYER_IGNORED);
+    _player->TradeCancel(true, TRADE_STATUS_PLAYER_BUSY);
 }
 
 void WorldSession::SendUpdateTrade(bool trader_data /*= true*/)
@@ -318,6 +318,23 @@ void WorldSession::HandleAcceptTradeOpcode(WorldPackets::Trade::AcceptTrade& acc
         his_trade->SetAccepted(false, true);
         return;
     }
+
+    // An item shown in the window that its owner no longer has: empty the slot, which takes back both accepts and shows it to the partner
+    bool itemGone = false;
+    for (TradeData* trade : { my_trade, his_trade })
+    {
+        for (uint8 i = 0; i < TRADE_SLOT_COUNT; ++i)
+        {
+            if (trade->IsItemGone(TradeSlots(i)))
+            {
+                trade->SetItem(TradeSlots(i), nullptr);
+                itemGone = true;
+            }
+        }
+    }
+
+    if (itemGone)
+        return;
 
     // not accept if some items now can't be trade (cheating)
     for (uint8 i = 0; i < TRADE_SLOT_TRADED_COUNT; ++i)
@@ -767,7 +784,8 @@ void WorldSession::HandleSetTradeItemOpcode(WorldPackets::Trade::SetTradeItem& s
 
     // check cheating, can't fail with correct client operations
     Item* item = _player->GetItemByPos(setTradeItem.PackSlot, setTradeItem.ItemSlotInPack);
-    if (!item || (setTradeItem.TradeSlot != TRADE_SLOT_NONTRADED && !item->CanBeTraded(false, true)))
+    if (!item || (setTradeItem.TradeSlot != TRADE_SLOT_NONTRADED && !item->CanBeTraded(false, true))
+        || (Player::IsBankPos(item->GetPos()) && !CanUseBank()))
     {
         info.Status = TRADE_STATUS_CANCELLED;
         SendTradeStatus(info);
